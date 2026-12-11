@@ -376,6 +376,22 @@ fn seg(values: &'static [&'static str], get: GetS, set: SetS, name: Name) -> Ctl
     Ctl::Seg { values, get, set, name, dot: None }
 }
 
+const DOCK_SIZE_PRESETS: &[&str] = &["xs", "compact", "medium", "large"];
+
+fn set_dock_size_preset(settings: &mut Settings, preset: &str) {
+    let extra = settings.dock_extra_height();
+    settings.size = preset.into();
+    settings.set_dock_extra_height(extra);
+}
+
+fn set_dock_height_from_dial(settings: &mut Settings, height: f64) {
+    if let Some(preset) = DOCK_SIZE_PRESETS.iter().copied().find(|id| f64::from(theme::size(id).height) == height) {
+        set_dock_size_preset(settings, preset);
+    } else {
+        settings.set_dock_content_height(height);
+    }
+}
+
 /// A key's text, or `fallback` when the dictionaries have no such key.
 fn dk(lang: Lang, key: &str, fallback: &str) -> String {
     ui_dyn(lang, key).unwrap_or(fallback).to_string()
@@ -658,6 +674,14 @@ fn calendar_status(c: &Ctx) -> String {
 fn build() -> Table {
     use Label::{Clock, Key as K, Native, Raw};
     let mut b = B { t: Table { rows: Vec::new(), secs: Vec::new() }, tab: Tab::General };
+    let dock_height = Ctl::Slider {
+        get: Settings::dock_content_height,
+        set: set_dock_height_from_dial,
+        min: MIN_BAR_HEIGHT,
+        max: MAX_BAR_HEIGHT,
+        step: 1.0,
+        fmt: px,
+    };
     macro_rules! toggle {
         ($($f:ident).+) => {
             Ctl::Toggle(|s| s.$($f).+, |s, v| s.$($f).+ = v)
@@ -744,11 +768,7 @@ fn build() -> Table {
         ),
     );
     b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
-    b.row(
-        K("settings.dockHeight"),
-        None,
-        Ctl::Slider { get: Settings::dock_content_height, set: Settings::set_dock_content_height, min: MIN_BAR_HEIGHT, max: MAX_BAR_HEIGHT, step: 1.0, fmt: px },
-    );
+    b.row(K("settings.dockHeight"), None, dock_height);
     b.row(
         K("settings.dockExtraHeight"),
         None,
@@ -881,7 +901,17 @@ fn build() -> Table {
     );
     // The whole spectrum under the swatches: a rainbow track, any hue.
     b.row(Label::None, None, Ctl::Slider { get: accent_hue, set: |s, v| s.accent = hue_hex(v), min: 0.0, max: 359.0, step: 1.0, fmt: deg });
-    b.row(K("settings.size"), None, seg(&["xs", "compact", "medium", "large"], |s| s.size.clone(), |s, v| s.size = v.into(), |l, v| dk(l, &format!("size.{v}"), v)));
+    b.row(
+        K("settings.size"),
+        None,
+        seg(
+            DOCK_SIZE_PRESETS,
+            |s| s.size.split_once('/').map_or(s.size.as_str(), |(size, _)| size).into(),
+            set_dock_size_preset,
+            |l, v| dk(l, &format!("size.{v}"), v),
+        ),
+    );
+    b.row(K("settings.dockHeight"), None, dock_height);
     b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
     b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
     b.row(K("settings.barOutline"), None, toggle!(bar_outline));
@@ -2775,6 +2805,31 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_size_presets_and_dial_share_the_dock_height() {
+        let rows = &table().rows;
+        let preset_row = rows.iter().position(|row| row.tab == Tab::Appearance && matches!(row.label, Label::Key("settings.size"))).unwrap();
+        let Ctl::Seg { values, get: selected, set: select, .. } = rows[preset_row].ctl else { panic!("expected size presets") };
+        let Ctl::Slider { get: height, set: drag, min, max, step, .. } = rows[preset_row + 1].ctl else { panic!("expected size dial below presets") };
+        assert_eq!((min, max, step), (30.0, 96.0, 1.0));
+
+        let mut settings = Settings { size: "61/12".into(), ..Settings::default() };
+        assert_eq!(height(&settings), 61.0);
+        for (&preset, px) in values.iter().zip([34.0, 40.0, 48.0, 58.0]) {
+            select(&mut settings, preset);
+            assert_eq!(height(&settings), px);
+            assert_eq!(selected(&settings), preset);
+            assert_eq!(settings.dock_extra_height(), 12.0);
+
+            drag(&mut settings, px + step);
+            assert_eq!(height(&settings), px + step);
+            assert!(!values.contains(&selected(&settings).as_str()));
+            drag(&mut settings, px);
+            assert_eq!(selected(&settings), preset);
+            assert_eq!(settings.dock_extra_height(), 12.0);
+        }
+    }
 
     #[test]
     fn choosing_always_visible_clears_desktop_only_without_changing_fullscreen() {
