@@ -87,8 +87,8 @@ pub enum Key {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Launch(String),
+    LaunchDirect(String),
     NewWindow(String),
-    LaunchElevated(String),
     /// Taskbar semantics on this window: focus, minimize when focused, restore when minimized.
     Activate(i64),
     /// From a preview card: bring that window to the front (restoring it).
@@ -150,16 +150,10 @@ pub enum Button {
     Middle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppClickAction {
-    NewWindow,
-    CycleWindows,
-    LaunchElevated,
-}
-
 #[derive(Clone, Copy)]
 pub struct ModifiedAppClick {
-    pub action: AppClickAction,
+    /// Ctrl and Shift, used only to match the two clicks of a double click.
+    pub modifiers: (bool, bool),
     pub double_click_time: Duration,
     pub double_click_radius: [f32; 2],
 }
@@ -174,7 +168,7 @@ struct Press {
 
 struct LastModifiedClick {
     id: String,
-    action: AppClickAction,
+    modifiers: (bool, bool),
     at: (f32, f32),
     time: Instant,
 }
@@ -2333,7 +2327,10 @@ impl Dock {
 
     pub fn pointer_down(&mut self, button: Button, p: (f32, f32), app_click: Option<ModifiedAppClick>) {
         let p = self.unfold(p);
-        let app_click = app_click.filter(|_| button == Button::Left && matches!(self.key_at(p), Some(Key::App(_))));
+        let app_click = app_click.filter(|_| {
+            button == Button::Left && matches!(self.key_at(p), Some(Key::App(id))
+                if self.apps.iter().any(|a| a.id == id && a.launch_path.is_some()))
+        });
         if app_click.is_none() {
             self.last_modified_click = None;
         }
@@ -2730,28 +2727,18 @@ impl Dock {
         self.hover_app = None;
         let now = Instant::now();
         if self.last_modified_click.take().is_some_and(|last| {
-            last.id == id && last.action == click.action && now.duration_since(last.time) <= click.double_click_time
+            last.id == id && last.modifiers == click.modifiers && now.duration_since(last.time) <= click.double_click_time
                 && (last.at.0 - at.0).abs() <= click.double_click_radius[0]
                 && (last.at.1 - at.1).abs() <= click.double_click_radius[1]
         }) {
             return None;
         }
-        let app = self.apps.iter().find(|app| app.id == id)?;
-        let command = match click.action {
-            AppClickAction::NewWindow => app.launch_path.clone().map(Command::NewWindow),
-            AppClickAction::LaunchElevated => app.launch_path.clone().map(Command::LaunchElevated),
-            AppClickAction::CycleWindows => {
-                let active = app.windows.iter().find(|window| window.is_active).map(|window| window.hwnd);
-                // The window list follows Z-order, so use handle order to keep the cycle stable as focus changes.
-                let handles = || app.windows.iter().map(|window| window.hwnd);
-                handles().filter(|&hwnd| active.is_none_or(|current| hwnd > current)).min()
-                    .or_else(|| handles().min())
-                    .map(Command::Focus)
-                    .or_else(|| app.launch_path.clone().map(Command::Launch))
-            }
-        }?;
-        self.last_modified_click = Some(LastModifiedClick { id, action: click.action, at, time: now });
-        Some(command)
+        let Some(target) = self.apps.iter().find(|app| app.id == id).and_then(|app| app.launch_path.clone()) else {
+            return self.click_target(&id);
+        };
+        // The launcher reads the held keys itself. Start the configured target even when it has a window open.
+        self.last_modified_click = Some(LastModifiedClick { id, modifiers: click.modifiers, at, time: now });
+        Some(Command::LaunchDirect(target))
     }
 
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {
@@ -3132,17 +3119,14 @@ mod tests {
     }
 
     #[test]
-    fn modified_app_double_clicks_dispatch_once() {
+    fn modified_app_clicks_launch_the_original_shortcut_once() {
         let mut d = dock(Lang::En);
         let p = centre(&d, "b");
-        for (action, expected) in [
-            (AppClickAction::NewWindow, Command::NewWindow("b.lnk".into())),
-            (AppClickAction::LaunchElevated, Command::LaunchElevated("b.lnk".into())),
-        ] {
-            let click = ModifiedAppClick { action, double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
+        for modifiers in [(true, false), (false, true), (true, true)] {
+            let click = ModifiedAppClick { modifiers, double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
             d.pointer_down(Button::Left, p, Some(click));
             assert!(d.pressed_window().is_none());
-            assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(expected));
+            assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::LaunchDirect("b.lnk".into())));
             d.pointer_down(Button::Left, p, Some(click));
             assert!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0).is_none());
         }
@@ -3150,18 +3134,13 @@ mod tests {
     }
 
     #[test]
-    fn control_click_cycles_in_the_same_order_after_focus_changes() {
+    fn modified_click_can_still_focus_a_window_without_a_launch_target() {
         let mut d = dock(Lang::En);
-        let p = centre(&d, "c");
-        let control = ModifiedAppClick { action: AppClickAction::CycleWindows, double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
-        for (order, active, expected) in [([10, 8, 9], 8, 9), ([9, 8, 10], 9, 10), ([10, 9, 8], 10, 8)] {
-            let app = d.apps.iter_mut().find(|app| app.id == "c").unwrap();
-            app.windows = order.into_iter().map(|hwnd| AppWindow { hwnd, title: String::new(), is_minimized: false, is_active: hwnd == active }).collect();
-            d.pointer_down(Button::Left, p, Some(control));
-            assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::Focus(expected)));
-            d.pointer_down(Button::Left, p, Some(control));
-            assert!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0).is_none());
-        }
+        let p = centre(&d, "b");
+        d.apps.iter_mut().find(|app| app.id == "b").unwrap().launch_path = None;
+        let control = ModifiedAppClick { modifiers: (true, false), double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
+        d.pointer_down(Button::Left, p, Some(control));
+        assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::Activate(7)));
     }
 
     #[test]

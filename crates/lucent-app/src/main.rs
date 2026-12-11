@@ -281,18 +281,15 @@ fn key_down(vk: u16) -> bool {
 }
 
 fn modified_app_click(scale: f32) -> Option<dock::ModifiedAppClick> {
-    use dock::AppClickAction;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_CONTROL, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK};
 
-    let action = match (key_down(VK_CONTROL.0), key_down(VK_SHIFT.0)) {
-        (true, true) => AppClickAction::LaunchElevated,
-        (true, false) => AppClickAction::CycleWindows,
-        (false, true) => AppClickAction::NewWindow,
-        (false, false) => return None,
-    };
+    let modifiers = (key_down(VK_CONTROL.0), key_down(VK_SHIFT.0));
+    if modifiers == (false, false) {
+        return None;
+    }
     Some(dock::ModifiedAppClick {
-        action,
+        modifiers,
         double_click_time: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
         double_click_radius: [SM_CXDOUBLECLK, SM_CYDOUBLECLK].map(|metric| unsafe { GetSystemMetrics(metric) } as f32 / (2.0 * scale)),
     })
@@ -495,8 +492,8 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
     let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
         let result = match &cmd {
             Command::Launch(target) => apps_enum::launch(target),
+            Command::LaunchDirect(target) => apps_enum::launch_direct(target),
             Command::NewWindow(target) => apps_enum::launch_new_window(target),
-            Command::LaunchElevated(target) => apps_enum::launch_elevated(target),
             Command::Activate(raw) => activation.expect("activation captured for dock click").map(|action| {
                 genie::apply_activation(HWND(*raw as isize as *mut _), icon.filter(|_| !motion::reduced()), action);
             }),
