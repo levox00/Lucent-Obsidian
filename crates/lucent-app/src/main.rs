@@ -786,14 +786,14 @@ impl Bar {
         }
     }
 
-    /// Capture the areas behind the dock and any flyout, menu or lyrics using its glass.
+    /// Capture the areas behind the dock and its glass overlays.
     /// Also called from `layout`: a live dock draws nothing before its first frame, so it must ask for one first.
     fn sync_capture(&mut self) {
         if !self.live() {
             return;
         }
         let mut target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
-        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.lyrics_capture).chain(self.tooltip_capture) {
+        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.dock.screen_preview_rect()).chain(self.lyrics_capture).chain(self.tooltip_capture) {
             let popup = Self::rect_of(self.to_screen(popup));
             target = RECT {
                 left: target.left.min(popup.left),
@@ -881,16 +881,16 @@ impl Bar {
         };
         // The caption yields to flyouts, so both can use the same backdrop layer.
         let popup = frame.flyout_backdrop.or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
-        let menu = frame.context_menu.map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu }).or(frame.tooltip).map(|top| {
-            backdrop(top, frame.context_menu.is_some() && self.dock.widgets.flyout.is_some())
-        });
+        let menu = frame.context_menu.map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu });
+        let top = menu.or(frame.preview_backdrop).or(frame.tooltip)
+            .map(|top| backdrop(top, menu.is_some() && self.dock.widgets.flyout.is_some()));
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
-        let scene = scene_hash(&glass, popup.as_ref(), menu.as_ref(), &frame.quads, &frame.texts);
+        let scene = scene_hash(&glass, popup.as_ref(), top.as_ref(), &frame.quads, &frame.texts);
         if self.dirty || scene != self.last_scene {
             self.dirty = false;
             self.last_scene = scene;
             self.window.pre_present_notify();
-            if !self.renderer.render(&glass, popup.as_ref(), menu.as_ref(), &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
+            if !self.renderer.render(&glass, popup.as_ref(), top.as_ref(), &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
                 eprintln!("lucent-obsidian: {} frame not presented", self.label);
             }
         }

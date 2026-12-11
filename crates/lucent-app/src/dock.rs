@@ -303,6 +303,7 @@ pub struct Frame {
     /// The capsule, `[x, y, w, h]` CSS px in the window.
     pub pill: [f32; 4],
     pub flyout_backdrop: Option<widgets::Backdrop>,
+    pub preview_backdrop: Option<widgets::Backdrop>,
     pub tooltip: Option<widgets::Backdrop>,
     pub lyrics: Option<crate::lyrics::Caption>,
     pub context_menu: Option<[f32; 4]>,
@@ -624,6 +625,10 @@ impl Dock {
 
     pub fn screen_menu_rect(&self) -> Option<[f32; 4]> {
         self.menu.as_ref().and_then(|menu| self.to_window(menu.rect))
+    }
+
+    pub fn screen_preview_rect(&self) -> Option<[f32; 4]> {
+        self.preview.as_ref().and_then(|preview| self.to_window(preview.rect))
     }
 
     /// Left / right: the strip as painted now folded into a column; None on a top / bottom bar.
@@ -1745,7 +1750,12 @@ impl Dock {
             }
         }
         let wake = [wake, wave_wake, lyric_wake].into_iter().flatten().reduce(f32::min);
-        Frame { pill: self.screen_pill(), flyout_backdrop, tooltip, lyrics, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
+        let preview_backdrop = self.screen_preview_rect().map(|rect| widgets::Backdrop {
+            rect,
+            alpha: self.preview_alpha,
+            style: widgets::BackdropStyle::Menu,
+        });
+        Frame { pill: self.screen_pill(), flyout_backdrop, preview_backdrop, tooltip, lyrics, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
     fn pressed(&self, key: &Key) -> bool {
@@ -1960,13 +1970,8 @@ impl Dock {
         let t = &self.theme;
         let a = self.preview_alpha;
         let rtl = self.rtl();
-        let [x, y, w, h] = pv.rect;
-        p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(preview::CARD_RADIUS).soft(12.0).opacity(a));
-        let fill = [t.menu[0], t.menu[1], t.menu[2], t.menu[3].max(0.94)];
-        p.quad(Quad::new(x, y, w, h, fill).radius(preview::CARD_RADIUS).border(1.0, t.border).opacity(a));
-        if t.sheen[0] > 0.0 {
-            p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(preview::CARD_RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [[1.0, 1.0, 1.0, t.sheen[0]], [1.0, 1.0, 1.0, t.sheen[1]], [1.0, 1.0, 1.0, 0.0]]).opacity(a));
-        }
+        let item_radius = widgets::card_radius(self.radius(), &self.size);
+        let thumb_radius = (item_radius - preview::ITEM_PAD).clamp(0.0, preview::THUMB_RADIUS);
         let layer = self.icons.peek(&pv.icon_key);
         let icon = |p: &mut Painter, r: [f32; 4]| match layer {
             Some(l) => p.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).icon(l).opacity(a)),
@@ -1976,7 +1981,7 @@ impl Dock {
             let [ix, iy, iw, ih] = it.rect;
             let hovered = pv.hover == Some(i);
             if hovered {
-                p.quad(Quad::new(ix, iy, iw, ih, t.card_hover).radius(preview::ITEM_RADIUS).opacity(a));
+                p.quad(Quad::new(ix, iy, iw, ih, t.card_hover).radius(item_radius).opacity(a));
             }
             // Title row: app icon, title, then the close button while hovered (mirrored right to left).
             let cy = iy + preview::ITEM_PAD + preview::TITLE_H / 2.0;
@@ -1992,14 +1997,14 @@ impl Dock {
             if hovered {
                 let c = it.close;
                 let on = self.preview_press == Some(PreviewPress::Window(i, true)) || preview::inside(c, self.cursor);
-                p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(c[2] / 2.0).opacity(a));
+                p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(item_radius.min(c[3] / 2.0)).opacity(a));
                 let style = TextStyle { size: 13.0 * p.s, weight: 600, icons: false };
                 let gw = m.measure("\u{00D7}", style)[0] / p.s;
                 p.text(m, "\u{00D7}", 13.0, 600, false, c[0] + (c[2] - gw) / 2.0, c[1] + c[3] / 2.0, false, color);
             }
             // Thumbnail box: DWM draws the live window over it; a minimized window shows its app icon instead.
             let th = it.thumb;
-            p.quad(Quad::new(th[0], th[1], th[2], th[3], t.card).radius(preview::THUMB_RADIUS).border(1.0, t.border).opacity(a));
+            p.quad(Quad::new(th[0], th[1], th[2], th[3], t.card).radius(thumb_radius).border(1.0, t.border).opacity(a));
             if it.minimized {
                 let s = 36.0;
                 let (tcx, tcy) = (th[0] + th[2] / 2.0, th[1] + th[3] / 2.0 - 9.0);
@@ -2015,7 +2020,7 @@ impl Dock {
             let hovered = preview::inside(r, self.cursor);
             let active = self.preview_press == Some(PreviewPress::Control(action));
             let fill = if hovered || active { t.card_hover } else { t.card };
-            p.quad(Quad::new(r[0], r[1], r[2], r[3], fill).radius(9.0).opacity(a));
+            p.quad(Quad::new(r[0], r[1], r[2], r[3], fill).radius(item_radius.min(r[3] / 2.0)).opacity(a));
             let cy = r[1] + r[3] / 2.0;
             let color = with_alpha(t.text, a);
             let glyph = match action {
@@ -3217,6 +3222,36 @@ mod tests {
         d.frame(0.5, &mut Fixed, 1.0);
         d.frame(0.5, &mut Fixed, 1.0);
         assert!(d.preview.is_none());
+    }
+
+    #[test]
+    fn the_window_preview_uses_the_dock_menu_surface_and_theme() {
+        for (position, theme) in [("bottom", "frost"), ("left", "liquid-glass")] {
+            let mut d = dock(Lang::En);
+            let settings = Settings { position: position.into(), theme: theme.into(), ..d.settings.clone() };
+            d.apply_settings(settings, Lang::En);
+            d.set_window(1024.0, 900.0);
+            d.frame(1.0, &mut Fixed, 1.0);
+
+            let slot = d.rect_of(&Key::App("b".into()), layout::slot_width(&d.size));
+            let [x, y, w, h] = d.to_window(slot).unwrap();
+            d.pointer_move((x + w / 2.0, y + h / 2.0));
+            d.frame(1.0, &mut Fixed, 1.0);
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            let preview = d.preview.as_ref().unwrap();
+            let backdrop = frame.preview_backdrop.expect("themed preview surface");
+            assert_eq!(backdrop.style, widgets::BackdropStyle::Menu);
+            assert_eq!(backdrop.alpha, 1.0);
+            assert_eq!(Some(backdrop.rect), d.screen_preview_rect());
+            assert_eq!(Some(backdrop.rect), d.to_window(preview.rect));
+            assert!(frame.quads[frame.over.0..].iter().all(|q| q.rect != backdrop.rect), "no opaque preview panel");
+            let thumb = d.to_window(preview.items[0].thumb).unwrap();
+            let frame_quad = frame.quads[frame.over.0..].iter().find(|q| q.rect == thumb).expect("thumbnail frame");
+            assert_eq!(frame_quad.fill[0], d.theme.card);
+            assert_eq!(frame_quad.edge[0], d.theme.border);
+            let (_, live) = d.live_thumbs()[0];
+            assert!(live[0] > thumb[0] && live[1] > thumb[1], "the live window sits inside its themed frame");
+        }
     }
 
     #[test]
