@@ -1062,19 +1062,24 @@ pub enum Activation {
     Focus,
 }
 
-/// The click's effect on `hwnd`; Err once the window is gone. Shared by the Tauri dock (genie) and lucent-obsidian.
+fn activation_for_state(hwnd: HWND, foreground: HWND, minimized: bool) -> Activation {
+    if minimized {
+        Activation::Restore
+    } else if hwnd == foreground {
+        Activation::Minimize
+    } else {
+        Activation::Focus
+    }
+}
+
+/// Decide from the actual foreground. The last external window can still be highlighted
+/// in the dock while a Lucent panel has focus.
 pub fn activation(hwnd: HWND) -> Result<Activation, String> {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return Err("window no longer exists".into());
         }
-        Ok(if IsIconic(hwnd).as_bool() {
-            Activation::Restore
-        } else if last_external_foreground() == hwnd.0 as isize {
-            Activation::Minimize
-        } else {
-            Activation::Focus
-        })
+        Ok(activation_for_state(hwnd, GetForegroundWindow(), IsIconic(hwnd).as_bool()))
     }
 }
 
@@ -1141,6 +1146,11 @@ pub fn focus(hwnd: HWND) {
             SwitchToThisWindow(hwnd, true);
         }
     }
+}
+
+/// Make the first focus attempt inside the mouse event. Leave minimized windows to the restore path.
+pub fn try_focus_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && SetForegroundWindow(hwnd).as_bool() }
 }
 
 /// Launcher / pinned-app click. Order: an existing window of the same executable is restored and
@@ -1589,6 +1599,15 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_click_uses_the_actual_foreground_for_minimize() {
+        let app = HWND(std::ptr::without_provenance_mut(1));
+        let settings = HWND(std::ptr::without_provenance_mut(2));
+        assert_eq!(activation_for_state(app, settings, false), Activation::Focus);
+        assert_eq!(activation_for_state(app, app, false), Activation::Minimize);
+        assert_eq!(activation_for_state(app, settings, true), Activation::Restore);
+    }
 
     #[test]
     fn a_pin_is_added_once_and_removed_by_target() {

@@ -474,12 +474,32 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 /// Side effects off the UI thread (launching waits on the shell, closing posts, pins hit SQLite). `icon`: the dock
 /// icon's screen rect for an activation, which then runs the genie (None: Windows' own animation).
 fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
+    // Windows can grant the last input recipient permission to raise a window. Try before
+    // queueing work, and keep the click's original intent if Windows declines that attempt.
+    let activation = match cmd {
+        Command::Activate(raw) => {
+            let hwnd = HWND(raw as isize as *mut _);
+            let activation = apps_enum::activation(hwnd);
+            if activation == Ok(apps_enum::Activation::Focus) && apps_enum::try_focus_visible(hwnd) {
+                let _ = wake.send(());
+                return;
+            }
+            Some(activation)
+        }
+        Command::Focus(raw) if apps_enum::try_focus_visible(HWND(raw as isize as *mut _)) => {
+            let _ = wake.send(());
+            return;
+        }
+        _ => None,
+    };
     let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
         let result = match &cmd {
             Command::Launch(target) => apps_enum::launch(target),
             Command::NewWindow(target) => apps_enum::launch_new_window(target),
             Command::LaunchElevated(target) => apps_enum::launch_elevated(target),
-            Command::Activate(hwnd) => genie::activate_window(*hwnd, icon.filter(|_| !motion::reduced())),
+            Command::Activate(raw) => activation.expect("activation captured for dock click").map(|action| {
+                genie::apply_activation(HWND(*raw as isize as *mut _), icon.filter(|_| !motion::reduced()), action);
+            }),
             Command::Focus(hwnd) => window_previews::focus(*hwnd),
             Command::Close(hwnds) => hwnds.iter().map(|&h| apps_enum::close_window(h)).collect(),
             Command::Kill(hwnds) => kill_windows(hwnds),
@@ -1897,7 +1917,6 @@ impl App {
                 return self.set_start_list(Some(list));
             }
             Command::Activate(hwnd) => {
-                note_foreground(unsafe { GetCurrentProcessId() });
                 // « Animation de fenêtre » off: Windows' own minimize / restore (no icon, no genie).
                 if self.settings.macos_window_animation {
                     icon = self.bars[i].icon_of(*hwnd);
@@ -3791,7 +3810,6 @@ impl ApplicationHandler<UserEvent> for App {
                         // A click that will minimize starts the genie snapshot on the press (< 8 ms to the first frame).
                         if self.settings.macos_window_animation {
                             if let Some(hwnd) = bar.dock.pressed_window() {
-                                note_foreground(unsafe { GetCurrentProcessId() });
                                 genie::genie_prepare(hwnd);
                             }
                         }
