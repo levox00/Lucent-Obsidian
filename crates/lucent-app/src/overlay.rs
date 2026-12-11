@@ -23,12 +23,12 @@ pub fn overlay_style(style: u32) -> u32 {
     (style & !(WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)) | WS_POPUP.0
 }
 
-pub fn prepare(hwnd: HWND, exclude_from_capture: bool) {
+pub fn prepare(hwnd: HWND, exclude_from_capture: bool, dock: bool) {
     use windows::Win32::UI::Shell::SetWindowSubclass;
     use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE};
     unsafe {
         // Before anything else: the subclass that keeps Windows from painting a caption band (see `overlay_proc`).
-        let _ = SetWindowSubclass(hwnd, Some(overlay_proc), OVERLAY_SUBCLASS, 0);
+        let _ = SetWindowSubclass(hwnd, Some(overlay_proc), OVERLAY_SUBCLASS, usize::from(dock));
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         if overlay_style(style) != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, overlay_style(style) as i32 as isize);
@@ -159,8 +159,17 @@ fn clear_foreign_blur(hwnd: HWND) {
 /// caption: activating the dock (a keyboard flyout, the Start menu) or losing activation sent WM_NCACTIVATE, and
 /// DefWindowProc painted the title bar on the layered window. lParam -1 = « do not repaint the non-client area »
 /// (the Tauri dock's fix for #36 / #23); winit still sees the message for its focus state.
-unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM, _id: usize, _data: usize) -> windows::Win32::Foundation::LRESULT {
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM, _id: usize, dock: usize) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{HTCLIENT, MA_ACTIVATE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE};
+    // Let Windows move focus out of native Start on the physical click. Keep this mouse-down in
+    // the queue so the dock processes the same click and can hand focus to the selected app.
+    if dock != 0 && msg == WM_MOUSEACTIVATE
+        && lparam.0 as u16 == HTCLIENT as u16 && (lparam.0 >> 16) as u16 == WM_LBUTTONDOWN as u16
+        && lucent_core::win32::win_key::native_start_open()
+    {
+        return windows::Win32::Foundation::LRESULT(MA_ACTIVATE as isize);
+    }
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE {
         return unsafe { DefSubclassProc(hwnd, msg, wparam, windows::Win32::Foundation::LPARAM(-1)) };
     }
@@ -461,7 +470,7 @@ mod tests {
             let back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!(""), WS_POPUP | WINDOW_STYLE(6), 200, 200, 200, 200, None, None, None, None).unwrap();
             show_no_activate(back, true);
             let over = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("Static"), w!(""), WS_POPUP, 200, 200, 200, 200, None, None, None, None).unwrap();
-            prepare(over, false);
+            prepare(over, false, true);
             show_no_activate(over, true);
             pump(500);
             let clear = pixel();

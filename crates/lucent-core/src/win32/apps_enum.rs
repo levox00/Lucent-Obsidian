@@ -1148,9 +1148,79 @@ pub fn focus(hwnd: HWND) {
     }
 }
 
-/// Make the first focus attempt inside the mouse event. Leave minimized windows to the restore path.
-pub fn try_focus_visible(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && SetForegroundWindow(hwnd).as_bool() }
+/// A foreground request from a real dock click, verified off the UI thread.
+pub struct ClickFocus {
+    target: isize,
+    previous: isize,
+    input: Option<u32>,
+    requested: bool,
+}
+
+impl ClickFocus {
+    pub fn begin(hwnd: HWND) -> Option<Self> {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return None;
+            }
+            let previous = GetForegroundWindow().0 as isize;
+            let input = last_input_tick();
+            let requested = SetForegroundWindow(hwnd).as_bool();
+            Some(Self { target: hwnd.0 as isize, previous, input, requested })
+        }
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        let hwnd = HWND(self.target as *mut _);
+        if self.requested {
+            wait_for_activation(hwnd);
+        }
+        let front = unsafe { GetForegroundWindow() };
+        if owns_foreground(hwnd, front) {
+            return Ok(());
+        }
+        if !retry_click_focus(self.previous, front.0 as isize, self.input, last_input_tick()) {
+            return Ok(());
+        }
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return Err("target window is gone".into());
+        }
+        focus(hwnd);
+        wait_for_activation(hwnd);
+        if owns_foreground(hwnd, unsafe { GetForegroundWindow() }) {
+            Ok(())
+        } else {
+            Err("requested window did not become the foreground window".into())
+        }
+    }
+}
+
+fn retry_click_focus(previous: isize, current: isize, click_input: Option<u32>, last_input: Option<u32>) -> bool {
+    click_input.is_some() && click_input == last_input && (current == previous || current == 0)
+}
+
+fn last_input_tick() -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe { GetLastInputInfo(&mut info).as_bool() }.then_some(info.dwTime)
+}
+
+fn owns_foreground(hwnd: HWND, foreground: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+    if hwnd == foreground {
+        return true;
+    }
+    // An app can bring up its owned dialog instead of the main window.
+    let owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    !owner.is_invalid() && unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == owner
+}
+
+fn wait_for_activation(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_BLOCK, WM_NULL};
+    // The target receives cross-thread activation asynchronously. A bounded message lets
+    // it finish that work while the dock remains responsive, even if the target is hung.
+    unsafe {
+        let _ = SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, 120, None);
+    }
 }
 
 /// Launcher / pinned-app click. Order: an existing window of the same executable is restored and
@@ -1597,6 +1667,15 @@ mod tests {
         assert_eq!(activation_for_state(app, settings, false), Activation::Focus);
         assert_eq!(activation_for_state(app, app, false), Activation::Minimize);
         assert_eq!(activation_for_state(app, settings, true), Activation::Restore);
+    }
+
+    #[test]
+    fn dock_focus_retries_only_while_the_same_click_is_current() {
+        assert!(retry_click_focus(8, 8, Some(12), Some(12)));
+        assert!(retry_click_focus(8, 0, Some(12), Some(12)));
+        assert!(!retry_click_focus(8, 9, Some(12), Some(12)));
+        assert!(!retry_click_focus(8, 8, Some(12), Some(13)));
+        assert!(!retry_click_focus(8, 8, None, None));
     }
 
     #[test]

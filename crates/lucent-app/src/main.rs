@@ -335,7 +335,7 @@ fn start_cursor_thread(index: usize, id: WindowId, proxy: EventLoopProxy<UserEve
 }
 
 /// The app list (`apps_enum::list_apps`, the same as the Tauri dock's), sent only when it changed. Also records the
-/// last foreground window outside Lucent, which decides whether a click focuses or minimizes.
+/// last foreground window outside Lucent for the dock's active indicator.
 fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
     let _ = std::thread::Builder::new().name("lucent-apps".into()).spawn(move || {
         let own = unsafe { GetCurrentProcessId() };
@@ -471,25 +471,25 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 /// Side effects off the UI thread (launching waits on the shell, closing posts, pins hit SQLite). `icon`: the dock
 /// icon's screen rect for an activation, which then runs the genie (None: Windows' own animation).
 fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
-    // Windows can grant the last input recipient permission to raise a window. Try before
-    // queueing work, and keep the click's original intent if Windows declines that attempt.
-    let activation = match cmd {
+    // Begin the focus request in the mouse event. Verifying the target must not block drawing.
+    let (activation, focus) = match cmd {
         Command::Activate(raw) => {
             let hwnd = HWND(raw as isize as *mut _);
             let activation = apps_enum::activation(hwnd);
-            if activation == Ok(apps_enum::Activation::Focus) && apps_enum::try_focus_visible(hwnd) {
-                let _ = wake.send(());
-                return;
-            }
-            Some(activation)
+            let focus = if activation == Ok(apps_enum::Activation::Focus) { apps_enum::ClickFocus::begin(hwnd) } else { None };
+            (Some(activation), focus)
         }
-        Command::Focus(raw) if apps_enum::try_focus_visible(HWND(raw as isize as *mut _)) => {
+        Command::Focus(raw) => (None, apps_enum::ClickFocus::begin(HWND(raw as isize as *mut _))),
+        _ => (None, None),
+    };
+    let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
+        if let Some(focus) = focus {
+            if let Err(e) = focus.finish() {
+                lucent_core::win32::exit_log(&format!("lucent-obsidian: dock focus: {e}"));
+            }
             let _ = wake.send(());
             return;
         }
-        _ => None,
-    };
-    let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
         let result = match &cmd {
             Command::Launch(target) => apps_enum::launch(target),
             Command::LaunchDirect(target) => apps_enum::launch_direct(target),
@@ -1467,7 +1467,7 @@ impl App {
         let shared = if index > 0 && self.body == Body::Live && (self.snapshot() || !self.settings.glass_all_monitors) { Body::Solid } else { self.body };
         let body = own_body(shared, &dock.settings);
         let capture_visible = self.snapshot();
-        overlay::prepare(hwnd, !capture_visible && dxgi_capture::live_supported());
+        overlay::prepare(hwnd, !capture_visible && dxgi_capture::live_supported(), true);
 
         let instance = lucent_render::instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("create_surface: {e}"))?;
