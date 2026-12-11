@@ -3804,9 +3804,14 @@ impl ApplicationHandler<UserEvent> for App {
                         let modifier = (button == Button::Left).then(|| modified_app_click(bar.scale as f32)).flatten();
                         bar.dock.pointer_down(button, p, modifier);
                         bar.shared.resizing.store(bar.dock.resizing(), Ordering::Relaxed);
-                        // A click that will minimize starts the genie snapshot on the press (< 8 ms to the first frame).
-                        if self.settings.macos_window_animation {
-                            if let Some(hwnd) = bar.dock.pressed_window() {
+                        if let Some(hwnd) = bar.dock.pressed_window() {
+                            // Native Start may still be in front if the no-activate dock did not
+                            // receive WM_MOUSEACTIVATE. Take the focus on the actual app press.
+                            if win_key::native_start_open() {
+                                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(bar.hwnd) };
+                            }
+                            // A click that will minimize starts the genie snapshot on the press.
+                            if self.settings.macos_window_animation {
                                 genie::genie_prepare(hwnd);
                             }
                         }

@@ -1154,6 +1154,7 @@ pub struct ClickFocus {
     previous: isize,
     input: Option<u32>,
     requested: bool,
+    delegated: bool,
 }
 
 impl ClickFocus {
@@ -1164,8 +1165,12 @@ impl ClickFocus {
             }
             let previous = GetForegroundWindow().0 as isize;
             let input = last_input_tick();
+            // The async raise is applied on the target's input thread. Grant the clicked process
+            // foreground permission while our dock still owns the user's input.
+            let pid = window_pid(hwnd);
+            let delegated = pid != 0 && AllowSetForegroundWindow(pid).is_ok();
             let requested = SetForegroundWindow(hwnd).as_bool();
-            Some(Self { target: hwnd.0 as isize, previous, input, requested })
+            Some(Self { target: hwnd.0 as isize, previous, input, requested, delegated })
         }
     }
 
@@ -1181,17 +1186,53 @@ impl ClickFocus {
         if !retry_click_focus(self.previous, front.0 as isize, self.input, last_input_tick()) {
             return Ok(());
         }
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return Err("target window is gone".into());
+        if !unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+            return Ok(());
         }
-        focus(hwnd);
+        // A visible window needs a Z-order activation, with its current size and placement intact.
+        // SW_RESTORE is for minimized windows and can unmaximize or unsnap a window.
+        let raised = raise_visible_window(hwnd);
+        if raised.is_ok() {
+            // Unlike SetForegroundWindow, ASYNCWINDOWPOS posts work to the target queue.
+            // Allow time for it to be processed and stop if a newer action takes priority.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+            loop {
+                let front = unsafe { GetForegroundWindow() };
+                if owns_foreground(hwnd, front) || !retry_click_focus(self.previous, front.0 as isize, self.input, last_input_tick()) {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let front = unsafe { GetForegroundWindow() };
+        if owns_foreground(hwnd, front) || !retry_click_focus(self.previous, front.0 as isize, self.input, last_input_tick()) {
+            return Ok(());
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return Ok(());
+            }
+            // Keep the existing shell switch path for a window that refused the position request.
+            SwitchToThisWindow(hwnd, true);
+        }
         wait_for_activation(hwnd);
         if owns_foreground(hwnd, unsafe { GetForegroundWindow() }) {
-            Ok(())
-        } else {
-            Err("requested window did not become the foreground window".into())
+            return Ok(());
         }
+        Err(format!(
+            "window did not become foreground (request accepted: {}, permission delegated: {}, raise queued: {})",
+            self.requested, self.delegated, raised.is_ok(),
+        ))
     }
+}
+
+fn raise_visible_window(hwnd: HWND) -> windows::core::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos};
+    let flags = SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags) }
 }
 
 fn retry_click_focus(previous: isize, current: isize, click_input: Option<u32>, last_input: Option<u32>) -> bool {
