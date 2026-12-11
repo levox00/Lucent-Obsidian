@@ -2,7 +2,7 @@
 
 A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine.
 
-### [Download Lucent Obsidian for Windows](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest)
+### [Download the Lucent Obsidian fork for Windows](https://github.com/levox00/Lucent-Obsidian/releases/latest)
 
 1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
 2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.
@@ -19,23 +19,24 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 - **File Shelf.** Drop files on the bar to keep them one click away.
 - **Games.** The bar hides in front of a game and gives its memory back while you play.
 - **Your look.** Thirteen themes in glass, stone and plain colours, your own picture or GIF as the Start button or as an app's icon, a bar on any edge and on every screen.
+- **Recipes.** In Settings → Modules & Recipes, export your dock layout and appearance as a `.lucent-recipe.json` file or import and apply a recipe.
 - Pinned and open apps, search, calendar, weather, prayer times, system stats, clipboard history and the other widgets of Lucent.
 
 ![The themes of Lucent Obsidian](docs/themes.jpg)
 
 ## Coming from Lucent
 
-Press the update button in Lucent's Settings, or run the installer above. Lucent Obsidian takes its place: the old app is uninstalled and your settings, pinned apps, widgets and pictures are copied on the first start. The old data stays in `%APPDATA%\lucent` as a backup.
+Run the fork installer above. Lucent Obsidian takes the place of the old app and copies your settings, pinned apps, widgets and pictures on the first start. The old data stays in `%APPDATA%\lucent` as a backup.
 
 If you installed Lucent with the `.msi` file, Windows asks for administrator rights to remove it.
 
-Not in Lucent Obsidian yet: tray icons kept on the bar, custom CSS, and recipe import and export. [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6) stays available if you need them.
+Not in Lucent Obsidian yet: tray icons kept on the bar and custom CSS. [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6) stays available if you need them.
 
 ## Good to know
 
 - Windows 10 or 11, 64-bit. Live glass needs Windows 10 version 2004 or later; older builds keep a frosted surface.
 - **Ctrl + Alt + Shift + R** gives the Windows taskbar back at any time.
-- Updates: the app checks this repository's releases and installs one only when you ask for it. Each update is checked against a SHA-256 hash and a signature before it runs.
+- Download new fork releases from this repository's Releases page. The in-app updater still uses the upstream Lucent Obsidian feed and verifies the upstream signature and SHA-256 hash before installing.
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
 - Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
 - 14 languages, Arabic and Persian right to left.

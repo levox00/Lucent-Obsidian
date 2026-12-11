@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lucent_core::host::HostRef;
 use lucent_core::providers::{api_poller, prayer_times};
-use lucent_core::storage::{media, secrets, shelf};
+use lucent_core::storage::{media, profiles, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
@@ -24,6 +24,8 @@ use super::Need;
 pub enum ProfileOp {
     /// Save the current setup as a new profile (and make it the active one).
     New,
+    /// Save the current setup into an existing profile.
+    SaveChanges(String),
     Switch(String),
     Delete(String),
     Rename(String, String),
@@ -153,7 +155,7 @@ pub enum Act {
     Unpin(String),
     /// Run an app's uninstaller (launch target, name); a Store app is removed.
     Uninstall(String, String),
-    /// Profiles: an operation (main.rs), or a read into the data key `profiles` ({ active, names }).
+    /// Profiles: an operation (main.rs), or a read into `profiles` ({ active, names, changed }).
     Profile(ProfileOp),
     LoadProfiles,
     /// Lucent's own settings (the Step 4 hook; main.rs runs it).
@@ -760,8 +762,15 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::Uninstall(target, name) => uninstall(target, name),
         Act::LoadProfiles => {
-            let ps = lucent_core::storage::profiles::Profiles::load(host.db());
-            emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names() }));
+            let ps = profiles::Profiles::load(host.db());
+            let changed: Vec<&str> = match profiles::snapshot(host.db(), &host.settings()) {
+                Ok(setup) => ps.list.iter().filter(|p| p.has_changes(&setup)).map(|p| p.name.as_str()).collect(),
+                Err(e) => {
+                    eprintln!("lucent-obsidian: profile setup: {e}");
+                    Vec::new()
+                }
+            };
+            emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names(), "changed": changed }));
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::Unpin(_) | Act::LucentSettings | Act::Toast(_) => {}

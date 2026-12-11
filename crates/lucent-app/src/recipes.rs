@@ -1,0 +1,385 @@
+//! Portable dock recipes, compatible with the Lucent v1 recipe file.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use lucent_core::i18n::{Lang, ui};
+use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_DRAG_OFFSET, MAX_START_WIDTH, MIN_BAR_HEIGHT, Settings};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::settings::{OLD_THEMES, THEMES, TINTS};
+use crate::widgets::Item;
+
+const FORMAT: &str = "lucent-recipe";
+const VERSION: u64 = 1;
+const MAX_BYTES: usize = 256 * 1024;
+const MAX_ITEMS: usize = 60;
+const SIZES: [&str; 4] = ["xs", "compact", "medium", "large"];
+const FILENAME: &str = "lucent-dock.lucent-recipe.json";
+
+#[derive(Debug)]
+pub enum Error {
+    Size,
+    Json,
+    Format,
+    Version,
+    Empty,
+    Io(String),
+}
+
+impl Error {
+    pub fn message(&self, lang: Lang) -> String {
+        ui(
+            lang,
+            match self {
+                Self::Size => "recipes.error.size",
+                Self::Json => "recipes.error.json",
+                Self::Format => "recipes.error.format",
+                Self::Version => "recipes.error.version",
+                Self::Empty => "recipes.error.empty",
+                Self::Io(reason) => return format!("{} · {reason}", ui(lang, "common.error")),
+            },
+        )
+        .into()
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+#[derive(Debug)]
+pub enum FileResult {
+    Imported(Recipe),
+    Exported(PathBuf),
+}
+
+#[derive(Debug, Serialize)]
+pub struct Recipe {
+    format: &'static str,
+    version: u64,
+    pub name: String,
+    pub description: String,
+    settings: Map<String, Value>,
+    layout: Vec<Widget>,
+    /// Legacy files use an empty layout for appearance only. An explicit clear round-trips an empty Obsidian dock.
+    #[serde(rename = "clearLayout", skip_serializing_if = "Option::is_none")]
+    clear_layout: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Widget {
+    widget_id: &'static str,
+    span: &'static str,
+}
+
+fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
+    let mut look = Map::new();
+    for (key, value) in raw {
+        let text = value.as_str().unwrap_or_default();
+        let range = |min, max| value.as_f64().is_some_and(|n| (min..=max).contains(&n));
+        let valid = match key.as_str() {
+            "theme" => THEMES.contains(&text) || OLD_THEMES.contains(&text) || text == "white",
+            "size" => SIZES.contains(&text),
+            "position" => matches!(text, "bottom" | "top" | "left" | "right"),
+            "glassTint" => TINTS.contains(&text),
+            "accent" => crate::ui::theme::hex(text).is_some(),
+            "autoHideStyle" => matches!(text, "slide" | "fade" | "scale"),
+            "glassFrostLevel" => range(0.0, 1.0),
+            "glassRefraction" => range(0.5, 2.0),
+            "dockRadius" => range(8.0, 34.0),
+            "dockOffset" => range(0.0, MAX_DRAG_OFFSET),
+            "dockContentHeight" => range(MIN_BAR_HEIGHT, MAX_BAR_HEIGHT),
+            "dockExtraHeight" => range(0.0, MAX_BAR_EXTRA),
+            "musicBulge" => range(0.0, 2.0),
+            "startButtonWidth" => range(1.0, MAX_START_WIDTH),
+            "startSlot" => value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+            "glassBulge"
+            | "clearMode"
+            | "musicAmbiance"
+            | "autoHideDock"
+            | "fullWidth"
+            | "adaptiveBar"
+            | "barOutline"
+            | "soundWave"
+            | "startButtonWindowsLogo" => value.is_boolean(),
+            _ => false,
+        };
+        if valid {
+            look.insert(
+                key.clone(),
+                if key == "theme" && text == "white" {
+                    json!("frost")
+                } else {
+                    value.clone()
+                },
+            );
+        }
+    }
+    look
+}
+
+fn clean_text(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(limit)
+        .collect()
+}
+
+fn layout<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Widget> {
+    let mut apps = false;
+    items
+        .take(MAX_ITEMS)
+        .filter_map(|(id, span)| {
+            let def = crate::picker::def(id)?;
+            if def.id == "apps" && std::mem::replace(&mut apps, true) {
+                return None;
+            }
+            let sizes = def.sizes;
+            let span = sizes.iter().copied().find(|&s| s == span).unwrap_or(sizes[0]);
+            Some(Widget { widget_id: def.id, span })
+        })
+        .collect()
+}
+
+impl Recipe {
+    pub fn capture(lang: Lang, settings: &Settings, items: &[Item]) -> Result<Self, Error> {
+        if items.len() > MAX_ITEMS {
+            return Err(Error::Size);
+        }
+        let Value::Object(mut settings_json) = serde_json::to_value(settings).map_err(|_| Error::Json)? else {
+            return Err(Error::Format);
+        };
+        let (size, _) = settings.size.split_once('/').unwrap_or((&settings.size, ""));
+        settings_json.insert("size".into(), json!(if SIZES.contains(&size) { size } else { "medium" }));
+        settings_json.insert("dockContentHeight".into(), json!(settings.dock_content_height()));
+        settings_json.insert("dockExtraHeight".into(), json!(settings.dock_extra_height()));
+        Ok(Self {
+            format: FORMAT,
+            version: VERSION,
+            name: ui(lang, "recipes.myDock").into(),
+            description: String::new(),
+            settings: appearance(&settings_json),
+            layout: layout(items.iter().map(|item| (item.widget.as_str(), item.span.as_str()))),
+            clear_layout: items.is_empty().then_some(true),
+        })
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::Size);
+        }
+        let data: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).map_err(|_| Error::Json)?;
+        if !matches!(data["format"].as_str(), Some(FORMAT | "wingloss-recipe" | "winglass-recipe")) {
+            return Err(Error::Format);
+        }
+        if data["version"].as_u64() != Some(VERSION) {
+            return Err(Error::Version);
+        }
+        let settings = data["settings"].as_object().map(appearance).unwrap_or_default();
+        let raw_layout = data["layout"].as_array();
+        let layout = layout(raw_layout.into_iter().flatten().map(|item| {
+            (
+                item["widgetId"].as_str().unwrap_or_default(),
+                item["span"].as_str().unwrap_or_default(),
+            )
+        }));
+        let clear_layout = (raw_layout.is_some_and(Vec::is_empty) && data["clearLayout"].as_bool() == Some(true)).then_some(true);
+        if layout.is_empty() && settings.is_empty() && clear_layout.is_none() {
+            return Err(Error::Empty);
+        }
+        Ok(Self {
+            format: FORMAT,
+            version: VERSION,
+            name: clean_text(data["name"].as_str().unwrap_or_default(), 60),
+            description: clean_text(data["description"].as_str().unwrap_or_default(), 200),
+            settings,
+            layout,
+            clear_layout,
+        })
+    }
+
+    pub fn has_layout(&self) -> bool {
+        !self.layout.is_empty() || self.clear_layout == Some(true)
+    }
+
+    pub fn display_name(&self, lang: Lang) -> &str {
+        if self.name.is_empty() {
+            ui(lang, "recipes.untitled")
+        } else {
+            &self.name
+        }
+    }
+
+    pub fn items(&self) -> Vec<Item> {
+        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        self.layout
+            .iter()
+            .enumerate()
+            .map(|(i, item)| Item {
+                instance: format!("{}-{stamp:x}{i:x}", item.widget_id),
+                widget: item.widget_id.into(),
+                span: crate::picker::span_of(item.span),
+            })
+            .collect()
+    }
+
+    pub fn apply(&self, settings: &mut Settings) -> Result<(), Error> {
+        let Value::Object(mut current) = serde_json::to_value(&*settings).map_err(|_| Error::Json)? else {
+            return Err(Error::Format);
+        };
+        current.extend(self.settings.clone());
+        let mut updated: Settings = serde_json::from_value(Value::Object(current)).map_err(|_| Error::Json)?;
+        if let Some(height) = self.settings.get("dockContentHeight").and_then(Value::as_f64) {
+            updated.set_dock_content_height(height);
+        }
+        if let Some(extra) = self.settings.get("dockExtraHeight").and_then(Value::as_f64) {
+            updated.set_dock_extra_height(extra);
+        }
+        *settings = updated;
+        Ok(())
+    }
+
+    fn read(path: &Path) -> Result<Self, Error> {
+        let mut bytes = Vec::new();
+        File::open(path)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        Self::parse(&bytes)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), Error> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|_| Error::Json)?;
+        let tmp = path.with_extension(format!(
+            "lucent-{}-{}.tmp",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        let result = written.and_then(|_| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result.map_err(Error::from)
+    }
+}
+
+pub fn file_dialog(owner: isize, lang: Lang, export: Option<Recipe>) -> Result<Option<FileResult>, Error> {
+    if let Some(mut recipe) = export {
+        let Some(path) = crate::overlay::pick_save(owner, ui(lang, "recipes.export"), FILENAME).map_err(Error::Io)? else {
+            return Ok(None);
+        };
+        if let Some(name) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|_| path.file_name().is_some_and(|n| n != FILENAME))
+        {
+            recipe.name = clean_text(name.strip_suffix(".lucent-recipe").unwrap_or(name), 60);
+        }
+        recipe.write(&path)?;
+        Ok(Some(FileResult::Exported(path)))
+    } else {
+        let Some(path) = crate::overlay::pick_recipe(owner, ui(lang, "recipes.import")).map_err(Error::Io)? else {
+            return Ok(None);
+        };
+        Ok(Some(FileResult::Imported(Recipe::read(&path)?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipe_file_round_trip_keeps_the_look_and_widget_order() {
+        let settings = Settings {
+            size: "66/14".into(),
+            theme: "old-cobalt".into(),
+            adaptive_bar: true,
+            dock_offset: 23.0,
+            start_button_image_path: Some("private-image.png".into()),
+            custom_css: "private-css".into(),
+            ..Settings::default()
+        };
+        let items = crate::widgets::layout(None, &[]);
+        let export = Recipe::capture(Lang::En, &settings, &items).unwrap();
+        let path = std::env::temp_dir().join(format!("lucent-recipe-test-{}.json", std::process::id()));
+        export.write(&path).unwrap();
+        export.write(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let imported = Recipe::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["format"], FORMAT);
+        assert_eq!(file["version"], VERSION);
+        assert!(file["settings"].get("startButtonImagePath").is_none());
+        assert!(file["settings"].get("customCss").is_none());
+        assert!(file["layout"][0].get("instanceId").is_none());
+        let mut current = Settings::default();
+        imported.apply(&mut current).unwrap();
+        assert_eq!(current.size, "66/14");
+        assert_eq!(current.theme, "old-cobalt");
+        assert_eq!(current.dock_offset, 23.0);
+        assert!(current.adaptive_bar);
+        let widgets = |items: &[Item]| items.iter().map(|i| (i.widget.clone(), i.span)).collect::<Vec<_>>();
+        assert_eq!(widgets(&imported.items()), widgets(&items));
+    }
+
+    #[test]
+    fn legacy_recipes_ignore_unrecognised_fields_and_widgets() {
+        let old = br#"{
+            "format":"winglass-recipe", "version":1, "name":"  Example\n  ",
+            "settings":{"theme":"white", "glassFrostLevel":9, "clearMode":true,
+                        "taskbarMode":"native", "captureVisible":true, "startButtonImagePath":"C:\\private.png"},
+            "layout":[{"widgetId":"apps","span":"3x1"}, {"widgetId":"apps"},
+                      {"widgetId":"unknown"}, {"widgetId":"clock","span":"invalid"}]
+        }"#;
+        let recipe = Recipe::parse(old).unwrap();
+        assert_eq!(recipe.name, "Example");
+        let mut current = Settings {
+            taskbar_mode: "auto_hide".into(),
+            capture_visible: false,
+            ..Default::default()
+        };
+        let frost = current.glass_frost_level;
+        recipe.apply(&mut current).unwrap();
+        assert_eq!(current.theme, "frost");
+        assert_eq!(current.glass_frost_level, frost);
+        assert!(current.clear_mode);
+        assert_eq!(current.taskbar_mode, "auto_hide");
+        assert!(!current.capture_visible);
+        assert!(current.start_button_image_path.is_none());
+        let items = recipe.items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].span, crate::widgets::Span::Auto);
+        assert_eq!(items[1].widget, "clock");
+    }
+
+    #[test]
+    fn refuses_bad_files_and_keeps_appearance_only_imports_separate() {
+        assert!(matches!(Recipe::parse(&vec![0; MAX_BYTES + 1]), Err(Error::Size)));
+        assert!(matches!(Recipe::parse(b"{"), Err(Error::Json)));
+        assert!(matches!(Recipe::parse(b"[]"), Err(Error::Format)));
+        assert!(matches!(
+            Recipe::parse(br#"{"format":"lucent-recipe","version":2}"#),
+            Err(Error::Version)
+        ));
+        assert!(matches!(
+            Recipe::parse(br#"{"format":"lucent-recipe","version":1,"settings":{"monitor":"private"},"layout":[{}]}"#),
+            Err(Error::Empty)
+        ));
+        let looks = Recipe::parse(br#"{"format":"lucent-recipe","version":1,"settings":{"theme":"frost"},"layout":[]}"#).unwrap();
+        assert!(!looks.has_layout());
+        let empty = Recipe::capture(Lang::En, &Settings::default(), &[]).unwrap();
+        assert!(Recipe::parse(&serde_json::to_vec(&empty).unwrap()).unwrap().has_layout());
+    }
+}

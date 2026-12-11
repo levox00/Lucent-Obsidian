@@ -221,34 +221,60 @@ async fn fetch_chatgpt(ctx: &Ctx) -> R<Outcome> {
     if let Some(account) = account {
         req = req.header("ChatGPT-Account-Id", account);
     }
-    let v = send_json(req).await?;
+    let usage = send_json(req).await?;
+    Ok(Outcome::Data(parse_chatgpt_usage(&usage, Utc::now())?))
+}
+
+fn chatgpt_plan_label(raw: &str) -> Option<&str> {
+    let plan = raw.trim();
+    Some(match plan.to_ascii_lowercase().as_str() {
+        "" | "unknown" => return None,
+        "free" => "Free",
+        "go" => "Go",
+        "plus" => "Plus",
+        "prolite" => "Pro 100",
+        "pro" => "Pro 200",
+        "promax" => "Pro 500",
+        "team" | "self_serve_business_usage_based" => "Business",
+        "self_serve_business_prolite" => "Business Premium",
+        "business" | "enterprise" | "ent26" | "enterprise_cbp_usage_based" => "Enterprise",
+        "enterprise_cbp_automation" => "Enterprise (Automation)",
+        "edu" => "Edu",
+        _ => plan,
+    })
+}
+
+fn parse_chatgpt_usage(v: &Value, now: DateTime<Utc>) -> R<Value> {
     let mut tiers = Vec::new();
     for key in ["primary_window", "secondary_window"] {
-        let Some(w) = path(&v, &format!("rate_limit.{key}")).filter(|w| !w.is_null()) else { continue };
-        let pct = w.get("used_percent").and_then(num).unwrap_or(0.0);
-        let window = w.get("limit_window_seconds").and_then(num);
+        let w = &v["rate_limit"][key];
+        let Some(pct) = w.get("used_percent").and_then(num).filter(|p| p.is_finite()) else { continue };
+        let window = w.get("limit_window_seconds").and_then(num).filter(|s| s.is_finite() && *s > 0.0);
         let reset = w
             .get("reset_at")
             .and_then(num)
+            .filter(|s| s.is_finite() && *s > 0.0)
             .and_then(epoch_to_iso)
             .or_else(|| {
                 w.get("reset_after_seconds")
                     .and_then(num)
-                    .map(|s| (Utc::now() + ChronoDuration::seconds(s as i64)).to_rfc3339())
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .and_then(|s| ChronoDuration::try_seconds(s as i64))
+                    .and_then(|d| now.checked_add_signed(d))
+                    .map(|d| d.to_rfc3339())
             });
         let label = match window {
-            Some(s) if s >= 6.0 * 86400.0 => "Weekly",
-            Some(s) if s <= 6.0 * 3600.0 => "5h",
-            _ if key == "primary_window" => "5h",
-            _ => "Weekly",
+            Some(18_000.0) => "5h",
+            Some(604_800.0) => "Weekly",
+            _ => "Usage limit",
         };
         tiers.push(tier(key, label, pct, reset, window));
     }
-    if tiers.is_empty() {
-        return Err("usage response contained no rate-limit windows".into());
+    let plan = v["plan_type"].as_str().and_then(chatgpt_plan_label);
+    if tiers.is_empty() && plan.is_none() {
+        return Err("usage response contained no plan or rate-limit windows".into());
     }
-    let plan = v.get("plan_type").and_then(|p| p.as_str()).map(String::from);
-    Ok(Outcome::Data(json!({ "provider": "ChatGPT", "plan": plan, "tiers": tiers })))
+    Ok(json!({ "provider": "ChatGPT", "plan": plan, "tiers": tiers }))
 }
 
 const GEMINI_NO_PROJECT: &str = "Google has not set up Gemini Code Assist for this account yet: run `gemini` once and send it a message, then refresh. Work or school accounts also need a Google Cloud project id (paste it below).";
@@ -1141,7 +1167,7 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             tier("seven_day", "Weekly", 86.0 + 3.0 * wave(7200.0, 1.0), Some((Utc::now() + ChronoDuration::days(2)).to_rfc3339()), Some(604800.0)),
             tier("seven_day_opus", "Opus", 31.0 + 6.0 * wave(5400.0, 2.0), Some((Utc::now() + ChronoDuration::days(2)).to_rfc3339()), Some(604800.0)),
         ]}),
-        "chatgpt" => json!({ "provider": "ChatGPT", "plan": "plus", "tiers": [
+        "chatgpt" => json!({ "provider": "ChatGPT", "plan": "Plus", "tiers": [
             tier("primary_window", "5h", 38.0 + 15.0 * wave(2400.0, 0.0), sim_reset(3), Some(18000.0)),
             tier("secondary_window", "Weekly", 54.0, Some((Utc::now() + ChronoDuration::days(4)).to_rfc3339()), Some(604800.0)),
         ]}),
@@ -1308,6 +1334,52 @@ pub async fn run(app: HostRef) {
                 refresh(&app, "weather").await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_tests {
+    use super::*;
+
+    #[test]
+    fn a_single_primary_weekly_window_is_a_pro_100_weekly_limit() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let usage = json!({
+            "plan_type": "prolite",
+            "rate_limit": {
+                "primary_window": {"used_percent": 37, "limit_window_seconds": 604800, "reset_after_seconds": 3000},
+                "secondary_window": null
+            }
+        });
+        let parsed = parse_chatgpt_usage(&usage, now).unwrap();
+        assert_eq!(parsed["plan"], "Pro 100");
+        let windows = parsed["tiers"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["key"], "primary_window");
+        assert_eq!(windows[0]["label"], "Weekly");
+        assert_eq!(windows[0]["windowSeconds"], 604800.0);
+        assert_eq!(windows[0]["resetsAt"], (now + ChronoDuration::seconds(3000)).to_rfc3339());
+    }
+
+    #[test]
+    fn reports_only_valid_windows_and_does_not_guess_a_missing_duration() {
+        let now = Utc::now();
+        let parsed = parse_chatgpt_usage(&json!({"plan_type": "plus", "rate_limit": {
+            "primary_window": {"used_percent": 24},
+            "secondary_window": {"used_percent": 51, "limit_window_seconds": 18000}
+        }}), now).unwrap();
+        assert_eq!(parsed["plan"], "Plus");
+        assert_eq!(parsed["tiers"][0]["label"], "Usage limit");
+        assert!(parsed["tiers"][0]["windowSeconds"].is_null());
+        assert_eq!(parsed["tiers"][1]["label"], "5h");
+
+        let parsed = parse_chatgpt_usage(&json!({"plan_type": "promax", "rate_limit": {
+            "primary_window": {"used_percent": "NaN", "limit_window_seconds": 18000},
+            "secondary_window": {}
+        }}), now).unwrap();
+        assert_eq!(parsed["plan"], "Pro 500");
+        assert_eq!(parsed["tiers"], json!([]));
+        assert!(parse_chatgpt_usage(&json!({}), now).is_err());
     }
 }
 

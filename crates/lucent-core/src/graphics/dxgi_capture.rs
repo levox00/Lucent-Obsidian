@@ -13,8 +13,8 @@
 //!   (0% CPU, 0% GPU) until something changes. A failing duplication (DXGI_ERROR_ACCESS_LOST: mode
 //!   change, secure desktop, another app's exclusive fullscreen) is released and retried with a growing
 //!   back-off (`backoff`), never re-created in a tight loop.
-//! * The dock window is excluded from capture (WDA_EXCLUDEFROMCAPTURE) only while its live glass is on
-//!   screen, so the shader sees what is *behind* the dock rather than the dock itself. Hidden (fullscreen
+//! * The dock window is excluded from capture (WDA_EXCLUDEFROMCAPTURE) while on screen unless the user
+//!   wants it in captures. In that case live glass is excluded just long enough to take its backdrop still. Hidden (fullscreen
 //!   app, auto-hide) the exclusion is dropped (WDA_NONE): NVIDIA ShadowPlay / the NVIDIA App treat any
 //!   window with a capture affinity as protected content and stopped recording games because of the
 //!   hidden dock. WDA_MONITOR is never used. Before Windows 10
@@ -235,21 +235,23 @@ pub fn set_paused(paused: bool) {
     }
 }
 
-/// The dock's affinity: excluded from capture only while its live glass is shown (enabled, not paused,
-/// not a finished snapshot), WDA_NONE otherwise. Idempotent.
-fn wanted_affinity(enabled: bool, paused: bool, frozen: bool) -> WINDOW_DISPLAY_AFFINITY {
-    if enabled && !paused && !frozen { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }
+/// Snapshot mode shows the dock in captures once live glass has its still.
+fn wanted_affinity(enabled: bool, paused: bool, snapshot: bool, snapshot_done: bool) -> WINDOW_DISPLAY_AFFINITY {
+    if !paused && (!snapshot || (enabled && !snapshot_done)) { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }
 }
 
 fn apply_affinity() {
     let raw = DOCK_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
+    if raw == 0 || !live_supported() {
         return;
     }
-    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
     // The Start menu's still is being taken behind the dock: it stays excluded until then.
     let menu_still = raw == PANEL_HWND.load(Ordering::SeqCst) && !PANEL_DONE.load(Ordering::SeqCst) && PANEL_RECT.lock().is_some();
-    let wanted = if menu_still { WDA_EXCLUDEFROMCAPTURE } else { wanted_affinity(ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), frozen) };
+    let wanted = if menu_still {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        wanted_affinity(ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), SNAPSHOT.load(Ordering::SeqCst), SNAP_DONE.load(Ordering::SeqCst))
+    };
     if set_affinity(raw, wanted) && wanted == WDA_EXCLUDEFROMCAPTURE {
         *EXCLUDED_AT.lock() = Instant::now();
     }
@@ -259,6 +261,13 @@ fn apply_affinity() {
 /// (Extra docks re-assert their own on every pass of their capture thread.)
 pub fn verify_affinity() {
     apply_affinity();
+}
+
+/// A secondary dock without live glass has no capture worker of its own.
+pub fn set_flat_dock_affinity(hwnd: isize, shown: bool, snapshot: bool) {
+    if live_supported() {
+        set_affinity(hwnd, wanted_affinity(false, !shown, snapshot, false));
+    }
 }
 
 /// Set `wanted` on `raw` if it differs; true when it changed.
@@ -300,8 +309,8 @@ pub fn set_extra_enabled(enabled: bool) {
         return;
     }
     // Off: each thread sees its slot gone and ends; the docks show in captures again.
-    let slots: Vec<Arc<ExtraSlot>> = EXTRAS.lock().drain().map(|(_, s)| s).collect();
-    for slot in slots {
+    let mut slots = EXTRAS.lock();
+    for (_, slot) in slots.drain() {
         set_affinity(slot.hwnd, WDA_NONE);
     }
 }
@@ -339,7 +348,8 @@ pub fn set_overlay_rect(label: &str, hwnd: isize, rect: RECT) {
 
 /// A floating card closed or left live glass: end its capture (its thread sees the slot gone).
 pub fn clear_overlay(label: &str) {
-    if let Some(slot) = EXTRAS.lock().remove(label) {
+    let mut slots = EXTRAS.lock();
+    if let Some(slot) = slots.remove(label) {
         set_affinity(slot.hwnd, WDA_NONE);
     }
 }
@@ -380,10 +390,17 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
-        let glass = ENABLED.load(Ordering::SeqCst) && (!snap || overlay);
+        let glass = if overlay { ENABLED.load(Ordering::SeqCst) } else { !snap && EXTRA_ENABLED.load(Ordering::SeqCst) };
         let active = glass && unsafe { IsWindowVisible(hwnd) }.as_bool();
         // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
-        if set_affinity(slot.hwnd, if active { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && active {
+        let changed = {
+            let slots = EXTRAS.lock();
+            if !slots.get(&label).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                return;
+            }
+            set_affinity(slot.hwnd, if active { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE })
+        };
+        if changed && active {
             // DWM applies the exclusion on a later composition: a capture now would still contain the dock.
             capture = None;
             std::thread::sleep(EXCLUDE_SETTLE);
@@ -555,8 +572,13 @@ pub fn live_supported() -> bool {
 /// Toggle capture and the dock's capture exclusion together. `dock_hwnd`: the dock window, when known.
 pub fn set_enabled(dock_hwnd: Option<isize>, enabled: bool) {
     let enabled = enabled && live_supported();
+    let raw = dock_hwnd.unwrap_or(0);
+    let old_hwnd = DOCK_HWND.swap(raw, Ordering::SeqCst);
     let was = ENABLED.swap(enabled, Ordering::SeqCst);
-    if was == enabled {
+    if old_hwnd != 0 && old_hwnd != raw {
+        set_affinity(old_hwnd, WDA_NONE);
+    }
+    if was == enabled && old_hwnd == raw {
         return;
     }
     // Snapshot mode: the still frame is dropped when liquid glass is left (below), so coming back must take a new
@@ -564,9 +586,6 @@ pub fn set_enabled(dock_hwnd: Option<isize>, enabled: bool) {
     SNAP_DONE.store(false, Ordering::SeqCst);
     *SNAP_READ.lock() = None;
     FORCE_FULL.store(true, Ordering::SeqCst);
-    if let Some(raw) = dock_hwnd {
-        DOCK_HWND.store(raw, Ordering::SeqCst);
-    }
     apply_affinity();
     if !enabled {
         // Leaving liquid glass: drop the frame and give its memory back.
@@ -1080,13 +1099,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dock_is_only_excluded_from_capture_while_its_live_glass_shows() {
-        assert_eq!(wanted_affinity(true, false, false), WDA_EXCLUDEFROMCAPTURE);
-        // Hidden behind a fullscreen game / auto-hidden: capturable, so NVIDIA ShadowPlay keeps recording.
-        assert_eq!(wanted_affinity(true, true, false), WDA_NONE);
-        // Snapshot taken, or another theme.
-        assert_eq!(wanted_affinity(true, false, true), WDA_NONE);
-        assert_eq!(wanted_affinity(false, false, false), WDA_NONE);
+    fn dock_capture_visibility_applies_to_glass_and_flat_themes() {
+        for glass in [false, true] {
+            assert_eq!(wanted_affinity(glass, false, false, false), WDA_EXCLUDEFROMCAPTURE);
+            assert_eq!(wanted_affinity(glass, true, false, false), WDA_NONE);
+            assert_eq!(wanted_affinity(glass, false, true, true), WDA_NONE);
+        }
+        assert_eq!(wanted_affinity(true, false, true, false), WDA_EXCLUDEFROMCAPTURE);
+        assert_eq!(wanted_affinity(false, false, true, false), WDA_NONE);
     }
 
     #[test]

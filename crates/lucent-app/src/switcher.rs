@@ -261,7 +261,7 @@ impl Switcher {
     }
 
     pub fn reveal(&mut self) {
-        overlay::show_no_activate(self.panel.hwnd);
+        overlay::show_no_activate(self.panel.hwnd, true);
         let (card, n) = (self.panel.card_rect(), self.wins.len());
         let items = (0..n).filter(|i| !self.wins[*i].minimized).map(|i| (self.wins[i].hwnd, thumb_box(self.grid.cell_rect(card, i, n, self.rtl)).map(f64::from))).collect();
         if let Err(e) = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, items) {

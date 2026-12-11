@@ -192,9 +192,28 @@ impl TaskbarGuard {
     pub fn apply(&mut self) {
         if !self.applied {
             self.applied = true;
-            exit_log(&format!("lucent-obsidian: taskbar mode {:?}", self.mode));
-            taskbar::apply(self.mode);
+            self.apply_mode();
         }
+    }
+
+    /// Change modes without dropping the guard, which restores the taskbar for process exit.
+    pub fn set_mode(&mut self, mode: &str) {
+        let mode = TaskbarMode::parse(mode);
+        if self.mode != mode {
+            self.mode = mode;
+            if self.applied {
+                self.apply_mode();
+            }
+        }
+    }
+
+    fn apply_mode(&self) {
+        if self.mode == TaskbarMode::Native {
+            // Clear pending reservations before restoring the work area so the sentinel won't re-register them.
+            appbar::set_bands(Vec::new());
+        }
+        exit_log(&format!("lucent-obsidian: taskbar mode {:?}", self.mode));
+        taskbar::apply(self.mode);
     }
 
     /// The mode was applied, « native » (which hides nothing) included.

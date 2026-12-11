@@ -1,13 +1,16 @@
 //! AI usage-limit trackers: Claude, ChatGPT, Gemini, Grok, DeepSeek, GLM (AiUsageWidgets.tsx). Tiles show slim bars
-//! (green, amber / red near the limit) with reset times and an alert ring past the Settings › Automations thresholds;
+//! with reset times and amber / red warnings near the limit;
 //! a click opens the telemetry flyout: every tier, this window's burn chart with its projection to 100 %, the plan
 //! and a Refresh that re-reads the provider at once.
 //
 // shortcut: the burn chart's history lives in memory (the WebView kept it in localStorage), so after a restart the
 // chart starts as a straight line from the window's start; persist the samples in `kv` if that matters.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use lucent_core::automations::burn;
+use lucent_core::i18n::{self, Lang};
 use lucent_render::{Quad, Rgba};
 use serde_json::Value;
 
@@ -93,9 +96,24 @@ fn chart_tier<'t, 'a>(tiers: &'t [Tier<'a>]) -> Option<&'t Tier<'a>> {
     tiers.iter().filter(|t| t.window_secs.is_some() && t.resets.is_some()).min_by(|a, b| b.window_secs.partial_cmp(&a.window_secs).unwrap_or(std::cmp::Ordering::Equal))
 }
 
-/// Known tiers are localized by key; others keep the backend's English label.
-fn tier_label<'a>(cx: &Cx, t: &Tier<'a>) -> &'a str {
-    lucent_core::i18n::ui_dyn(cx.lang, &format!("tier.{}", t.key)).unwrap_or(t.label)
+/// Codex supplies windows in slots whose durations vary by plan. Keep slot keys stable for usage alerts.
+pub(crate) fn limit_label<'a>(lang: Lang, key: &str, fallback: &'a str, window_seconds: Option<f64>) -> Cow<'a, str> {
+    if matches!(key, "primary_window" | "secondary_window") {
+        return match window_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+            Some(18_000.0) => Cow::Borrowed(i18n::ui(lang, "tier.primary_window")),
+            Some(604_800.0) => Cow::Borrowed(i18n::ui(lang, "tier.seven_day")),
+            Some(s) if s >= 86_400.0 => Cow::Owned(format::reset_in(lang, s)),
+            Some(s) => Cow::Owned(format::duration(lang, s)),
+            None => Cow::Borrowed(i18n::ui(lang, "ai.usageLimit")),
+        };
+    }
+    Cow::Borrowed(i18n::ui_dyn(lang, &format!("tier.{key}")).unwrap_or(fallback))
+}
+
+impl<'a> Tier<'a> {
+    fn display_label(&self, lang: Lang) -> Cow<'a, str> {
+        limit_label(lang, self.key, self.label, self.window_secs)
+    }
 }
 
 /// "Mon 16:05".
@@ -132,12 +150,12 @@ impl AiUsage {
 
 /// `TierRow`: label, bar, pace warning, reset (or balance), percent.
 #[allow(clippy::too_many_arguments)]
-fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i64, long: bool, balance: Option<&str>) {
+fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i64, long: bool, balance: Option<&str>, base: Rgba) {
     let cx = ui.cx;
     let small = cx.size.small;
     let (muted, faint, text_c) = (cx.theme.muted, cx.theme.faint, cx.theme.text);
     let row = [ui.at(r, x, w), cy - crate::widgets::ls(7.0), w, 14.0];
-    ui.label(tier_label(cx, t), small, 400, ui.at(row, 0.0, 44.0), 44.0, cy, Align::Start, muted);
+    ui.label(&t.display_label(cx.lang), small, 400, ui.at(row, 0.0, 44.0), 44.0, cy, Align::Start, muted);
     let pct = format::percent(cx.lang, t.percent);
     ui.label_ltr(&pct, small, 700, ui.at(row, w - 34.0, 34.0), 34.0, cy, if cx.rtl { Align::Start } else { Align::End }, text_c);
     let mut end = w - 34.0 - 6.0;
@@ -157,7 +175,7 @@ fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i6
         end -= 4.0;
     }
     let bw = (end - 50.0).max(14.0);
-    ui.progress([ui.at(row, 50.0, bw), cy - crate::widgets::ls(2.0), bw, 4.0], (t.percent / 100.0) as f32, usage_color(t.percent, GREEN));
+    ui.progress([ui.at(row, 50.0, bw), cy - crate::widgets::ls(2.0), bw, 4.0], (t.percent / 100.0) as f32, usage_color(t.percent, base));
 }
 
 /// A dashed line from `a` to `b`: `on` px dashes, `off` px gaps.
@@ -173,9 +191,14 @@ fn dashed(ui: &mut Ui, a: (f32, f32), b: (f32, f32), w: f32, on: f32, off: f32, 
 }
 
 impl AiUsage {
+    fn usage_accent(&self, cx: &Cx) -> Rgba {
+        if self.id == "chatgpt" { cx.theme.accent } else { GREEN }
+    }
+
     /// `BurnChart` in `[x, y, w, 104]`; returns its height with the caption.
     fn burn_chart(&self, ui: &mut Ui, x: f32, y: f32, w: f32, t: &Tier, now: i64) -> f32 {
         let cx = ui.cx;
+        let accent = self.usage_accent(cx);
         let Some(p) = projection(t, now) else { return 0.0 };
         let h = 104.0;
         // Time runs left to right in every language.
@@ -200,17 +223,17 @@ impl AiUsage {
             let f = if b.0 > a.0 { (ms - a.0) as f64 / (b.0 - a.0) as f64 } else { 1.0 };
             let top = py(a.1 + (b.1 - a.1) * f.clamp(0.0, 1.0));
             let cw = 2.0_f32.min(x1 - cxp);
-            ui.quad(Quad::new(cxp, top, cw, y + h - top, with_alpha(GREEN, 0.32)).ramp(0.0, [0.0, 0.5, 1.0], [with_alpha(GREEN, 0.32), with_alpha(GREEN, 0.14), with_alpha(GREEN, 0.0)]));
+            ui.quad(Quad::new(cxp, top, cw, y + h - top, with_alpha(accent, 0.32)).ramp(0.0, [0.0, 0.5, 1.0], [with_alpha(accent, 0.32), with_alpha(accent, 0.14), with_alpha(accent, 0.0)]));
             cxp += 2.0;
         }
         let line: Vec<(f32, f32)> = pts.iter().map(|&(ts, pct)| (px(ts), py(pct))).collect();
-        brand::polyline(ui, &line, 2.2, GREEN);
+        brand::polyline(ui, &line, 2.2, accent);
         let end_pct = if p.out_at.is_some() { 100.0 } else { t.percent + p.pace * (p.end - now) as f64 };
         let end_x = px(p.out_at.unwrap_or(p.end));
         dashed(ui, (px(now), py(t.percent)), (end_x, py(end_pct)), 2.0, 4.0, 4.0, if p.out_at.is_some() { CORAL } else { cx.theme.muted });
         let (nx, ny) = (px(now), py(t.percent));
-        ui.quad(Quad::new(nx - 8.0, ny - 8.0, 16.0, 16.0, with_alpha(GREEN, 0.22)).radius(8.0));
-        ui.quad(Quad::new(nx - 3.6, ny - 3.6, 7.2, 7.2, GREEN).radius(3.6));
+        ui.quad(Quad::new(nx - 8.0, ny - 8.0, 16.0, 16.0, with_alpha(accent, 0.22)).radius(8.0));
+        ui.quad(Quad::new(nx - 3.6, ny - 3.6, 7.2, 7.2, accent).radius(3.6));
         let cy = y + h + 12.0;
         let start = when(cx, p.start);
         let sw = ui.measure(&start, 11.0, 400) + 4.0;
@@ -262,10 +285,11 @@ impl DockWidget for AiUsage {
         if one {
             let top = all.iter().max_by(|a, b| a.percent.partial_cmp(&b.percent).unwrap_or(std::cmp::Ordering::Equal));
             let big = top.map_or_else(|| "–".to_string(), |t| format::percent(cx.lang, t.percent));
-            let c = top.map_or(text_c, |t| usage_color(t.percent, text_c));
+            let healthy = if self.id == "chatgpt" { cx.theme.accent } else { text_c };
+            let c = top.map_or(text_c, |t| usage_color(t.percent, healthy));
             ui.label_ltr(&big, cx.size.font + 5.0, 700, ui.at(r, x, w), w, cy - crate::widgets::ls(6.0), if cx.rtl { Align::End } else { Align::Start }, c);
-            let sub = top.map_or(self.name, |t| tier_label(cx, t));
-            ui.label(sub, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(9.0), Align::Start, muted);
+            let sub = top.map_or(Cow::Borrowed(self.name), |t| t.display_label(cx.lang));
+            ui.label(&sub, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(9.0), Align::Start, muted);
             return;
         }
         let long = span == Span::Three;
@@ -292,7 +316,7 @@ impl DockWidget for AiUsage {
         }
         for t in shown {
             let b = (t.key == "credits").then_some(balance.as_deref()).flatten();
-            tier_row(ui, r, x, w, ry, t, now, long, b);
+            tier_row(ui, r, x, w, ry, t, now, long, b, self.usage_accent(cx));
             ry += pitch;
         }
     }
@@ -337,6 +361,10 @@ impl DockWidget for AiUsage {
 
         heading(ui, r, y, cx.t("ai.section.usage"));
         y += 12.0 + 8.0;
+        if all.is_empty() {
+            ui.label(cx.t("ai.noUsageWindows"), 12.0, 400, r[0], r[2], y + 8.0, Align::Start, muted);
+            y += 24.0;
+        }
         let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
         for t in &all {
             let p = projection(t, now);
@@ -350,15 +378,15 @@ impl DockWidget for AiUsage {
                 String::new()
             };
             let rcy = y + 8.0;
-            let label = tier_label(cx, t);
-            let lw = ui.measure(label, 12.5, 600) + 2.0;
-            ui.label(label, 12.5, 600, ui.at(r, 0.0, lw), lw, rcy, Align::Start, text_c);
+            let label = t.display_label(cx.lang);
+            let lw = ui.measure(&label, 12.5, 600) + 2.0;
+            ui.label(&label, 12.5, 600, ui.at(r, 0.0, lw), lw, rcy, Align::Start, text_c);
             let pct = format::percent(cx.lang, t.percent);
             ui.label_ltr(&pct, 12.5, 700, ui.at(r, r[2] - 38.0, 38.0), 38.0, rcy, if cx.rtl { Align::Start } else { Align::End }, text_c);
             let room = r[2] - lw - 38.0 - 16.0;
             let c = if p.as_ref().is_some_and(|p| p.out_at.is_some()) { AMBER } else { muted };
             ui.label(&note, 11.5, 400, ui.at(r, lw + 8.0, room), room, rcy, Align::End, c);
-            ui.progress([r[0], y + 18.0, r[2], 6.0], (t.percent / 100.0) as f32, usage_color(t.percent, GREEN));
+            ui.progress([r[0], y + 18.0, r[2], 6.0], (t.percent / 100.0) as f32, usage_color(t.percent, self.usage_accent(cx)));
             y += 18.0 + 6.0 + 10.0;
         }
         y += 2.0;
@@ -366,7 +394,7 @@ impl DockWidget for AiUsage {
         if let Some(t) = chart_tier(&all) {
             if projection(t, now).is_some() {
                 let panel_y = y;
-                let week = t.window_secs.unwrap_or(0.0) >= 6.0 * 86_400.0;
+                let week = t.window_secs == Some(604_800.0);
                 let inner = [r[0] + 10.0, y + 10.0, r[2] - 20.0, 0.0];
                 // The panel goes under what follows: draw it first at its known height.
                 ui.panel([r[0], panel_y, r[2], 10.0 + 12.0 + 8.0 + 104.0 + 20.0 + 10.0]);
@@ -403,6 +431,15 @@ mod tests {
 
     fn tier(percent: f64, resets: i64, window_h: f64) -> Tier<'static> {
         Tier { key: "five_hour", label: "Session", percent, resets: Some(resets), window_secs: Some(window_h * 3600.0) }
+    }
+
+    #[test]
+    fn labels_use_the_reported_duration_on_both_codex_slots() {
+        assert_eq!(limit_label(Lang::De, "primary_window", "5h", Some(604_800.0)), "Woche");
+        assert_eq!(limit_label(Lang::De, "secondary_window", "Weekly", Some(18_000.0)), "5 Std.");
+        assert_eq!(limit_label(Lang::En, "primary_window", "5h", Some(3600.0)), "1h 0m");
+        assert_eq!(limit_label(Lang::De, "primary_window", "5h", None), "Nutzungslimit");
+        assert_eq!(limit_label(Lang::En, "five_hour", "Session", Some(18_000.0)), "Session");
     }
 
     #[test]

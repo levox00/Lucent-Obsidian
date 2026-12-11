@@ -427,6 +427,19 @@ pub struct Widgets {
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
 pub const MENU: &str = "system-menu";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackdropStyle {
+    Dock,
+    Menu,
+}
+
+#[derive(Clone, Copy)]
+pub struct Backdrop {
+    pub rect: [f32; 4],
+    pub alpha: f32,
+    pub style: BackdropStyle,
+}
+
 impl Widgets {
     pub fn new(items: Vec<Item>) -> Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
@@ -536,7 +549,7 @@ impl Widgets {
     }
 
     /// Open the flyout of the first `widget` instance (debug screenshots).
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn open_widget(&mut self, widget: &str) {
         if let Some(i) = self.items.iter().position(|it| it.widget == widget) {
             self.toggle(i, true, &mut Vec::new());
@@ -719,7 +732,9 @@ impl Widgets {
         }
         // The flyout is drawn over the tiles: it never overlaps them (it opens above the capsule), so the text-after-
         // quads order of the renderer cannot put a tile's label over it.
-        ui::flyout_card(out.painter, cx.theme, card, alpha);
+        // The tray shares the capsule's bare material. Other flyouts use its readable menu surface.
+        let style = if self.items[i].widget == "hidden-tray" { BackdropStyle::Dock } else { BackdropStyle::Menu };
+        out.backdrop = Some(Backdrop { rect: card, alpha, style });
         out.painter.quads.append(&mut sub.quads);
         out.painter.texts.append(&mut sub.texts);
         if let Some(f) = &mut self.flyout {
@@ -757,6 +772,8 @@ impl Widgets {
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
+    /// The open flyout if it uses the dock's glass compositor.
+    pub backdrop: Option<Backdrop>,
     pub acts: Vec<Act>,
     pub moving: bool,
     pub wake: Option<f32>,

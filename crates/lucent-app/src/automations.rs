@@ -96,7 +96,8 @@ impl Automations {
             };
             let Some(alert) = alert.filter(|a| self.fired.once(&a.once, now_ms)) else { continue };
             let critical = alert.level == Some(core::AiLevel::Critical);
-            out.push(ai_toast(lang, &settings.time_format, provider, key, text(t, "label"), percent, alert.depletion, resets, critical, now));
+            let label = ai::limit_label(lang, key, text(t, "label"), num(t, "windowSeconds"));
+            out.push(ai_toast(lang, &settings.time_format, provider, key, &label, percent, alert.depletion, resets, critical, now));
         }
         out
     }
@@ -183,10 +184,9 @@ fn renewal_toast(lang: Lang, time_format: &str, e: &core::Upcoming, now: DateTim
     }
 }
 
-/// `fireAiWarning`. Tier names come from the providers in English; known tiers are localized by key.
+/// `fireAiWarning` with the same localized time-window label as the widget.
 #[allow(clippy::too_many_arguments)]
-fn ai_toast(lang: Lang, time_format: &str, provider: &str, key: &str, label: &str, percent: f64, depletion: Option<i64>, resets: Option<&str>, critical: bool, now: DateTime<Local>) -> Toast {
-    let tier = ui_dyn(lang, &format!("tier.{key}")).unwrap_or(label);
+fn ai_toast(lang: Lang, time_format: &str, provider: &str, key: &str, tier: &str, percent: f64, depletion: Option<i64>, resets: Option<&str>, critical: bool, now: DateTime<Local>) -> Toast {
     let day_time = |at: DateTime<Local>| format::start_time(lang, time_format, at.naive_local(), false, now.date_naive());
     let title = if percent >= 100.0 {
         ui_fill(lang, "toast.ai.reached", &[("provider", provider), ("tier", tier)])
@@ -224,7 +224,8 @@ pub fn test(rule: &str, settings: &Settings, lang: Lang, playing: bool, now: Dat
         "aiLimitWarning" => {
             let at = (now.date_naive() + chrono::Duration::days(1)).and_hms_opt(16, 0, 0).and_then(|d| Local.from_local_datetime(&d).earliest())?;
             let reset = (at + chrono::Duration::hours(41)).date_naive().and_hms_opt(9, 0, 0).and_then(|d| Local.from_local_datetime(&d).earliest())?;
-            let t = ai_toast(lang, tf, "Claude", "seven_day", "Weekly", 88.0, Some(at.timestamp_millis()), Some(&reset.to_rfc3339()), false, now);
+            let label = ai::limit_label(lang, "seven_day", "Weekly", None);
+            let t = ai_toast(lang, tf, "Claude", "seven_day", &label, 88.0, Some(at.timestamp_millis()), Some(&reset.to_rfc3339()), false, now);
             (t, ui(lang, "toast.test.ai").into())
         }
         "revenueMilestone" => {

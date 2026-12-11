@@ -185,6 +185,9 @@ pub const MIN_BAR_HEIGHT: f64 = 30.0;
 pub const MAX_BAR_HEIGHT: f64 = 96.0;
 /// Room the top rim may add to the bar without growing its content (CSS px).
 pub const MAX_BAR_EXTRA: f64 = 48.0;
+/// Stroke thickness of dock lyrics, in logical px.
+pub const MIN_LYRICS_OUTLINE: f64 = 0.5;
+pub const MAX_LYRICS_OUTLINE: f64 = 3.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -197,6 +200,7 @@ pub struct Settings {
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
     pub monitor_pinned: bool,
     pub taskbar_mode: String,
+    /// Hide the Lucent dock when the foreground window on its screen is maximized or fullscreen.
     pub hide_on_fullscreen: bool,
     /// « Seulement sur le bureau » (Lucent 2.1.5 key): the dock shows only while the desktop (or Lucent itself) is in
     /// front, hidden over every app window; the docked edge still reveals it. Off by default.
@@ -230,6 +234,8 @@ pub struct Settings {
     pub simulation: bool,
     pub do_not_disturb: bool,
     pub launch_at_login: bool,
+    /// Keep the Settings window above other apps after it loses focus.
+    pub settings_always_on_top: bool,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
@@ -258,13 +264,16 @@ pub struct Settings {
     pub music_bulge: f64,
     /// « Ambiance Musique »: soft glow tinted by the playing track's cover art.
     pub music_ambiance: bool,
-    /// « Afficher les paroles »: the floating player shows the current line of the synced lyrics (LRCLIB). Off by
+    /// « Afficher les paroles »: the dock and floating player show the current line of the synced lyrics. Off by
     /// default: it sends the playing track to lrclib.net.
     pub show_lyrics: bool,
+    /// Width available to the lyrics next to the dock: "dock" or "screen".
+    pub lyrics_width: String,
+    pub lyrics_outline: bool,
+    pub lyrics_outline_thickness: f64,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
     pub glass_bulge: bool,
-    /// « Visible dans les captures »: liquid glass refracts a still snapshot of the desktop so the dock
-    /// can drop WDA_EXCLUDEFROMCAPTURE and show up in screenshots / streams.
+    /// Show the dock in screenshots and recordings. Liquid glass uses a still backdrop in this mode.
     pub capture_visible: bool,
     /// Module Manager: widget modules switched off (their tiles leave the dock and the picker, layout kept).
     pub disabled_modules: Vec<String>,
@@ -304,6 +313,8 @@ pub struct Settings {
     /// The dock's Start button picture: a `storage::media` file name (GIF / PNG / JPG / WebP in `widget_media`),
     /// `None` = the default mark.
     pub start_button_image_path: Option<String>,
+    /// Use the Windows logo as the Start button's default mark.
+    pub start_button_windows_logo: bool,
     /// Start button width in square tiles (1 .. 4), set by dragging its edge.
     pub start_button_width: f64,
     /// Where the Start button sits: the number of bar entries (apps group, widgets) before it; 0 = first.
@@ -362,6 +373,7 @@ impl Default for Settings {
             do_not_disturb: false,
             // « Lancer au démarrage de Windows » is on for a fresh install.
             launch_at_login: true,
+            settings_always_on_top: false,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
             language: "fr".into(),
@@ -376,6 +388,9 @@ impl Default for Settings {
             music_bulge: 1.0,
             music_ambiance: false,
             show_lyrics: false,
+            lyrics_width: "dock".into(),
+            lyrics_outline: true,
+            lyrics_outline_thickness: 1.0,
             glass_bulge: true,
             capture_visible: false,
             disabled_modules: Vec::new(),
@@ -395,6 +410,7 @@ impl Default for Settings {
             bar_outline: true,
             time_format: "auto".into(),
             start_button_image_path: None,
+            start_button_windows_logo: false,
             start_button_width: 1.0,
             start_slot: 0,
             bars_per_screen: false,
@@ -502,6 +518,10 @@ impl Settings {
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
         }
+        if settings.lyrics_width != "screen" {
+            settings.lyrics_width = "dock".into();
+        }
+        settings.lyrics_outline_thickness = settings.lyrics_outline_thickness.clamp(MIN_LYRICS_OUTLINE, MAX_LYRICS_OUTLINE);
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
         }
@@ -528,6 +548,13 @@ impl Settings {
     pub fn save(&self, db: &Db) -> Result<(), String> {
         let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
         db.kv_set("settings", &json).map_err(|e| e.to_string())
+    }
+
+    /// Select a built-in Start icon in place of any custom picture. Returns true if the selection changed.
+    pub fn use_builtin_start_icon(&mut self, windows: bool) -> bool {
+        let had_picture = self.start_button_image_path.take().is_some();
+        let previous_windows = std::mem::replace(&mut self.start_button_windows_logo, windows);
+        had_picture || previous_windows != windows
     }
 
     /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
@@ -572,24 +599,91 @@ impl Settings {
         self.position == "top"
     }
 
-    /// Dock bar height in logical pixels for the size preset.
+    /// Total dock height in logical pixels, including the space added by the inner resize handle.
     pub fn dock_height(&self) -> f64 {
+        self.dock_content_height() + self.dock_extra_height()
+    }
+
+    pub fn dock_content_height(&self) -> f64 {
         // « 62/14 »: a scale dragged by its ends (62) plus room added by its top rim (14), CSS px.
-        let (scale, extra) = self.size.split_once('/').unwrap_or((self.size.as_str(), "0"));
-        let extra = extra.parse::<f64>().unwrap_or(0.0).clamp(0.0, MAX_BAR_EXTRA);
-        extra + match scale {
-            n if n.parse::<f64>().is_ok() => n.parse::<f64>().unwrap_or(48.0).clamp(MIN_BAR_HEIGHT, MAX_BAR_HEIGHT),
+        let (scale, _) = self.size.split_once('/').unwrap_or((self.size.as_str(), "0"));
+        match scale {
             "xs" => 34.0,
             "compact" => 40.0,
             "large" => 58.0,
-            _ => 48.0,
+            n => n.parse::<f64>().ok().filter(|v| !v.is_nan()).unwrap_or(48.0).clamp(MIN_BAR_HEIGHT, MAX_BAR_HEIGHT),
         }
+    }
+
+    pub fn dock_extra_height(&self) -> f64 {
+        self.size
+            .split_once('/')
+            .and_then(|(_, extra)| extra.parse::<f64>().ok())
+            .filter(|v| !v.is_nan())
+            .unwrap_or(0.0)
+            .clamp(0.0, MAX_BAR_EXTRA)
+    }
+
+    pub fn set_dock_content_height(&mut self, height: f64) {
+        let height = height.clamp(MIN_BAR_HEIGHT, MAX_BAR_HEIGHT);
+        if height.is_nan() || height == self.dock_content_height() {
+            return;
+        }
+        let scale = height.to_string();
+        let extra = self.dock_extra_height();
+        self.size = if extra > 0.0 { format!("{scale}/{extra}") } else { scale };
+    }
+
+    pub fn set_dock_extra_height(&mut self, extra: f64) {
+        let extra = extra.clamp(0.0, MAX_BAR_EXTRA);
+        if extra.is_nan() || extra == self.dock_extra_height() {
+            return;
+        }
+        let (scale, _) = self.size.split_once('/').unwrap_or((self.size.as_str(), "0"));
+        self.size = if extra > 0.0 { format!("{scale}/{extra}") } else { scale.to_owned() };
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, MAX_CUSTOM_CSS, Settings};
+    use super::{DEFAULT_FROST_LEVEL, MAX_CUSTOM_CSS, MAX_LYRICS_OUTLINE, MIN_LYRICS_OUTLINE, Settings};
+
+    #[test]
+    fn lyrics_width_defaults_to_dock_and_remembers_screen_width() {
+        assert_eq!(Settings::parse(r#"{"showLyrics":true}"#).0.lyrics_width, "dock");
+        assert_eq!(Settings::parse(r#"{"lyricsWidth":"screen"}"#).0.lyrics_width, "screen");
+        assert_eq!(Settings::parse(r#"{"lyricsWidth":"invalid"}"#).0.lyrics_width, "dock");
+    }
+
+    #[test]
+    fn lyrics_outline_keeps_its_thickness_with_the_toggle_off() {
+        let legacy = Settings::parse(r#"{"showLyrics":true}"#).0;
+        assert!(legacy.lyrics_outline);
+        assert_eq!(legacy.lyrics_outline_thickness, 1.0);
+        let settings = Settings::parse(r#"{"lyricsOutline":false,"lyricsOutlineThickness":2.5}"#).0;
+        let stored = serde_json::to_string(&settings).unwrap();
+        let loaded = Settings::parse(&stored).0;
+        assert!(!loaded.lyrics_outline);
+        assert_eq!(loaded.lyrics_outline_thickness, 2.5);
+        assert_eq!(Settings::parse(r#"{"lyricsOutlineThickness":0}"#).0.lyrics_outline_thickness, MIN_LYRICS_OUTLINE);
+        assert_eq!(Settings::parse(r#"{"lyricsOutlineThickness":10}"#).0.lyrics_outline_thickness, MAX_LYRICS_OUTLINE);
+    }
+
+    #[test]
+    fn built_in_start_buttons_replace_the_picture_and_reset_the_logo() {
+        let mut settings = Settings {
+            start_button_image_path: Some("frame-17.gif".into()),
+            ..Settings::default()
+        };
+        assert!(settings.use_builtin_start_icon(true));
+        assert!(settings.start_button_windows_logo);
+        assert!(settings.start_button_image_path.is_none());
+        assert!(!settings.use_builtin_start_icon(true));
+
+        assert!(settings.use_builtin_start_icon(false));
+        assert!(!settings.start_button_windows_logo);
+        assert!(!settings.use_builtin_start_icon(false));
+    }
 
     #[test]
     fn the_start_button_picture_is_only_ever_one_of_our_media_files() {
@@ -694,6 +788,28 @@ mod tests {
             s.size = size.into();
             assert_eq!(s.dock_height(), height);
         }
+    }
+
+    #[test]
+    fn dock_size_controls_edit_each_dimension_independently() {
+        let mut s = Settings { size: "compact/12".into(), ..Settings::default() };
+        assert_eq!((s.dock_content_height(), s.dock_extra_height(), s.dock_height()), (40.0, 12.0, 52.0));
+
+        s.set_dock_extra_height(16.0);
+        assert_eq!(s.size, "compact/16");
+        s.set_dock_content_height(65.0);
+        assert_eq!(s.size, "65/16");
+        s.set_dock_extra_height(0.0);
+        assert_eq!(s.size, "65");
+    }
+
+    #[test]
+    fn settings_window_pinning_is_opt_in_and_persists() {
+        let (mut settings, _) = Settings::parse("{}");
+        assert!(!settings.settings_always_on_top);
+        settings.settings_always_on_top = true;
+        let (saved, _) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+        assert!(saved.settings_always_on_top);
     }
 
     #[test]

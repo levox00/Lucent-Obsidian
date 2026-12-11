@@ -17,8 +17,9 @@ use crate::hover::Droplet;
 use crate::ui::icons::{Layers, Media};
 use crate::ui::layout::{self, DockLayout, Node, Strip};
 use crate::ui::fold::{Fold, Slot};
-use crate::ui::paint::Painter;
+use crate::ui::paint::{Align, Painter};
 use crate::widgets::{self, Act, CxParts, Item, Span, Widgets};
+use crate::preview_actions::{self, Action as PreviewAction};
 use crate::widgets::ui::{KeyIn, inside};
 use crate::ui::magnify::{self, Magnifier, SlotMotion};
 use crate::ui::menu::{self, Action, Menu, Target};
@@ -85,6 +86,7 @@ pub enum Command {
     Activate(i64),
     /// From a preview card: bring that window to the front (restoring it).
     Focus(i64),
+    PreviewAction(preview_actions::Target, PreviewAction),
     Close(Vec<i64>),
     /// Middle click on an app: end its processes (Task Manager's Â« End task Â»).
     Kill(Vec<i64>),
@@ -300,6 +302,9 @@ struct Drag {
 pub struct Frame {
     /// The capsule, `[x, y, w, h]` CSS px in the window.
     pub pill: [f32; 4],
+    pub flyout_backdrop: Option<widgets::Backdrop>,
+    pub lyrics_backdrop: Option<widgets::Backdrop>,
+    pub context_menu: Option<[f32; 4]>,
     pub hover: Hover,
     /// Physical px.
     pub quads: Vec<Quad>,
@@ -357,6 +362,7 @@ pub struct Dock {
     beat_avg: f32,
     /// Where the music's bulges are along the bar (radians).
     beat_phase: f32,
+    lyrics: crate::lyrics::Lyrics,
     label: f32,
     label_app: Option<String>,
     press: Option<Press>,
@@ -373,7 +379,7 @@ pub struct Dock {
     pub preview: Option<Preview>,
     preview_alpha: f32,
     hover_app: Option<(String, f32)>,
-    preview_press: Option<(usize, bool)>,
+    preview_press: Option<PreviewPress>,
     preview_stale: bool,
     /// The widgets on this dock, and the whole stored strip (apps included) for their order.
     pub widgets: Widgets,
@@ -493,6 +499,12 @@ pub fn in_capsule(r: [f32; 4], radius: f32, p: (f32, f32)) -> bool {
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr <= 0.0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewPress {
+    Window(usize, bool),
+    Control(PreviewAction),
+}
+
 impl Dock {
     pub fn new(settings: Settings, lang: Lang) -> Dock {
         let theme = theme::theme(&settings.theme, &settings.accent);
@@ -503,6 +515,7 @@ impl Dock {
             beat: 0.0,
             beat_avg: 0.0,
             beat_phase: 0.0,
+            lyrics: crate::lyrics::Lyrics::default(),
             settings,
             lang,
             theme,
@@ -602,6 +615,14 @@ impl Dock {
         let mut c = f.col;
         c[0] = if self.top() { rest[1] } else { rest[1] + rest[3] - c[2] };
         c
+    }
+
+    pub fn screen_backdrop_rect(&self) -> Option<[f32; 4]> {
+        self.widgets.flyout_rect().and_then(|rect| self.to_window(rect))
+    }
+
+    pub fn screen_menu_rect(&self) -> Option<[f32; 4]> {
+        self.menu.as_ref().and_then(|menu| self.to_window(menu.rect))
     }
 
     /// Left / right: the strip as painted now folded into a column; None on a top / bottom bar.
@@ -757,6 +778,10 @@ impl Dock {
         self.lang.is_rtl()
     }
 
+    pub fn shows_lyrics(&self) -> bool {
+        self.settings.show_lyrics && self.widgets.items.iter().any(|item| item.widget == "media")
+    }
+
     /// The window's height, CSS px.
     pub fn window_height(&self) -> f32 {
         if self.side() {
@@ -898,6 +923,19 @@ impl Dock {
         }
     }
 
+    pub fn preview_target(&self) -> Option<&preview_actions::Target> {
+        self.preview.as_ref()?.target.as_ref()
+    }
+
+    pub fn set_preview_controls(&mut self, target: &preview_actions::Target, actions: Vec<PreviewAction>) -> bool {
+        let Some(pv) = self.preview.as_mut().filter(|pv| pv.target.as_ref() == Some(target)) else { return false };
+        if pv.controls == actions {
+            return false;
+        }
+        pv.set_controls(actions);
+        true
+    }
+
     fn close_preview(&mut self) {
         self.preview = None;
         self.preview_alpha = 0.0;
@@ -913,8 +951,15 @@ impl Dock {
         let title_of = |t: &str, max: f32| preview::ellipsize(t, max, |x| m.measure(x, style)[0] / s);
         let pill = self.pill();
         let below = self.top().then_some(pill[1] + pill[3]);
-        let fresh = Preview::new(&self.apps[i], anchor, pill[1], below, self.window.0, self.rtl(), title_of);
+        let mut fresh = Preview::new(&self.apps[i], anchor, pill[1], below, self.window.0, self.rtl(), title_of);
         let same = self.preview.as_ref().is_some_and(|p| p.app == app_id);
+        if let (Some(old), Some(new)) = (&self.preview, &mut fresh) {
+            if same && old.target == new.target {
+                new.set_controls(old.controls.clone());
+            } else {
+                self.preview_press = None;
+            }
+        }
         self.preview = fresh;
         if !same {
             self.preview_alpha = 0.0;
@@ -1520,7 +1565,8 @@ impl Dock {
 
         // An app-icon theme's Start button shows that theme's own Lucent capsule (loaded like an app icon).
         let rims = widgets::brand::GLASS_RIMS.iter().filter(|_| is_glass(&self.theme)).map(|id| widgets::brand::capsule_key(id));
-        for key in start_capsule(&self.theme).into_iter().chain(rims).filter(|_| self.media.is_none()) {
+        let capsule = (!self.settings.start_button_windows_logo).then(|| start_capsule(&self.theme)).flatten();
+        for key in capsule.into_iter().chain(rims).filter(|_| self.media.is_none()) {
             if self.icons.get(&key).is_none() {
                 self.widgets.want_icons.push(key);
             }
@@ -1581,9 +1627,9 @@ impl Dock {
         let parts = CxParts { settings: &self.settings, theme: &self.theme, size: &self.size, lang: self.lang, now: chrono::Local::now(), card_radius, icons: &self.icons, pictures: &self.pictures };
         // A scrolling widget strip: tiles cut to its visible part (flyouts are not).
         self.widgets.tile_clip = self.strip_window(1).map(|(x, w)| ([x, pill[1] - 200.0, w, pill[3] + 400.0], self.fades(1)));
-        let mut wf = widgets::Frame { painter: &mut p, acts: Vec::new(), moving: false, wake: None };
+        let mut wf = widgets::Frame { painter: &mut p, backdrop: None, acts: Vec::new(), moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
-        let (acts, wmoving, wwake) = (wf.acts, wf.moving, wf.wake);
+        let (mut acts, wmoving, wwake, backdrop) = (wf.acts, wf.moving, wf.wake, wf.backdrop);
         moving |= wmoving;
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
@@ -1613,6 +1659,33 @@ impl Dock {
             f.apply(&mut quads, &mut texts, s, vwin, screen);
             f.apply(&mut p.quads, &mut p.texts, s, vwin, screen);
         }
+        let mut lyrics_backdrop = None;
+        let lyric_wake = if self.shows_lyrics() {
+            let wake = self.lyrics.step(&self.widgets.data, chrono::Utc::now().timestamp_millis(), dt, &mut acts);
+            // Menus, previews, and app names have priority over the caption on the same part of the screen.
+            if self.menu.is_none() && self.preview.is_none() && self.widgets.flyout.is_none() && self.label < 0.02 && self.slide < 0.98 {
+                let edge = lucent_core::win32::dock::DockEdge::parse(&self.settings.position);
+                if let Some(area) = crate::lyrics::area(self.screen_pill(), self.screen, edge, self.settings.lyrics_width == "screen") {
+                    let mut caption = Painter::new(s, self.screen);
+                    let outline = self.settings.lyrics_outline.then_some(self.settings.lyrics_outline_thickness as f32);
+                    if let Some((mut backdrop, changing)) = self.lyrics.paint(&mut caption, m, &self.theme, area, edge, outline) {
+                        moving |= changing;
+                        if self.settings.auto_hide_style == "slide" {
+                            backdrop.alpha *= 1.0 - self.slide;
+                            for t in &mut caption.texts {
+                                t.color[3] *= 1.0 - self.slide;
+                            }
+                        }
+                        lyrics_backdrop = Some(backdrop);
+                        texts.append(&mut caption.texts);
+                    }
+                }
+            }
+            wake
+        } else {
+            self.lyrics = crate::lyrics::Lyrics::default();
+            None
+        };
         let over = (quads.len(), texts.len());
         quads.append(&mut p.quads);
         texts.append(&mut p.texts);
@@ -1641,8 +1714,12 @@ impl Dock {
                 t.color[3] *= fade;
             }
         }
-        let wake = [wake, wave_wake].into_iter().flatten().reduce(f32::min);
-        Frame { pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
+        let wake = [wake, wave_wake, lyric_wake].into_iter().flatten().reduce(f32::min);
+        let flyout_backdrop = backdrop.and_then(|mut backdrop| {
+            backdrop.rect = self.to_window(backdrop.rect)?;
+            Some(backdrop)
+        });
+        Frame { pill: self.screen_pill(), flyout_backdrop, lyrics_backdrop, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
     fn pressed(&self, key: &Key) -> bool {
@@ -1708,6 +1785,12 @@ impl Dock {
             if self.widgets.menu_open() {
                 p.quad(face(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).border(1.5, t.accent)));
             }
+        }
+        if self.settings.start_button_windows_logo {
+            for quad in windows_logo(r, a) {
+                p.quad(quad);
+            }
+            return;
         }
         if let Some(key) = start_capsule(t) {
             if let Some(layer) = self.icons.peek(&key) {
@@ -1858,10 +1941,10 @@ impl Dock {
             None => p.quad(Quad::new(r[0], r[1], r[2], r[3], t.track).radius(r[2] * 0.22).opacity(a)),
         };
         for (i, it) in pv.items.iter().enumerate() {
-            let [ix, iy, iw, _] = it.rect;
+            let [ix, iy, iw, ih] = it.rect;
             let hovered = pv.hover == Some(i);
             if hovered {
-                p.quad(Quad::new(ix, iy, iw, preview::ITEM_H, t.card_hover).radius(preview::ITEM_RADIUS).opacity(a));
+                p.quad(Quad::new(ix, iy, iw, ih, t.card_hover).radius(preview::ITEM_RADIUS).opacity(a));
             }
             // Title row: app icon, title, then the close button while hovered (mirrored right to left).
             let cy = iy + preview::ITEM_PAD + preview::TITLE_H / 2.0;
@@ -1876,7 +1959,7 @@ impl Dock {
             }
             if hovered {
                 let c = it.close;
-                let on = matches!(self.preview_press, Some((k, true)) if k == i) || preview::inside(c, self.cursor);
+                let on = self.preview_press == Some(PreviewPress::Window(i, true)) || preview::inside(c, self.cursor);
                 p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(c[2] / 2.0).opacity(a));
                 let style = TextStyle { size: 13.0 * p.s, weight: 600, icons: false };
                 let gw = m.measure("\u{00D7}", style)[0] / p.s;
@@ -1893,6 +1976,27 @@ impl Dock {
                 let style = TextStyle { size: preview::TITLE_FONT * p.s, weight: 400, icons: false };
                 let lw = m.measure(label, style)[0] / p.s;
                 p.text(m, label, preview::TITLE_FONT, 400, false, tcx - lw / 2.0, tcy + s / 2.0 + 10.0, false, with_alpha(t.muted, a));
+            }
+        }
+        for (action, r) in pv.control_buttons(rtl) {
+            use widgets::ui::glyph;
+            let hovered = preview::inside(r, self.cursor);
+            let active = self.preview_press == Some(PreviewPress::Control(action));
+            let fill = if hovered || active { t.card_hover } else { t.card };
+            p.quad(Quad::new(r[0], r[1], r[2], r[3], fill).radius(9.0).opacity(a));
+            let cy = r[1] + r[3] / 2.0;
+            let color = with_alpha(t.text, a);
+            let glyph = match action {
+                PreviewAction::Previous => Some(glyph::PREV),
+                PreviewAction::Next => Some(glyph::NEXT),
+                PreviewAction::Play => Some(glyph::PLAY),
+                PreviewAction::Pause => Some(glyph::PAUSE),
+                _ => None,
+            };
+            if let Some(glyph) = glyph {
+                p.glyph(m, glyph, 16.0, r[0] + r[2] / 2.0, cy, color);
+            } else {
+                p.label(m, i18n::ui(self.lang, action.label()), 10.5, 600, r[0] + 3.0, r[2] - 6.0, cy, crate::ui::paint::Align::Center, color);
             }
         }
     }
@@ -1920,29 +2024,27 @@ impl Dock {
     fn paint_menu(&self, p: &mut Painter, m: &mut dyn Measure) {
         let Some(menu) = &self.menu else { return };
         let t = &self.theme;
-        let [x, y, w, h] = menu.rect;
         let rtl = self.rtl();
-        p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(menu::RADIUS).soft(12.0));
-        // shortcut: menus are a near-opaque panel, not refracted glass (the capture only covers the capsule); Step 2b
-        // can widen the capture while a menu is open and run the composite over its rect.
-        // Over an open flyout: opaque, or its white texts show through faintly.
-        let fill = [t.menu[0], t.menu[1], t.menu[2], if self.widgets.flyout.is_some() { 1.0 } else { t.menu[3].max(0.94) }];
-        p.quad(Quad::new(x, y, w, h, fill).radius(menu::RADIUS).border(1.0, t.border));
-        if t.sheen[0] > 0.0 {
-            p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(menu::RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [[1.0, 1.0, 1.0, t.sheen[0]], [1.0, 1.0, 1.0, t.sheen[1]], [1.0, 1.0, 1.0, 0.0]]));
-        }
+        let row_radius = widgets::card_radius(self.radius(), &self.size);
         for s in &menu.seps {
             p.quad(Quad::new(s[0], s[1], s[2], s[3], t.track));
         }
         let icons = m.has_icons();
         for (i, (e, r)) in menu.entries.iter().zip(&menu.rows).enumerate() {
+            let hovered = menu.hover == Some(i);
             if e.action.is_edge() {
-                // A small screen (18 x 13) with a bar on its edge; the current edge sits on a filled cell.
+                // The four edge choices form one track, with an accent behind the current position.
                 let current = e.icon == '';
-                if current || menu.hover == Some(i) {
-                    p.quad(Quad::new(r[0] + 2.0, r[1], r[2] - 4.0, r[3], t.card_hover).radius(menu::RADIUS - menu::ROW_INSET));
+                let radius = row_radius.min(r[3] / 2.0);
+                if i == 0 || !menu.entries[i - 1].action.is_edge() {
+                    p.quad(Quad::new(r[0], r[1], menu.rect[2] - 2.0 * menu::ROW_INSET, r[3], t.track).radius(radius));
                 }
-                let tint = if !e.enabled { t.faint } else if current { t.text } else { t.muted };
+                if current || hovered {
+                    let fill = if current { with_alpha(t.accent, 0.22) } else { t.card_hover };
+                    let border = if current { with_alpha(t.accent, 0.55) } else { t.border };
+                    p.quad(Quad::new(r[0] + 2.0, r[1] + 2.0, r[2] - 4.0, r[3] - 4.0, fill).radius((radius - 2.0).max(0.0)).border(1.0, border));
+                }
+                let tint = if !e.enabled { t.faint } else if current { t.accent } else { t.muted };
                 let (sx, sy) = ((r[0] + r[2] / 2.0 - 9.0).round(), (r[1] + r[3] / 2.0 - 6.5).round());
                 p.quad(Quad::new(sx, sy, 18.0, 13.0, [0.0; 4]).radius(3.0).border(1.5, tint));
                 let bar = match e.action {
@@ -1954,28 +2056,25 @@ impl Dock {
                 p.quad(Quad::new(bar[0], bar[1], bar[2], bar[3], tint).radius(1.0));
                 continue;
             }
-            if menu.hover == Some(i) {
-                p.quad(Quad::new(r[0], r[1], r[2], r[3], t.card_hover).radius(menu::RADIUS - menu::ROW_INSET));
+            if hovered {
+                p.quad(Quad::new(r[0], r[1] + 1.0, r[2], r[3] - 2.0, t.card_hover).radius(row_radius.min((r[3] - 2.0) / 2.0)));
             }
             let color = if e.enabled { t.text } else { t.faint };
             let cy = r[1] + r[3] / 2.0;
-            // Row: 8 px, a 16 px icon box, 8 px, the label; mirrored in right-to-left languages.
-            let tint = if e.enabled { t.muted } else { t.faint };
+            let badge = (r[3] - 6.0).clamp(16.0, 24.0);
+            let cx = if rtl { r[0] + r[2] - 20.0 } else { r[0] + 20.0 };
+            let fill = if hovered { with_alpha(t.accent, 0.18) } else { t.track };
+            p.quad(Quad::new(cx - badge / 2.0, cy - badge / 2.0, badge, badge, fill).radius(row_radius.min(7.0)));
+            let icon_size = MENU_ICON.min(badge - 4.0);
+            let tint = if hovered { t.accent } else if e.enabled { t.muted } else { t.faint };
             if let Some(layer) = e.action.lucide().and_then(|n| self.icons.peek(&crate::ui::icons::lucide_key(n))) {
-                let gx = if rtl { r[0] + r[2] - 24.0 } else { r[0] + 8.0 };
-                p.quad(Quad::new(gx, cy - 8.0, 16.0, 16.0, tint).mask(layer));
+                p.quad(Quad::new(cx - icon_size / 2.0, cy - icon_size / 2.0, icon_size, icon_size, tint).mask(layer));
             } else if icons {
-                let glyph = e.icon.to_string();
-                let gw = m.measure(&glyph, TextStyle { size: MENU_ICON * p.s, weight: 400, icons: true })[0] / p.s;
-                let gx = if rtl { r[0] + r[2] - 16.0 + (16.0 - gw) / 2.0 - 8.0 } else { r[0] + 8.0 + (16.0 - gw) / 2.0 };
-                p.text(m, &glyph, MENU_ICON, 400, true, gx, cy, false, if e.enabled { t.muted } else { t.faint });
+                p.glyph(m, e.icon, icon_size, cx, cy, tint);
             }
-            let lx = menu::LABEL_X - menu::ROW_INSET;
-            if rtl {
-                p.text(m, e.label, MENU_FONT, 400, false, r[0] + r[2] - lx, cy, true, color);
-            } else {
-                p.text(m, e.label, MENU_FONT, 400, false, r[0] + lx, cy, false, color);
-            }
+            let lx = r[0] + if rtl { menu::LABEL_END } else { menu::LABEL_X };
+            let label_w = r[2] - menu::LABEL_X - menu::LABEL_END;
+            p.label(m, e.label, MENU_FONT, 400, lx, label_w, cy, if rtl { Align::End } else { Align::Start }, color);
         }
     }
 
@@ -2003,7 +2102,6 @@ impl Dock {
             // Start edge: its trailing side follows the pointer, one tile = the square button.
             if let Some(b) = rz.bar {
                 let tiles = rz.tiles;
-                use lucent_core::storage::settings::{MAX_BAR_HEIGHT, MIN_BAR_HEIGHT};
                 let grow = if b.rim {
                     // A bottom bar's window grows upward: the same screen point sits lower in it by that much.
                     let shift = if self.top() { 0.0 } else { self.window.1 - b.win_h };
@@ -2012,17 +2110,15 @@ impl Dock {
                     // The bar stays centred, so its width grows twice the pull: the height follows in proportion.
                     b.sign * (p.0 - rz.x) * 2.0 * b.h / b.w.max(1.0)
                 };
-                let (scale, extra) = self.settings.size.split_once('/').map_or((self.settings.size.clone(), 0.0), |(a, e)| (a.to_string(), e.parse::<f32>().unwrap_or(0.0)));
+                let old_size = self.settings.size.clone();
+                let height = (b.h + grow).round() as f64;
                 // The rim only adds room (the content keeps its size); the ends scale everything.
-                let size = if b.rim {
-                    let e = (b.h + grow).clamp(0.0, lucent_core::storage::settings::MAX_BAR_EXTRA as f32).round();
-                    if e > 0.0 { format!("{scale}/{e}") } else { scale }
+                if b.rim {
+                    self.settings.set_dock_extra_height(height);
                 } else {
-                    let h = (b.h + grow).clamp(MIN_BAR_HEIGHT as f32, MAX_BAR_HEIGHT as f32).round();
-                    if extra > 0.0 { format!("{h}/{extra}") } else { format!("{h}") }
-                };
-                if size != self.settings.size {
-                    self.settings.size = size;
+                    self.settings.set_dock_content_height(height);
+                }
+                if self.settings.size != old_size {
                     self.size = theme::size(&self.settings.size);
                     self.droplet = Droplet::new(self.size.height);
                     self.settings.start_button_width = self.kept_start(tiles, b.start) as f64;
@@ -2170,9 +2266,10 @@ impl Dock {
                 return;
             }
         }
-        if let Some(hit) = self.preview.as_ref().filter(|pv| preview::inside(pv.rect, p)).map(|pv| pv.item_at(p)) {
+        if let Some(pv) = self.preview.as_ref().filter(|pv| preview::inside(pv.rect, p)) {
             // On the card: an item (or its close button); the card's own padding takes the press and does nothing.
-            self.preview_press = hit;
+            self.preview_press = pv.control_at(p, self.rtl()).map(PreviewPress::Control)
+                .or_else(|| pv.item_at(p).map(|(i, close)| PreviewPress::Window(i, close)));
             return;
         }
         if let Some(r) = self.widgets.flyout_rect() {
@@ -2265,8 +2362,22 @@ impl Dock {
     }
 
     /// The pointer shows a resize cursor: over a handle, or while one is dragged.
-    pub fn resize_cursor(&self) -> bool {
-        self.resize.is_some() || (self.press.is_none() && self.menu.is_none() && (self.bar_handle(self.cursor).is_some() || self.edge_at(self.cursor).is_some()))
+    pub fn resize_cursor(&self) -> winit::window::CursorIcon {
+        use winit::window::CursorIcon;
+        let icon = |resize: &Resize| {
+            if resize.bar.is_some_and(|bar| bar.rim) { CursorIcon::NsResize } else { CursorIcon::EwResize }
+        };
+        if let Some(resize) = &self.resize {
+            return icon(resize);
+        }
+        if self.press.is_some() || self.menu.is_some() {
+            return CursorIcon::Default;
+        }
+        self.bar_handle(self.cursor).or_else(|| self.edge_at(self.cursor)).as_ref().map_or(CursorIcon::Default, icon)
+    }
+
+    pub fn resizing(&self) -> bool {
+        self.resize.is_some()
     }
 
     /// A pulled widget past `PULL_OUT` leaves the bar at once: its floating window takes over and follows the pointer
@@ -2365,7 +2476,15 @@ impl Dock {
                 return Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))));
             }
         }
-        if let Some((i, close)) = self.preview_press.take() {
+        if let Some(press) = self.preview_press.take() {
+            let PreviewPress::Window(i, close) = press else {
+                let PreviewPress::Control(action) = press else { return None };
+                let pv = self.preview.as_ref()?;
+                if button == Button::Left && pv.control_at(p, self.rtl()) == Some(action) {
+                    return pv.target.clone().map(|target| Command::PreviewAction(target, action));
+                }
+                return None;
+            };
             let pv = self.preview.as_mut()?;
             if button != Button::Left || pv.item_at(p) != Some((i, close)) {
                 return None;
@@ -2519,7 +2638,7 @@ impl Dock {
                 let frame = self.widgets.items.get(*k).filter(|it| it.widget == "media-frame").map(|it| widgets::frame_file(&self.widgets.data, &it.instance).is_some());
                 (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame, self.settings.lock_widgets))
             }
-            (None, Some(Key::Start)) => (Target::Start, menu::start_entries(self.lang, self.settings.start_button_image_path.is_some())),
+            (None, Some(Key::Start)) => (Target::Start, menu::start_entries(self.lang, self.settings.start_button_image_path.is_some() || self.settings.start_button_windows_logo)),
             _ => (Target::Dock, menu::dock_entries(self.lang)),
         };
         // Every bar menu but an app's (widget, Start, empty bar): the four edges, before Settings.
@@ -2784,6 +2903,20 @@ pub fn brand_glyph(r: [f32; 4], ink: [f32; 4], a: f32) -> [Quad; 3] {
     ]
 }
 
+/// Windows 11 Start uses four square panes, centred in the button at any aspect ratio.
+fn windows_logo([x, y, w, h]: [f32; 4], opacity: f32) -> [Quad; 4] {
+    let side = w.min(h) * 0.56;
+    let gap = side / 12.0;
+    let pane = (side - gap) / 2.0;
+    let x = x + (w - side) / 2.0;
+    let y = y + (h - side) / 2.0;
+    let step = pane + gap;
+    let blue = theme::rgba(0x00, 0x78, 0xD4, 1.0);
+    [(x, y), (x + step, y), (x, y + step), (x + step, y + step)].map(|(x, y)| {
+        Quad::new(x, y, pane, pane, blue).opacity(opacity)
+    })
+}
+
 /// The body `settings` paint the capsule with (live capture only where the theme wants it and Windows allows it).
 pub fn body_of(settings: &Settings, live_ok: bool) -> Body {
     match theme::theme(&settings.theme, &settings.accent).body {
@@ -2940,10 +3073,31 @@ mod tests {
     }
 
     #[test]
+    fn a_long_end_drag_can_return_and_finish_beyond_the_capsule() {
+        for adaptive in [false, true] {
+            let mut d = dock(Lang::En);
+            d.settings.adaptive_bar = adaptive;
+            let initial = d.size.height;
+            let r = d.target_pill();
+            let at = (r[0] + r[2], r[1] + r[3] / 2.0);
+            d.pointer_down(Button::Left, at);
+            let far = (d.window.0 + 500.0, at.1);
+            d.pointer_move(far);
+            assert_eq!(d.size.height, lucent_core::storage::settings::MAX_BAR_HEIGHT as f32);
+            let back = (at.0 + 40.0, at.1);
+            d.pointer_move(back);
+            assert!(d.size.height > initial && d.size.height < lucent_core::storage::settings::MAX_BAR_HEIGHT as f32);
+            assert!(matches!(d.pointer_up(Button::Left, back, &mut Fixed, 1.0), Some(Command::Apply(_))));
+            assert!(!d.resizing());
+        }
+    }
+
+    #[test]
     fn the_context_menu_acts_on_its_app_and_closes() {
         let mut d = dock(Lang::En);
         assert_eq!({ let p = centre(&d, "c"); click(&mut d, Button::Right, p) }, None);
         let menu = d.menu.clone().expect("open");
+        assert_eq!(d.frame(1.0 / 60.0, &mut Fixed, 1.0).context_menu, Some(menu.rect));
         assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::Close, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
         let row = menu.rows[1];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
@@ -3031,6 +3185,157 @@ mod tests {
         d.frame(0.5, &mut Fixed, 1.0);
         d.frame(0.5, &mut Fixed, 1.0);
         assert!(d.preview.is_none());
+    }
+
+    #[test]
+    fn the_hidden_icons_flyout_uses_the_dock_backdrop() {
+        let mut d = dock(Lang::En);
+        d.set_layout(["hidden-tray", "usb"].map(|widget| Item { instance: widget.into(), widget: widget.into(), span: Span::Auto }).into());
+        d.widgets.open_widget("hidden-tray");
+        let mut frame = d.frame(1.0, &mut Fixed, 1.0);
+        for _ in 0..4 {
+            frame = d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let backdrop = frame.flyout_backdrop.expect("tray backdrop");
+        assert_eq!(d.screen_backdrop_rect(), Some(backdrop.rect));
+        assert_eq!(backdrop.style, widgets::BackdropStyle::Dock);
+        assert_eq!(backdrop.alpha, 1.0);
+
+        d.widgets.open_widget("usb");
+        let usb = d.frame(1.0, &mut Fixed, 1.0).flyout_backdrop.expect("USB backdrop");
+        assert_eq!(usb.style, widgets::BackdropStyle::Menu);
+        assert_eq!(d.screen_backdrop_rect(), Some(usb.rect));
+    }
+
+    #[test]
+    fn dock_theme_backdrops_follow_widget_menus_on_bottom_and_side_bars() {
+        for position in ["bottom", "left", "right"] {
+            let mut d = dock(Lang::En);
+            let settings = Settings { position: position.into(), theme: "frost".into(), ..d.settings.clone() };
+            d.apply_settings(settings, Lang::En);
+            d.set_window(if d.side() { 760.0 } else { 1920.0 }, 900.0);
+            for widget in ["clock", "volume", "brightness", "media", "calendar", "clipboard", "folder"] {
+                let span = crate::picker::span_of(crate::picker::default_span(crate::picker::def(widget).unwrap()));
+                d.set_layout(vec![Item { instance: widget.into(), widget: widget.into(), span }]);
+                d.frame(1.0, &mut Fixed, 1.0);
+                d.widgets.open_widget(widget);
+                d.frame(1.0, &mut Fixed, 1.0);
+                let frame = d.frame(1.0, &mut Fixed, 1.0);
+                let backdrop = frame.flyout_backdrop.unwrap_or_else(|| panic!("{widget} on {position}"));
+                assert_eq!(backdrop.style, widgets::BackdropStyle::Menu, "{widget} on {position}");
+                assert_eq!(d.screen_backdrop_rect(), Some(backdrop.rect), "{widget} on {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_and_start_request_the_dock_backdrop() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "search".into(), widget: "search".into(), span: Span::Two }]);
+        d.widgets.open_widget("search");
+        let search = d.frame(1.0 / 60.0, &mut Fixed, 1.0).flyout_backdrop.expect("search backdrop");
+        assert_eq!(search.style, widgets::BackdropStyle::Menu);
+        assert!(d.screen_backdrop_rect().is_some());
+
+        assert!(d.toggle_start());
+        let start = d.frame(1.0 / 60.0, &mut Fixed, 1.0).flyout_backdrop.expect("Start menu backdrop");
+        assert_eq!(start.style, widgets::BackdropStyle::Menu);
+        assert!(start.rect[2] > search.rect[2]);
+    }
+
+    #[test]
+    fn chatgpt_uses_the_dock_themed_flyout() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "chatgpt".into(), widget: "chatgpt".into(), span: Span::Two }]);
+        d.widgets.data.apply("provider:update", serde_json::json!({"id":"chatgpt","status":"ok","data":{"plan":"Pro 100","tiers":[]}}));
+        d.widgets.open_widget("chatgpt");
+        let mut frame = d.frame(1.0, &mut Fixed, 1.0);
+        for _ in 0..4 {
+            frame = d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let backdrop = frame.flyout_backdrop.expect("ChatGPT backdrop");
+        assert_eq!(backdrop.style, widgets::BackdropStyle::Menu);
+        assert_eq!(d.screen_backdrop_rect(), Some(backdrop.rect));
+    }
+
+    #[test]
+    fn music_lyrics_wrap_at_dock_width_and_use_a_single_line_at_screen_width() {
+        let mut d = dock(Lang::En);
+        d.theme = theme::theme("frost", "");
+        d.settings.show_lyrics = true;
+        d.settings.lyrics_outline = false;
+        d.set_layout(vec![Item { instance: "media".into(), widget: "media".into(), span: Span::Two }]);
+        let line = "This line is wider than the dock but fits across the screen ".repeat(2).trim_end().to_string();
+        d.widgets.data.apply("media:state", serde_json::json!({"title":"Track","artist":"Artist","status":"Paused","durationMs":20000}));
+        let key = crate::widgets::act::lyrics_key("Artist", "Track");
+        d.widgets.data.apply("lyrics", serde_json::json!({"key":key,"lines":[[0,&line]]}));
+
+        let narrow = d.frame(1.0, &mut Fixed, 1.0);
+        let first = narrow.texts.iter().find(|t| t.text.starts_with("This line") && t.text != line).expect("wrapped first line");
+        assert!(first.y < narrow.pill[1]);
+        assert_eq!(first.color, d.theme.text);
+        assert!(!narrow.texts.iter().any(|t| t.text == line));
+        let narrow_backdrop = narrow.lyrics_backdrop.expect("dock-width lyrics backdrop");
+        assert_eq!(narrow_backdrop.style, widgets::BackdropStyle::Dock);
+
+        d.theme = theme::theme("transparent", "");
+        d.settings.lyrics_width = "screen".into();
+        let wide = d.frame(1.0, &mut Fixed, 2.0);
+        let mut full = wide.texts.iter().filter(|t| t.text == line);
+        let ink = full.next().expect("full line with the outline switched off");
+        assert_eq!(ink.color, d.theme.text);
+        assert!(ink.y < wide.pill[1] * 2.0);
+        assert!(full.next().is_none());
+        let wide_backdrop = wide.lyrics_backdrop.expect("screen-width lyrics backdrop");
+        assert_eq!(wide_backdrop.style, widgets::BackdropStyle::Dock);
+        assert!(wide_backdrop.rect[2] > narrow_backdrop.rect[2]);
+
+        d.settings.lyrics_outline = true;
+        for thickness in [0.5, 3.0] {
+            d.settings.lyrics_outline_thickness = thickness;
+            let frame = d.frame(1.0, &mut Fixed, 2.0);
+            let farthest_x = frame.texts.iter().filter(|t| t.text == line).map(|t| t.x).fold(ink.x, f32::max);
+            assert_eq!(farthest_x - ink.x, 2.0 * thickness as f32);
+        }
+    }
+
+    #[test]
+    fn the_tray_hover_name_fits_above_the_first_icon() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "tray".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
+        d.widgets.data.apply("tray", serde_json::json!([{"id": "test", "name": "Game service"}]));
+        d.widgets.open_widget("hidden-tray");
+        for _ in 0..4 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let card = frame.flyout_backdrop.unwrap().rect;
+        let glyph = widgets::ui::glyph::LAYERS.to_string();
+        let icon = frame.texts.iter().find(|t| t.text == glyph).unwrap();
+        let [w, h] = Fixed.measure(&icon.text, icon.style);
+        d.pointer_move((icon.x + w / 2.0, icon.y + h / 2.0));
+
+        let hovered = d.frame(1.0, &mut Fixed, 1.0);
+        assert_eq!(hovered.flyout_backdrop.unwrap().rect, card);
+        let label = hovered.texts.iter().find(|t| t.text == "Game service").unwrap();
+        let [w, h] = Fixed.measure(&label.text, label.style);
+        assert!(label.x >= card[0] && label.x + w <= card[0] + card[2]);
+        assert!(label.y >= card[1].max(label.clip[1]) && label.y + h < icon.y);
+    }
+
+    #[test]
+    fn preview_actions_have_their_own_click_targets() {
+        let mut d = dock(Lang::En);
+        d.apps.iter_mut().find(|app| app.id == "b").unwrap().exe_path = Some("Spotify.exe".into());
+        d.open_preview("b", &mut Fixed, 1.0);
+        let target = d.preview_target().unwrap().clone();
+        assert!(d.set_preview_controls(&target, vec![PreviewAction::Previous, PreviewAction::Play, PreviewAction::Next]));
+        let pv = d.preview.as_ref().unwrap();
+        let (_, button) = pv.control_buttons(false).nth(1).unwrap();
+        let point = (button[0] + button[2] / 2.0, button[1] + button[3] / 2.0);
+        assert_eq!(pv.item_at(point), None);
+        assert_eq!(click(&mut d, Button::Left, point), Some(Command::PreviewAction(target, PreviewAction::Play)));
+        assert!(d.preview.is_some());
     }
 
     #[test]

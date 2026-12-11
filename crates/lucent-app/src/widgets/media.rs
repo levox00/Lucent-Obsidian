@@ -16,7 +16,6 @@ use super::audio::{Pending, resolve, wheel_step};
 use super::data::{flag, num, text};
 use super::format;
 use super::ui::{Ui, glyph};
-use super::act::lyrics_key;
 use super::{Act, Cx, DockWidget, Need, Span, tile_height};
 use crate::dock::Measure;
 use crate::ui::paint::Align;
@@ -72,7 +71,7 @@ fn now_ms() -> i64 {
 }
 
 /// Position now: the player's last report advanced by the time spent playing since (`livePosition`).
-fn live_position(m: &Value, now: i64) -> i64 {
+pub(crate) fn live_position(m: &Value, now: i64) -> i64 {
     let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
     let at = num(m, "positionAt").unwrap_or(0.0) as i64;
     let playing = text(m, "status") == "Playing";
@@ -88,8 +87,6 @@ pub(crate) struct Media {
     /// The source app's volume after the last wheel notch, and the badge's deadline.
     app_volume: Option<(u32, Pending)>,
     badge_until: Option<Instant>,
-    /// The track lyrics were last asked for (`lyrics_key`).
-    asked: String,
 }
 
 impl Media {
@@ -200,20 +197,20 @@ impl Media {
         let mut x = x0;
         if full {
             let can = flag(m, "canPrevious");
-            if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::PREV, 12.0, if can { ui.media_ink() } else { faint }, None) && can {
+            if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::PREV, 12.0, if can { ui.media_ink(ink) } else { faint }, None) && can {
                 ui.act(Act::Media(MediaCommand::Previous));
                 hit = true;
             }
             x += small_b + gap;
         }
-        if ui.icon_button([x, cy - play_b / 2.0, play_b, play_b], if playing { glyph::PAUSE } else { glyph::PLAY }, 14.0, ui.media_ink(), None) {
+        if ui.icon_button([x, cy - play_b / 2.0, play_b, play_b], if playing { glyph::PAUSE } else { glyph::PLAY }, 14.0, ui.media_ink(ink), None) {
             ui.act(Act::Media(MediaCommand::TogglePlayPause));
             hit = true;
         }
         x += play_b + gap;
         if full {
             let can = flag(m, "canNext");
-            if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::NEXT, 12.0, if can { ui.media_ink() } else { faint }, None) && can {
+            if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::NEXT, 12.0, if can { ui.media_ink(ink) } else { faint }, None) && can {
                 ui.act(Act::Media(MediaCommand::Next));
                 hit = true;
             }
@@ -226,7 +223,7 @@ impl DockWidget for Media {
     fn expanded(&mut self, ui: &mut Ui, r: [f32; 4]) -> bool {
         let cx = ui.cx;
         let m = cx.data.get("media:state");
-        let (white, muted) = ([1.0; 4], [1.0, 1.0, 1.0, 0.62]);
+        let (text_c, muted) = (cx.theme.text, cx.theme.muted);
         // No card of its own: the window behind it (island backdrop, pinned glass) is the background.
         let card_click = ui.clicked(r);
         let pad = 14.0;
@@ -236,7 +233,7 @@ impl DockWidget for Media {
         ui.quad(Quad::new(art[0], art[1], side, side, cx.theme.card_hover).radius(12.0));
         // The floating player's own key: the one its small card already loaded.
         if thumb.is_empty() || !ui.picture(&crate::island::cover_key(thumb), thumb, art, true, 12.0) {
-            ui.music_note(art, white);
+            ui.music_note(art, text_c);
         }
         let tx = pad + side + 12.0;
         let tw = r[2] - tx - pad;
@@ -248,7 +245,7 @@ impl DockWidget for Media {
             "" => source_name(text(m, "sourceApp")),
             a => a.to_string(),
         };
-        ui.label(title, 15.0, 700, ui.at(r, tx, tw), tw, art[1] + 20.0, Align::Start, white);
+        ui.label(title, 15.0, 700, ui.at(r, tx, tw), tw, art[1] + 20.0, Align::Start, text_c);
         ui.label(&second, 12.0, 400, ui.at(r, tx, tw), tw, art[1] + 40.0, Align::Start, muted);
         // Seek bar with both times, then the transport centred under it.
         let sy = art[1] + side + 14.0;
@@ -262,7 +259,7 @@ impl DockWidget for Media {
         }
         let ty = r[1] + r[3] - 26.0;
         let mid = r[0] + r[2] / 2.0;
-        let ink = ui.media_ink();
+        let ink = ui.media_ink(text_c);
         let playing = text(m, "status") == "Playing";
         let mut hit = false;
         if ui.icon_button([mid - 66.0, ty - 16.0, 32.0, 32.0], glyph::PREV, 15.0, ink, None) {
@@ -335,7 +332,7 @@ impl DockWidget for Media {
         let (ink, ink2) = if on_cover { ([1.0; 4], [1.0, 1.0, 1.0, 0.72]) } else { (text_c, muted_c) };
         let corner = [ui.at(r, r[2] - 20.0, 16.0), r[1] + 3.0, 16.0, 16.0];
         let hit = self.transport(ui, r, m, full, on_cover) | ui.hovered(corner);
-        open_source(ui, corner, m, ui.media_ink());
+        open_source(ui, corner, m, ui.media_ink(ink));
         let lift = if seek { 3.0 } else { 0.0 };
         let x = if on_cover { 12.0 } else { art_side + 12.0 };
         let tw = if full { 24.0 * 2.0 + 28.0 + 16.0 + 16.0 } else { 28.0 + 16.0 };
@@ -345,60 +342,7 @@ impl DockWidget for Media {
             a => a.to_string(),
         };
         ui.label(text(m, "title"), font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0) - lift, Align::Start, ink);
-        // A wide tile shows the sung line in place of the artist (same LRCLIB lines as the floating player).
-        let mut line = None;
-        if full && cx.settings.show_lyrics {
-            let key = lyrics_key(text(m, "artist"), text(m, "title"));
-            if key != self.asked {
-                self.asked = key.clone();
-                let dur = (num(m, "durationMs").unwrap_or(0.0) / 1000.0).round() as i64;
-                ui.act(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur));
-            }
-            let ly = cx.data.get("lyrics");
-            if ly.get("key").and_then(Value::as_str) == Some(key.as_str()) {
-                let lines: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
-                if !lines.is_empty() {
-                    let pos = self.position(m);
-                    let i = lucent_core::providers::lyrics::current(&lines, pos);
-                    let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0);
-                    if let (Some(n), true) = (next, text(m, "status") == "Playing") {
-                        ui.wake_in(((n - pos).max(30) as f32) / 1000.0);
-                    }
-                    // The line lit whole once it starts; a line wider than the tile scrolls over its time (`progress`).
-                    let t = i.map_or(0.0, |i| lucent_core::providers::lyrics::sung(&lines, i, pos));
-                    let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(&lines, i, pos));
-                    let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.is_empty());
-                    if sung_line.is_some() && t < 1.0 && text(m, "status") == "Playing" {
-                        ui.wake_in(1.0 / 60.0);
-                    }
-                    // The ♪ of an instrumental gap is not sung: drawn whole.
-                    line = Some(match sung_line {
-                        Some(l) => (l, t, p),
-                        None => ("♪".into(), 1.0, 1.0),
-                    });
-                }
-            }
-        }
-        match line {
-            Some((l, t, p)) => {
-                let full_w = ui.measure(&l, small, 700);
-                let x0 = ui.at(r, x, w);
-                if full_w > w {
-                    // Too long: it slides right to left as it is sung, held still at both ends (the floating player's way).
-                    let off = (full_w - w) * ((p - 0.15) / 0.7).clamp(0.0, 1.0);
-                    let lx = if cx.rtl { x0 + w - full_w + off } else { x0 - off };
-                    ui.clipped([x0, r[1], w, r[3]], |ui| ui.karaoke(&l, small, 700, lx, cy + crate::widgets::ls(8.0) - lift, ink, t));
-                    if text(m, "status") == "Playing" {
-                        ui.wake_in(1.0 / 60.0);
-                    }
-                    0.0
-                } else {
-                    let lx = if cx.rtl { x0 + w - full_w } else { x0 };
-                    ui.karaoke(&l, small, 700, lx, cy + crate::widgets::ls(8.0) - lift, ink, t)
-                }
-            }
-            None => ui.label(&second, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0) - lift, Align::Start, ink2),
-        };
+        ui.label(&second, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0) - lift, Align::Start, ink2);
         if seek {
             let inset = cx.card_radius.min(14.0);
             self.seek_bar(ui, [r[0] + inset, r[1] + r[3] - 6.0, r[2] - 2.0 * inset, 3.0], m);
@@ -457,14 +401,15 @@ impl DockWidget for Media {
         let cyt = y + 22.0;
         let mid = r[0] + r[2] / 2.0;
         let faint = with_alpha(text_c, 0.3);
+        let ink = ui.media_ink(text_c);
         let (cp, cn) = (flag(m, "canPrevious"), flag(m, "canNext"));
-        if ui.icon_button([mid - 22.0 - 16.0 - 36.0, cyt - 18.0, 36.0, 36.0], glyph::PREV, 16.0, if cp { ui.media_ink() } else { faint }, None) && cp {
+        if ui.icon_button([mid - 22.0 - 16.0 - 36.0, cyt - 18.0, 36.0, 36.0], glyph::PREV, 16.0, if cp { ink } else { faint }, None) && cp {
             ui.act(Act::Media(MediaCommand::Previous));
         }
-        if ui.icon_button([mid - 22.0, cyt - 22.0, 44.0, 44.0], if playing { glyph::PAUSE } else { glyph::PLAY }, 20.0, ui.media_ink(), None) {
+        if ui.icon_button([mid - 22.0, cyt - 22.0, 44.0, 44.0], if playing { glyph::PAUSE } else { glyph::PLAY }, 20.0, ink, None) {
             ui.act(Act::Media(MediaCommand::TogglePlayPause));
         }
-        if ui.icon_button([mid + 22.0 + 16.0, cyt - 18.0, 36.0, 36.0], glyph::NEXT, 16.0, if cn { ui.media_ink() } else { faint }, None) && cn {
+        if ui.icon_button([mid + 22.0 + 16.0, cyt - 18.0, 36.0, 36.0], glyph::NEXT, 16.0, if cn { ink } else { faint }, None) && cn {
             ui.act(Act::Media(MediaCommand::Next));
         }
         y += 44.0;

@@ -5,8 +5,8 @@
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// Never in Alt+Tab or the taskbar, never activated by a click, click-through. Layered + LWA_ALPHA 255 is what
@@ -49,10 +49,29 @@ pub fn prepare(hwnd: HWND, exclude_from_capture: bool) {
     }
 }
 
-pub fn show_no_activate(hwnd: HWND) {
+pub fn show_no_activate(hwnd: HWND, topmost: bool) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    set_topmost(hwnd, topmost);
+}
+
+pub fn set_topmost(hwnd: HWND, topmost: bool) {
+    set_z_order(hwnd, if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST });
+}
+
+/// Raise a window within its current z-order group, for an explicit request to reopen it.
+pub fn raise(hwnd: HWND) {
+    let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
+    set_z_order(hwnd, HWND_TOP);
+    if !topmost {
+        set_topmost(hwnd, false);
+    }
+}
+
+fn set_z_order(hwnd: HWND, order: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -93,7 +112,7 @@ pub fn restore_if_minimized(hwnd: HWND, r: RECT) -> bool {
     if !unsafe { IsIconic(hwnd) }.as_bool() {
         return false;
     }
-    show_no_activate(hwnd);
+    show_no_activate(hwnd, true);
     place(hwnd, r);
     true
 }
@@ -311,6 +330,10 @@ pub fn pick_program(owner: isize, title: &str) -> Result<Option<std::path::PathB
     pick_file(owner, title, "EXE, LNK, URL", "*.exe;*.lnk;*.url")
 }
 
+pub fn pick_recipe(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
+    pick_file(owner, title, "JSON", "*.json")
+}
+
 fn pick_file(owner: isize, title: &str, kinds: &str, spec: &str) -> Result<Option<std::path::PathBuf>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -388,6 +411,26 @@ mod tests {
         assert_eq!(overlay_style(overlay_style(0x16CB_0000)), 0x9600_0000);
     }
 
+    #[test]
+    fn turning_off_topmost_allows_a_normal_raise_without_pinning() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        use windows::core::w;
+
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Static"), w!(""), WS_POPUP, 0, 0, 64, 64, None, None, None, None).unwrap();
+            let is_topmost = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+            let pinned = is_topmost();
+            set_topmost(hwnd, false);
+            let unpinned = !is_topmost();
+            raise(hwnd);
+            let raised_normally = !is_topmost();
+            DestroyWindow(hwnd).unwrap();
+            assert!(pinned, "pinning did not set the topmost style");
+            assert!(unpinned, "unpinning did not clear the topmost style");
+            assert!(raised_normally, "raising the normal window pinned it again");
+        }
+    }
+
     /// Live: draws two small windows for 4 s. Windows 11 22H2+ (the backdrop it forces).
     #[test]
     #[ignore]
@@ -416,10 +459,10 @@ mod tests {
         unsafe {
             // SS_WHITERECT: what is behind the overlay is plain white.
             let back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!(""), WS_POPUP | WINDOW_STYLE(6), 200, 200, 200, 200, None, None, None, None).unwrap();
-            show_no_activate(back);
+            show_no_activate(back, true);
             let over = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("Static"), w!(""), WS_POPUP, 200, 200, 200, 200, None, None, None, None).unwrap();
             prepare(over, false);
-            show_no_activate(over);
+            show_no_activate(over, true);
             pump(500);
             let clear = pixel();
             let (dark, acrylic) = (1i32, DWMSBT_TRANSIENTWINDOW);

@@ -1,6 +1,6 @@
 //! Hidden icons (HiddenTrayButton.tsx) and USB Eject (UsbEjectWidget.tsx).
 //!
-//! Hidden icons: a chevron tile; its card is a grid of compact 28 px tiles of the notification-area apps (lucent-core
+//! Hidden icons: a chevron tile; its card is a grid of notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
 //! hover = the app's name. Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
@@ -26,8 +26,14 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
 }
 
 const COLUMNS: usize = 5;
-const CELL: f32 = 28.0;
-const GAP: f32 = 10.0;
+const ICON_INSET: f32 = 3.0;
+
+fn grid_metrics(size: &Size) -> (f32, f32, f32) {
+    let cell = size.icon * 0.73 + 2.0 * ICON_INSET;
+    let gap = size.gap + 4.0;
+    let width = COLUMNS as f32 * cell + (COLUMNS - 1) as f32 * gap;
+    (cell, gap, width)
+}
 
 /// The tile's width: the icon size + 10 px (`calc(var(--lb-icon) + 10px)`), the USB pill the same.
 fn chevron_width(size: &Size) -> f32 {
@@ -112,8 +118,8 @@ impl DockWidget for Tray {
         ui.glyph(glyph::UP, 13.0, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 - 1.0, muted);
     }
 
-    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
-        Some(COLUMNS as f32 * CELL + (COLUMNS as f32 - 1.0) * GAP + 2.0 * 16.0 + 24.0)
+    fn flyout_width(&self, cx: &Cx) -> Option<f32> {
+        Some(grid_metrics(cx.size).2 + 2.0 * 16.0 + 24.0)
     }
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
@@ -129,31 +135,37 @@ impl DockWidget for Tray {
         let quitting = &self.quitting;
         let icons: Vec<&Value> =
             tray.as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf") && !quitting.iter().any(|(q, _)| q == text(i, "id"))).collect();
+        let small = cx.size.small;
+        let label_h = small + 9.0;
         let mut y = r[1];
         if icons.is_empty() {
-            ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], y + 10.0, Align::Center, muted_c);
+            ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), small, 400, r[0], r[2], y + 10.0, Align::Center, muted_c);
             y += 24.0;
+        } else {
+            // Reserve room above the grid so the name fits inside the card and the icons stay still on hover.
+            y += label_h + 4.0;
         }
-        let grid_w = COLUMNS as f32 * CELL + (COLUMNS as f32 - 1.0) * GAP;
+        let (cell, gap, grid_w) = grid_metrics(cx.size);
         let gx = r[0] + (r[2] - grid_w) / 2.0;
-        let mut tip: Option<([f32; 4], String)> = None;
+        let mut tip = None;
         for (i, icon) in icons.iter().enumerate() {
             let (col, row) = (i % COLUMNS, i / COLUMNS);
             // Reading order: the first icon at the reading start.
             let col = if cx.rtl { COLUMNS - 1 - col } else { col };
-            let b = [gx + col as f32 * (CELL + GAP), y + row as f32 * (CELL + GAP), CELL, CELL];
+            let b = [gx + col as f32 * (cell + gap), y + row as f32 * (cell + gap), cell, cell];
             let id = text(icon, "id").to_string();
             let hovered = ui.hovered(b);
             if hovered || self.menu.as_deref() == Some(&id) {
-                ui.quad(Quad::new(b[0] - 3.0, b[1] - 3.0, b[2] + 6.0, b[3] + 6.0, hover_c).radius(8.0));
+                ui.quad(Quad::new(b[0], b[1], b[2], b[3], hover_c).radius(cx.card_radius));
             }
-            let inner = [b[0] + 3.0, b[1] + 3.0, CELL - 6.0, CELL - 6.0];
+            let icon_size = cell - 2.0 * ICON_INSET;
+            let inner = [b[0] + ICON_INSET, b[1] + ICON_INSET, icon_size, icon_size];
             match icon.get("iconPng").and_then(Value::as_str) {
                 Some(png) => ui.app_icon(png, inner),
-                None => ui.glyph(glyph::LAYERS, 15.0, b[0] + CELL / 2.0, b[1] + CELL / 2.0, muted_c),
+                None => ui.glyph(glyph::LAYERS, icon_size * 0.68, b[0] + cell / 2.0, b[1] + cell / 2.0, muted_c),
             }
             if hovered {
-                tip = Some((b, text(icon, "name").to_string()));
+                tip = Some((b[0] + b[2] / 2.0, text(icon, "name")));
             }
             if ui.clicked(b) {
                 self.menu = None;
@@ -164,7 +176,7 @@ impl DockWidget for Tray {
             }
         }
         if !icons.is_empty() {
-            y += icons.len().div_ceil(COLUMNS) as f32 * (CELL + GAP) - GAP;
+            y += icons.len().div_ceil(COLUMNS) as f32 * (cell + gap) - gap;
         }
         // The app's own menu (Open · Settings · Quit), under the grid.
         if let Some(id) = self.menu.clone() {
@@ -203,15 +215,12 @@ impl DockWidget for Tray {
             y += drive_rows(ui, r, y, &usb);
             y += eject_status(ui, r, y);
         }
-        // Hover name, over the grid (drawn last).
-        if let Some((b, name)) = tip.filter(|(_, n)| !n.is_empty()) {
-            let small = cx.size.small;
-            let w = (ui.measure(&name, small, 500) + 16.0).min(r[2]);
-            let x = (b[0] + b[2] / 2.0 - w / 2.0).clamp(r[0], r[0] + r[2] - w);
-            let ty = b[1] - small - 12.0;
+        if let Some((cx_icon, name)) = tip.filter(|(_, name)| !name.is_empty()) {
+            let w = (ui.measure(name, small, 500) + 16.0).min(r[2]);
+            let x = (cx_icon - w / 2.0).clamp(r[0], r[0] + r[2] - w);
             let menu = cx.theme.menu;
-            ui.quad(Quad::new(x, ty, w, small + 9.0, [menu[0], menu[1], menu[2], 0.97]).radius(6.0).border(1.0, cx.theme.border));
-            ui.label(&name, small, 500, x + 8.0, w - 16.0, ty + (small + 9.0) / 2.0, Align::Center, text_c);
+            ui.quad(Quad::new(x, r[1], w, label_h, [menu[0], menu[1], menu[2], 0.97]).radius(6.0).border(1.0, cx.theme.border));
+            ui.label(name, small, 500, x + 8.0, w - 16.0, r[1] + label_h / 2.0, Align::Center, text_c);
         }
         y - r[1]
     }

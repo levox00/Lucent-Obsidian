@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{Settings, WorldClock};
+use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_LYRICS_OUTLINE, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -23,6 +23,7 @@ use winit::event_loop::ActiveEventLoop;
 
 use crate::panel::{Frame, Panel, Style};
 use crate::picker;
+use crate::recipes;
 use crate::ui::paint::Align;
 use crate::ui::theme::{self, with_alpha};
 use crate::widgets::data::{list, num, text};
@@ -40,6 +41,10 @@ const SIDE: f32 = 232.0;
 const INSET: f32 = 16.0;
 const CARD_R: f32 = 16.0;
 const PILL_H: f32 = 28.0;
+const RECIPE_CONTROLS_H: f32 = PILL_H + 12.0;
+const RECIPE_STATUS_H: f32 = 24.0;
+const RECIPE_CONFIRM_H: f32 = 74.0;
+const RECIPE_DESCRIPTION_H: f32 = 18.0;
 /// A slider's dial: arc, value, − / +.
 const DIAL_H: f32 = 170.0;
 const FIELD_H: f32 = 32.0;
@@ -276,6 +281,7 @@ enum Cmd {
     Url(&'static str),
     DataFolder,
     StartImage,
+    UseWindowsLogo,
     ResetStartImage,
     /// Delete a stored secret.
     Forget(&'static str),
@@ -439,10 +445,10 @@ fn lang_name(code: &str) -> &'static str {
     }
 }
 
-const THEMES: [&str; 13] = ["liquid-glass", "matte-glass", "beige", "obsidian", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "black", "transparent"];
+pub(crate) const THEMES: [&str; 13] = ["liquid-glass", "matte-glass", "beige", "obsidian", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "black", "transparent"];
 /// The colours from before the stones, named like the new ones.
-const OLD_THEMES: [&str; 9] = ["old-beige", "old-obsidian", "old-cobalt", "old-purple", "old-teal", "old-frost", "old-rose", "old-orange", "old-cerulean"];
-const TINTS: [&str; 8] = ["clear", "azure", "violet", "mint", "smoke", "rose", "amber", "ocean"];
+pub(crate) const OLD_THEMES: [&str; 9] = ["old-beige", "old-obsidian", "old-cobalt", "old-purple", "old-teal", "old-frost", "old-rose", "old-orange", "old-cerulean"];
+pub(crate) const TINTS: [&str; 8] = ["clear", "azure", "violet", "mint", "smoke", "rose", "amber", "ocean"];
 /// shortcut: a few system accent swatches instead of the WebView's free colour input; a custom colour saved by the
 /// Tauri app is kept (no swatch selected) until one is picked.
 const ACCENTS: [&str; 8] = ["#0A84FF", "#5E5CE6", "#BF5AF2", "#FF375F", "#FF9F0A", "#FFD60A", "#30D158", "#64D2FF"];
@@ -724,9 +730,19 @@ fn build() -> Table {
         ),
     );
     b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
+    b.row(
+        K("settings.dockHeight"),
+        None,
+        Ctl::Slider { get: Settings::dock_content_height, set: Settings::set_dock_content_height, min: MIN_BAR_HEIGHT, max: MAX_BAR_HEIGHT, step: 1.0, fmt: px },
+    );
+    b.row(
+        K("settings.dockExtraHeight"),
+        None,
+        Ctl::Slider { get: Settings::dock_extra_height, set: Settings::set_dock_extra_height, min: 0.0, max: MAX_BAR_EXTRA, step: 1.0, fmt: px },
+    );
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
     b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
-    b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
+    b.row(K("settings.hideExpandedApps"), Some("settings.hideExpandedAppsHint"), toggle!(hide_on_fullscreen));
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
     b.row(K("settings.macosWindowAnimation"), Some("settings.macosWindowAnimationHint"), toggle!(macos_window_animation));
     b.row(
@@ -847,13 +863,17 @@ fn build() -> Table {
     );
     // The whole spectrum under the swatches: a rainbow track, any hue.
     b.row(Label::None, None, Ctl::Slider { get: accent_hue, set: |s, v| s.accent = hue_hex(v), min: 0.0, max: 359.0, step: 1.0, fmt: deg });
-    b.row(K("settings.dockHeight"), None, seg(&["xs", "compact", "medium", "large"], |s| s.size.clone(), |s, v| s.size = v.into(), |l, v| dk(l, &format!("size.{v}"), v)));
+    b.row(K("settings.size"), None, seg(&["xs", "compact", "medium", "large"], |s| s.size.clone(), |s, v| s.size = v.into(), |l, v| dk(l, &format!("size.{v}"), v)));
     b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
     b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
     b.row(K("settings.barOutline"), None, toggle!(bar_outline));
     b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));
     b.sec(Native(Text::StartButton), None);
-    b.row(Label::None, None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.reset"), Cmd::ResetStartImage)]));
+    b.row(
+        Label::None,
+        None,
+        Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.windows"), Cmd::UseWindowsLogo), (K("startbtn.reset"), Cmd::ResetStartImage)]),
+    );
     b.row(K("frame.fit"), None, seg(&["cover", "contain"], |s| s.start_button_fit.clone(), |s, v| s.start_button_fit = v.into(), |l, v| dk(l, &format!("frame.{v}"), v)));
     b.row(
         Native(Text::ButtonWidth),
@@ -869,6 +889,24 @@ fn build() -> Table {
     b.row(K("settings.musicBulge"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
     b.row(K("sysmenu.ambiance"), Some("settings.ambianceHintUi"), toggle!(music_ambiance));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
+    b.row(
+        K("settings.lyricsWidth"),
+        None,
+        seg(&["dock", "screen"], |s| s.lyrics_width.clone(), |s, v| s.lyrics_width = v.into(), |l, v| tr(l, if v == "screen" { "settings.lyricsWidthScreen" } else { "settings.lyricsWidthDock" }).into()),
+    ).show = |s| s.show_lyrics;
+    b.row(K("settings.lyricsOutline"), None, toggle!(lyrics_outline)).show = |s| s.show_lyrics;
+    b.row(
+        K("settings.lyricsOutlineThickness"),
+        None,
+        Ctl::Slider {
+            get: |s| s.lyrics_outline_thickness,
+            set: |s, v| s.lyrics_outline_thickness = v,
+            min: MIN_LYRICS_OUTLINE,
+            max: MAX_LYRICS_OUTLINE,
+            step: 0.5,
+            fmt: |lang, v| format!("{} px", format::max_decimal(lang, v, 1)),
+        },
+    ).show = |s| s.show_lyrics && s.lyrics_outline;
     b.row(K("settings.accentControls"), None, toggle!(accent_controls));
     b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
 
@@ -1156,6 +1194,9 @@ pub enum Do {
     Test(&'static str),
     /// A recipe's layout, to save and load.
     Layout(Vec<Item>),
+    ImportRecipe,
+    ExportRecipe,
+    ApplyRecipe(Box<recipes::Recipe>),
     /// « Install and restart »: the verified installer.
     Install(std::path::PathBuf),
 }
@@ -1229,12 +1270,28 @@ struct State {
     launcher: bool,
     app: String,
     app_asked: String,
-    confirm: Option<usize>,
+    confirm: Option<RecipeChoice>,
+    recipe_busy: bool,
+    recipe_status: Option<(String, bool)>,
     tested: Option<(&'static str, String)>,
     secrets: Vec<String>,
     hwnd: isize,
     /// Wrapped lines by text and width (hints, descriptions): measured once.
     wraps: HashMap<(String, u32), Vec<String>>,
+}
+
+enum RecipeChoice {
+    Starter(usize),
+    Imported(Box<recipes::Recipe>),
+}
+
+impl RecipeChoice {
+    fn description(&self) -> Option<&str> {
+        match self {
+            Self::Imported(recipe) if !recipe.description.is_empty() => Some(&recipe.description),
+            _ => None,
+        }
+    }
 }
 
 pub struct SettingsPanel {
@@ -1248,16 +1305,18 @@ pub struct SettingsPanel {
 impl SettingsPanel {
     /// Centred on `work` (the main dock's monitor work area, physical px), at most 1000 x 680 CSS px.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: RECT, scale: f64, lang: Lang, exclude: bool, secrets: Vec<String>, tab: Tab) -> Result<SettingsPanel, String> {
+    pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: RECT, scale: f64, lang: Lang, topmost: bool, secrets: Vec<String>, tab: Tab) -> Result<SettingsPanel, String> {
         let room = |a: i32, b: i32| ((b - a) as f64 / scale) as f32 - 40.0;
         let card = (W.min(room(work.left, work.right)).max(640.0), H.min(room(work.top, work.bottom)).max(420.0));
         let (w, h) = ((card.0 as f64 * scale) as i32, (card.1 as f64 * scale) as i32);
         let pos = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
-        let mut panel = Panel::new(event_loop, gpus, pos, card, RADIUS, lang, "LucentObsidianSettings", exclude)?;
+        let mut panel = Panel::new(event_loop, gpus, pos, card, RADIUS, lang, "LucentObsidianSettings", false)?;
+        panel.set_topmost(topmost);
         // Screen readers: the adapter must exist before the window is first shown.
         let access = crate::a11y::Access::new(event_loop, &panel.window);
         panel.show();
         // Text fields take the keyboard: Settings may be activated while it is open.
+        crate::overlay::raise(panel.hwnd);
         crate::overlay::set_focusable(panel.hwnd, true);
         let hwnd = panel.hwnd.0 as isize;
         let st = State {
@@ -1282,6 +1341,8 @@ impl SettingsPanel {
             app: String::new(),
             app_asked: String::new(),
             confirm: None,
+            recipe_busy: false,
+            recipe_status: None,
             tested: None,
             secrets,
             hwnd,
@@ -1304,6 +1365,7 @@ impl SettingsPanel {
             self.st.tab = t;
             self.st.launcher = true;
         }
+        crate::overlay::raise(self.panel.hwnd);
         crate::overlay::set_focusable(self.panel.hwnd, true);
         self.panel.redraw();
     }
@@ -1311,6 +1373,39 @@ impl SettingsPanel {
     /// The line Settings shows under a rule after its « Test ».
     pub fn note_test(&mut self, rule: &'static str, line: String) {
         self.st.tested = Some((rule, line));
+        self.panel.redraw();
+    }
+
+    pub fn begin_recipe_io(&mut self) -> bool {
+        if self.st.recipe_busy {
+            return false;
+        }
+        self.st.recipe_busy = true;
+        self.st.recipe_status = None;
+        self.panel.redraw();
+        true
+    }
+
+    pub fn finish_recipe_io(&mut self, result: Result<Option<recipes::FileResult>, recipes::Error>, lang: Lang) {
+        self.st.recipe_busy = false;
+        match result {
+            Ok(Some(recipes::FileResult::Imported(recipe))) => {
+                self.st.confirm = Some(RecipeChoice::Imported(Box::new(recipe)));
+            }
+            Ok(Some(recipes::FileResult::Exported(path))) => {
+                self.st.recipe_status = Some((ui_fill(lang, "recipes.exported", &[("path", &path.to_string_lossy())]), false));
+            }
+            Ok(None) => {}
+            Err(error) => self.st.recipe_status = Some((error.message(lang), true)),
+        }
+        self.panel.redraw();
+    }
+
+    pub fn recipe_applied(&mut self, result: Result<String, recipes::Error>, lang: Lang) {
+        self.st.recipe_status = Some(match result {
+            Ok(name) => (ui_fill(lang, "recipes.applied", &[("name", &name)]), false),
+            Err(error) => (error.message(lang), true),
+        });
         self.panel.redraw();
     }
 
@@ -1855,7 +1950,9 @@ impl State {
                 FIELD_H + 12.0 + if found > 0.0 { found * 36.0 + 8.0 } else { 0.0 } + (n.div_ceil(GAME_COLS) as f32 * GAME_H).max(48.0)
                     + if c.data.get("games:hidden").as_u64().unwrap_or(0) > 0 { PILL_H + 10.0 } else { 0.0 }
             }
-            Custom::Recipes => RECIPES.len() as f32 * 62.0 + if self.confirm.is_some() { 74.0 } else { 0.0 },
+            Custom::Recipes => RECIPE_CONTROLS_H + RECIPES.len() as f32 * 62.0
+                + if self.recipe_status.is_some() { RECIPE_STATUS_H } else { 0.0 }
+                + self.confirm.as_ref().map_or(0.0, |recipe| RECIPE_CONFIRM_H + if recipe.description().is_some() { RECIPE_DESCRIPTION_H } else { 0.0 }),
             Custom::Update => {
                 let v = c.data.get("update");
                 let notes = update_notes(v).len() as f32;
@@ -1903,9 +2000,21 @@ impl State {
         let pane = [ui.at(r, off0, pw), r[1], pw, r[3]];
         let hy = r[1] + 36.0;
         let title = tab_label(lang, self.tab);
-        ui.label(title, 20.0, 600, ui.at(pane, 0.0, pw - 48.0), pw - 48.0, hy, Align::Start, t.text);
+        let pin_label = tr(lang, "settings.alwaysOnTop");
+        let label_w = ui.measure(pin_label, 12.5, 500).min(pw * 0.4);
+        let pin_w = label_w + 8.0 + 34.0;
+        let pin_off = pw - 44.0 - pin_w;
+        let title_w = pin_off - 12.0;
+        ui.label(title, 20.0, 600, ui.at(pane, 0.0, title_w), title_w, hy, Align::Start, t.text);
+        ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
+        self.hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);
+        if ui.toggle(ui.at(pane, pin_off + label_w + 8.0, 34.0), hy, s.settings_always_on_top) {
+            s.settings_always_on_top = !s.settings_always_on_top;
+            p.changed = true;
+        }
         let close = [ui.at(pane, pw - 32.0, 32.0), hy - 16.0, 32.0, 32.0];
         self.hot.push(close);
+        ui.name_control(tr(lang, "common.close"));
         if ui.icon_button(close, glyph::CLOSE, 13.0, t.muted, None) {
             p.close = true;
         }
@@ -2212,11 +2321,7 @@ impl State {
             Cmd::Url(u) => p.acts.push(Act::Open(u.into())),
             Cmd::DataFolder => p.acts.push(Act::Open(data_dir())),
             Cmd::StartImage => p.acts.push(Act::StartImage(self.hwnd, tr(lang, "startbtn.change").trim_end_matches('…').to_string())),
-            Cmd::ResetStartImage => {
-                if s.start_button_image_path.take().is_some() {
-                    p.changed = true;
-                }
-            }
+            Cmd::UseWindowsLogo | Cmd::ResetStartImage => p.changed |= s.use_builtin_start_icon(cmd == Cmd::UseWindowsLogo),
             Cmd::Forget(name) => p.acts.push(Act::Secret(name, String::new())),
         }
     }
@@ -2437,10 +2542,54 @@ impl State {
                 }
             }
             Custom::Recipes => {
+                let mut top = r[1];
+                let controls = [(tr(lang, "recipes.import").into(), None, false), (tr(lang, "recipes.export").into(), None, false)];
+                if let Some(i) = pills(ui, [r[0], top, r[2], PILL_H], &controls, false).filter(|_| !self.recipe_busy) {
+                    if i == 0 {
+                        self.confirm = None;
+                        p.cmds.push(Do::ImportRecipe);
+                    } else {
+                        p.cmds.push(Do::ExportRecipe);
+                    }
+                }
+                top += RECIPE_CONTROLS_H;
+                if let Some((text, error)) = &self.recipe_status {
+                    ui.label(text, 11.5, 400, r[0], r[2], top + 8.0, Align::Start, if *error { crate::widgets::ui::RED } else { t.muted });
+                    top += RECIPE_STATUS_H;
+                }
                 let apply = tr(lang, "recipes.apply").to_string();
+                if let Some(recipe) = &self.confirm {
+                    let (name, hint) = match recipe {
+                        RecipeChoice::Starter(n) => (RECIPES[*n].name(lang), tr(lang, "recipes.confirmHint")),
+                        RecipeChoice::Imported(recipe) => (
+                            recipe.display_name(lang).into(),
+                            if recipe.has_layout() { tr(lang, "recipes.confirmHint") } else { lucent_core::i18n::bi(lang, "Appliquer ces réglages d’apparence au dock.", "Apply these appearance settings to the current dock.") },
+                        ),
+                    };
+                    ui.label(&ui_fill(lang, "recipes.confirmTitle", &[("name", &name)]), 13.0, 600, r[0], r[2], top + 10.0, Align::Start, t.text);
+                    if let Some(description) = recipe.description() {
+                        ui.label(description, 11.5, 400, r[0], r[2], top + 28.0, Align::Start, t.muted);
+                        top += RECIPE_DESCRIPTION_H;
+                    }
+                    ui.label(hint, 11.5, 400, r[0], r[2], top + 28.0, Align::Start, t.muted);
+                    let items = [(apply.clone(), None, true), (tr(lang, "sysmenu.cancel").to_string(), None, false)];
+                    if let Some(i) = pills(ui, [r[0], top + 40.0, r[2], PILL_H], &items, false) {
+                        match (i, self.confirm.take()) {
+                            (0, Some(RecipeChoice::Starter(n))) => {
+                                RECIPES[n].apply(s);
+                                p.changed = true;
+                                p.cmds.push(Do::Layout(RECIPES[n].items()));
+                            }
+                            (0, Some(RecipeChoice::Imported(recipe))) => p.cmds.push(Do::ApplyRecipe(recipe)),
+                            _ => {}
+                        }
+                        ui.moving = true;
+                    }
+                    top += RECIPE_CONFIRM_H;
+                }
                 let aw = pill_w(ui, &apply, false);
                 for (n, rc) in RECIPES.iter().enumerate() {
-                    let y = r[1] + n as f32 * 62.0;
+                    let y = top + n as f32 * 62.0;
                     let box_ = [r[0], y, r[2], 56.0];
                     // Concentric inside the card (16 - 16 → the 8 px floor).
                     ui.quad(Quad::new(box_[0], box_[1], box_[2], box_[3], t.card_hover).radius(8.0));
@@ -2449,26 +2598,10 @@ impl State {
                     ui.label(&rc.name(lang), 13.0, 600, x, tw, y + 19.0, Align::Start, t.text);
                     ui.label(&rc.desc(lang), 11.5, 400, x, tw, y + 38.0, Align::Start, t.muted);
                     let b = [ui.at(box_, r[2] - 12.0 - aw, aw), y + 14.0, aw, PILL_H];
-                    if pills(ui, b, &[(apply.clone(), None, self.confirm == Some(n))], false).is_some() {
-                        self.confirm = Some(n);
-                    }
-                }
-                if let Some(n) = self.confirm {
-                    let rc = &RECIPES[n];
-                    let y = r[1] + RECIPES.len() as f32 * 62.0 + 4.0;
-                    let name = rc.name(lang);
-                    ui.label(&ui_fill(lang, "recipes.confirmTitle", &[("name", &name)]), 13.0, 600, r[0], r[2], y + 10.0, Align::Start, t.text);
-                    ui.label(tr(lang, "recipes.confirmHint"), 11.5, 400, r[0], r[2], y + 28.0, Align::Start, t.muted);
-                    let items = [(apply.clone(), None, true), (tr(lang, "sysmenu.cancel").to_string(), None, false)];
-                    match pills(ui, [r[0], y + 40.0, r[2], PILL_H], &items, false) {
-                        Some(0) => {
-                            rc.apply(s);
-                            p.changed = true;
-                            p.cmds.push(Do::Layout(rc.items()));
-                            self.confirm = None;
-                        }
-                        Some(_) => self.confirm = None,
-                        None => {}
+                    let selected = matches!(self.confirm, Some(RecipeChoice::Starter(i)) if i == n);
+                    if pills(ui, b, &[(apply.clone(), None, selected)], false).is_some() {
+                        self.confirm = Some(RecipeChoice::Starter(n));
+                        ui.moving = true;
                     }
                 }
             }
@@ -2649,8 +2782,8 @@ mod tests {
     #[test]
     fn search_finds_settings_in_both_languages() {
         let first = |lang, q| search(lang, q).first().map(|&i| table().rows[i].label).map(|l| l.text(Lang::En));
-        assert_eq!(first(Lang::Fr, "plein écran").as_deref(), Some(tr(Lang::En, "settings.hideFullscreen")));
-        assert_eq!(first(Lang::Fr, "fullscreen").as_deref(), Some(tr(Lang::En, "settings.hideFullscreen")));
+        assert_eq!(first(Lang::Fr, "plein écran").as_deref(), Some(tr(Lang::En, "settings.hideExpandedApps")));
+        assert_eq!(first(Lang::Fr, "fullscreen").as_deref(), Some(tr(Lang::En, "settings.hideExpandedApps")));
         assert!(search(Lang::En, "deepseek").iter().any(|&i| matches!(table().rows[i].ctl, Ctl::Secret("deepseek_api_key"))));
         assert!(search(Lang::En, "zzzzqqq").is_empty());
     }

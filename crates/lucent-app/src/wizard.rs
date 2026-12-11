@@ -43,7 +43,7 @@ const MOTIONS: [&str; 4] = ["genie", "pop", "glide", "windows"];
 const HEADS: [(&str, &str); STEPS] = [
     ("setup.lang.title", "setup.lang.subtitle"),
     ("setup.style.title", "setup.style.subtitle"),
-    ("setup.dock.title", "setup.dock.subtitle"),
+    ("setup.dock.visibilityTitle", "setup.dock.visibilityHint"),
     ("recipes.title", "recipes.desc"),
     ("setup.motion.title", "setup.motion.subtitle"),
 ];
@@ -392,7 +392,7 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
         ui.label_ltr(&format!("{} px", theme::size(id).height), 11.0, 400, b[0], w, y + 72.0, Align::Center, t.muted);
     }
     let y = y + 84.0 + 14.0;
-    let (h, flip) = switch_row(ui, r[0], y, r[2], tr(lang, "setup.fullscreen.label"), tr(lang, "setup.fullscreen.hint"), s.hide_on_fullscreen);
+    let (h, flip) = switch_row(ui, r[0], y, r[2], tr(lang, "settings.hideExpandedApps"), tr(lang, "settings.hideExpandedAppsHint"), s.hide_on_fullscreen);
     if let Some(v) = flip {
         s.hide_on_fullscreen = v;
     }

@@ -3,20 +3,64 @@
 //! Start menu pins and its folders / order. Kept in `kv.profiles` as `{ "active": name, "list": [Profile] }`.
 //! Switching saves the current setup into the active profile first, so nothing changed since is lost.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::db::Db;
+use super::settings::Settings;
 
 /// The kv keys a profile copies.
 pub const KV_KEYS: [&str; 4] = ["settings", "layout", "pinned_apps", "start_pins"];
 /// The notes a profile copies (Start menu folders and order).
 pub const NOTE_KEYS: [&str; 2] = ["start-folders", "start-order"];
 
+pub type Setup = BTreeMap<String, String>;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
     /// Raw stored text by key (kv keys and note ids); a key missing here is left as it is on switch.
-    pub data: std::collections::BTreeMap<String, String>,
+    pub data: Setup,
+}
+
+impl Profile {
+    pub fn has_changes(&self, setup: &Setup) -> bool {
+        setup.iter().any(|(key, value)| {
+            let Some(saved) = self.data.get(key) else { return true };
+            if saved == value {
+                return false;
+            }
+            if key == "settings" {
+                let as_settings = |s| serde_json::to_value(Settings::parse(s).0).ok();
+                return as_settings(saved) != as_settings(value);
+            }
+            // The profile stores raw JSON. Formatting and object key order are immaterial.
+            let as_json = |s: &str| {
+                if key.starts_with("note:") && s.is_empty() {
+                    Ok(Value::Array(Vec::new()))
+                } else {
+                    serde_json::from_str::<Value>(s)
+                }
+            };
+            !matches!((as_json(saved), as_json(value)), (Ok(a), Ok(b)) if a == b)
+        }) || self.data.keys().any(|k| setup_key(k) && !setup.contains_key(k))
+    }
+
+    /// Keep the name and any keys written by newer versions of Lucent.
+    pub fn save_changes(&mut self, setup: Setup) -> bool {
+        if !self.has_changes(&setup) {
+            return false;
+        }
+        self.data.retain(|k, _| !setup_key(k));
+        self.data.extend(setup);
+        true
+    }
+}
+
+fn setup_key(key: &str) -> bool {
+    KV_KEYS.contains(&key) || key.strip_prefix("note:").is_some_and(|k| NOTE_KEYS.contains(&k))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -76,10 +120,11 @@ impl Profiles {
     }
 }
 
-/// The current setup as a profile named `name`.
-pub fn snapshot(db: &Db, name: &str) -> Profile {
-    let mut data = std::collections::BTreeMap::new();
-    for k in KV_KEYS {
+/// The current setup, including live settings that may still be waiting for their debounced write.
+pub fn snapshot(db: &Db, settings: &Settings) -> Result<Setup, serde_json::Error> {
+    let mut data = BTreeMap::new();
+    data.insert("settings".into(), serde_json::to_string(settings)?);
+    for k in KV_KEYS.into_iter().filter(|&k| k != "settings") {
         if let Some(v) = db.kv_get(k) {
             data.insert(k.to_string(), v);
         }
@@ -87,7 +132,7 @@ pub fn snapshot(db: &Db, name: &str) -> Profile {
     for k in NOTE_KEYS {
         data.insert(format!("note:{k}"), db.get_note(k));
     }
-    Profile { name: name.to_string(), data }
+    Ok(data)
 }
 
 /// Writes `p` back as the current setup (the caller then applies it live).
@@ -129,5 +174,51 @@ mod tests {
         ps.remove("gaming");
         assert_eq!(ps.names(), ["travail", "Profil 1"]);
         assert_eq!(ps.active, None);
+    }
+
+    #[test]
+    fn saving_changes_updates_the_selected_profile_with_live_settings() {
+        let db = Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        let mut live = Settings::default();
+        live.save(&db).unwrap();
+        let original = snapshot(&db, &live).unwrap();
+        let mut ps = Profiles { active: Some("Work".into()), ..Profiles::default() };
+        ps.upsert(Profile { name: "Work".into(), data: original.clone() });
+        ps.upsert(Profile { name: "Gaming".into(), data: original.clone() });
+        assert!(!ps.list[1].has_changes(&original));
+
+        live.capture_visible = !live.capture_visible;
+        let changed = snapshot(&db, &live).unwrap();
+        assert!(ps.list[1].has_changes(&changed));
+        assert!(ps.list[1].save_changes(changed.clone()));
+        ps.save(&db).unwrap();
+
+        let mut saved = Profiles::load(&db);
+        assert_eq!(saved.active.as_deref(), Some("Work"));
+        assert_eq!(saved.list[0].data, original);
+        assert_eq!(saved.list[1].name, "Gaming");
+        assert!(!saved.list[1].save_changes(changed));
+        assert_ne!(Settings::load(&db).capture_visible, live.capture_visible);
+        restore(&db, &saved.list[1]).unwrap();
+        assert_eq!(Settings::load(&db).capture_visible, live.capture_visible);
+    }
+
+    #[test]
+    fn profile_comparison_ignores_formatting_and_fills_older_settings() {
+        let db = Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        let old_settings = serde_json::json!({"schema": Settings::default().schema}).to_string();
+        let settings = Settings::parse(&old_settings).0;
+        db.kv_set("layout", "[{\"span\":\"auto\",\"widgetId\":\"apps\"}]").unwrap();
+        let setup = snapshot(&db, &settings).unwrap();
+        let mut profile = Profile { name: "Work".into(), data: setup.clone() };
+        profile.data.insert("settings".into(), old_settings);
+        profile.data.insert("layout".into(), "[ { \"widgetId\": \"apps\", \"span\": \"auto\" } ]".into());
+        profile.data.insert("future-key".into(), "true".into());
+        profile.data.insert("note:start-order".into(), "[]".into());
+        assert!(!profile.has_changes(&setup));
+
+        db.save_note("start-order", "[\"app:example\"]").unwrap();
+        assert!(profile.save_changes(snapshot(&db, &settings).unwrap()));
+        assert!(profile.data.contains_key("future-key"));
     }
 }

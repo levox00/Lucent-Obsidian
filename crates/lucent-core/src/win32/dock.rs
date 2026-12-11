@@ -10,9 +10,7 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WS_CAPTION, WS_THICKFRAME,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WS_CAPTION};
 
 use super::from_wide;
 
@@ -106,40 +104,28 @@ pub struct ForegroundInfo {
     pub own_process: bool,
     pub zoomed: bool,
     pub has_caption: bool,
-    /// WS_THICKFRAME: a resizable frame (normal maximized apps keep it, borderless games drop it).
-    pub has_thick_frame: bool,
     pub rect: RECT,
     pub monitor: RECT,
     /// The window belongs to a game (`is_game_path`), windowed or not.
     pub game: bool,
 }
 
-/// Pure decision: hide the dock **only** while the *current* foreground window is a fullscreen
-/// (exclusive or borderless) app on the dock's monitor. A game running in the background never
-/// keeps the dock hidden: the moment Alt+Tab / Win / a click moves the foreground elsewhere this
-/// returns false. `d3d_fullscreen` (SHQueryUserNotificationState) only vouches for a foreground
-/// window that already covers the dock's monitor.
+/// Hide for a maximized or fullscreen application on the dock's monitor. Maximized windows can fill just the work
+/// area when a taskbar or appbar reserves space. Other windows must cover the whole monitor, and a captioned one
+/// needs the exclusive fullscreen signal as well.
 pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_fullscreen: bool) -> bool {
     let Some(fg) = fg else { return false };
     if fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()) || fg.monitor != dock_monitor {
         return false;
     }
+    if fg.zoomed {
+        return true;
+    }
     let covers = fg.rect.left <= fg.monitor.left
         && fg.rect.top <= fg.monitor.top
         && fg.rect.right >= fg.monitor.right
         && fg.rect.bottom >= fg.monitor.bottom;
-    if !covers {
-        return false;
-    }
-    // With a hidden taskbar a *maximized* app window also covers the whole monitor, even while a
-    // game elsewhere keeps SHQueryUserNotificationState at D3D-fullscreen: it keeps its caption or
-    // resize frame. A maximized window with neither is a borderless game (Unreal's windowed
-    // fullscreen, as in Valorant, maximizes its WS_POPUP window): that one hides the dock.
-    if fg.zoomed {
-        return !fg.has_caption && !fg.has_thick_frame;
-    }
-    // Exclusive fullscreen may keep a caption style; then D3D state must vouch for it.
-    !fg.has_caption || d3d_fullscreen
+    covers && (!fg.has_caption || d3d_fullscreen)
 }
 
 /// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
@@ -158,7 +144,6 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
             own_process: pid == GetCurrentProcessId(),
             zoomed: IsZoomed(hwnd).as_bool(),
             has_caption: style & WS_CAPTION.0 == WS_CAPTION.0,
-            has_thick_frame: style & WS_THICKFRAME.0 != 0,
             rect,
             monitor: monitor_rect_of(hwnd)?,
             game: game_pid(pid),

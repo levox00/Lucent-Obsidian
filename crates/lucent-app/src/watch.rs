@@ -30,7 +30,7 @@ const NEAR_PX: i32 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// Dock `index` is behind a fullscreen app on its monitor (true) or not any more.
+    /// Dock `index` is hidden for an app on its monitor, or can show again.
     Fullscreen(usize, bool),
     AutoHide(usize, AutoHideEffect),
     /// Monitors were added, removed or moved.
@@ -95,7 +95,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// A new set of docks (start, monitor change): the per-dock state starts over.
+    /// Refresh the docks and rules. Existing dock windows keep their visibility state.
     pub fn set_docks(&self, docks: Vec<Dock>, r: Rules) {
         let mut s = self.state.lock();
         s.generation += 1;
@@ -124,7 +124,9 @@ pub fn start<E: From<Event> + Send + 'static + std::fmt::Debug>(proxy: EventLoop
     watch
 }
 
+#[derive(Default)]
 struct PerDock {
+    hwnd: isize,
     full: bool,
     /// The window that covers this screen (`keep_others`), 0 when none.
     cover: isize,
@@ -133,6 +135,14 @@ struct PerDock {
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
     dwell: EdgeDwell,
+}
+
+fn reconcile_docks(per: &mut Vec<PerDock>, docks: &[Dock]) {
+    let mut previous = std::mem::take(per);
+    *per = docks.iter().map(|dock| {
+        let old = previous.iter().position(|p| p.hwnd == dock.hwnd);
+        old.map_or_else(|| PerDock { hwnd: dock.hwnd, ..PerDock::default() }, |i| previous.swap_remove(i))
+    }).collect();
 }
 
 /// « Seulement sur le bureau » (Lucent 2.1.5 `desktop_in_front`): the desktop, a shell surface (Start, Alt+Tab, the
@@ -156,9 +166,11 @@ fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 }
 
 /// Window `hwnd` still covers `monitor`.
-fn still_covers(hwnd: isize, monitor: RECT) -> bool {
+fn still_covers(hwnd: isize, monitor: RECT, hide_apps: bool, game_mode: bool) -> bool {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+    (hide_apps || game_mode) && (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && foreground_info(h).is_some_and(|f| {
+        (hide_apps || f.game) && should_hide_for(Some(&f), monitor, true)
+    })
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
@@ -172,7 +184,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
-                per = s.docks.iter().map(|_| PerDock { full: false, cover: 0, maximized: false, auto: AutoHide::default(), peek: false, dwell: EdgeDwell::default() }).collect();
+                reconcile_docks(&mut per, &s.docks);
             }
             (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others)
         };
@@ -180,7 +192,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         let front = unsafe { GetForegroundWindow() };
         let fg = foreground_info(front);
         // SHQueryUserNotificationState only when a fullscreen hide is possible at all.
-        let d3d = hide_full && fg.is_some() && d3d_fullscreen();
+        let d3d = hide_full && fg.as_ref().is_some_and(|f| !f.zoomed) && d3d_fullscreen();
         let cursor = crate::overlay::cursor().map(|(x, y)| POINT { x, y });
         // An app window in front: a desktop-only dock slides away (the edge still brings it back).
         let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
@@ -201,7 +213,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             if keep_others && docks.len() > 1 {
                 if full {
                     st.cover = front.0 as isize;
-                } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor) {
+                } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor, hide_full, game_mode) {
                     full = true;
                 } else {
                     st.cover = 0;
@@ -240,8 +252,12 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             if full != st.full {
                 st.full = full;
-                if full {
+                if full && st.auto.is_leaving() {
                     st.auto.settle();
+                    // Finish the interrupted slide in the UI too, so both sides agree when the app leaves.
+                    if !send(Event::AutoHide(i, AutoHideEffect::FinishHide)) {
+                        return;
+                    }
                 }
                 if !send(Event::Fullscreen(i, full)) {
                     return;
@@ -299,7 +315,7 @@ mod tests {
 
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false }
+        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, rect, monitor, game: false }
     }
 
     #[test]
@@ -319,6 +335,39 @@ mod tests {
         assert!(elsewhere(Some(&fg("Chrome_WidgetWin_1", small, false)), other));
         assert!(elsewhere(Some(&fg("WorkerW", mon, false)), mon) && elsewhere(None, mon));
         assert!(!elsewhere(Some(&fg("Chrome_WidgetWin_1", small, false)), mon));
+    }
+
+    #[test]
+    fn a_maximized_app_hides_its_dock_even_when_it_only_fills_the_work_area() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { bottom: 1040, ..mon };
+        let app = fg("TaskManagerWindow", work, true);
+        assert!(should_hide_for(Some(&app), mon, false));
+
+        let other = RECT { left: 1920, right: 3840, ..mon };
+        assert!(!should_hide_for(Some(&app), other, false));
+        assert!(!should_hide_for(Some(&ForegroundInfo { own_process: true, ..app.clone() }), mon, false));
+        assert!(!should_hide_for(Some(&fg("Shell_TrayWnd", work, true)), mon, false));
+        assert!(!should_hide_for(Some(&ForegroundInfo { zoomed: false, ..app }), mon, true));
+    }
+
+    #[test]
+    fn fullscreen_apps_still_hide_the_dock_and_normal_windows_do_not() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let captioned = fg("Chrome_WidgetWin_1", mon, false);
+        assert!(!should_hide_for(Some(&captioned), mon, false));
+        assert!(should_hide_for(Some(&captioned), mon, true));
+        let borderless = ForegroundInfo { has_caption: false, ..captioned };
+        assert!(should_hide_for(Some(&borderless), mon, false));
+        assert!(!should_hide_for(None, mon, true));
+    }
+
+    #[test]
+    fn changing_visibility_rules_keeps_the_last_state_of_live_docks() {
+        let mut per = vec![PerDock { hwnd: 1, full: true, maximized: true, ..PerDock::default() }, PerDock { hwnd: 2, ..PerDock::default() }];
+        let docks = [Dock { hwnd: 3, ..Dock::default() }, Dock { hwnd: 1, ..Dock::default() }];
+        reconcile_docks(&mut per, &docks);
+        assert_eq!(per.iter().map(|state| (state.hwnd, state.full, state.maximized)).collect::<Vec<_>>(), [(3, false, false), (1, true, true)]);
     }
 }
 
