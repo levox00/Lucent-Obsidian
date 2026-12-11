@@ -470,16 +470,16 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 /// Side effects off the UI thread (launching waits on the shell, closing posts, pins hit SQLite). `icon`: the dock
 /// icon's screen rect for an activation, which then runs the genie (None: Windows' own animation).
-fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
+fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>, dock: HWND) {
     // Begin the focus request in the mouse event. Verifying the target must not block drawing.
     let (activation, focus) = match cmd {
         Command::Activate(raw) => {
             let hwnd = HWND(raw as isize as *mut _);
             let activation = apps_enum::activation(hwnd);
-            let focus = if activation == Ok(apps_enum::Activation::Focus) { apps_enum::ClickFocus::begin(hwnd) } else { None };
+            let focus = if activation == Ok(apps_enum::Activation::Focus) { apps_enum::ClickFocus::begin(hwnd, dock) } else { None };
             (Some(activation), focus)
         }
-        Command::Focus(raw) => (None, apps_enum::ClickFocus::begin(HWND(raw as isize as *mut _))),
+        Command::Focus(raw) => (None, apps_enum::ClickFocus::begin(HWND(raw as isize as *mut _), dock)),
         _ => (None, None),
     };
     let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
@@ -1941,7 +1941,7 @@ impl App {
             }
             _ => {}
         }
-        run(cmd, icon, self.wake.clone());
+        run(cmd, icon, self.wake.clone(), self.bars.get(i).map_or(HWND::default(), |bar| bar.hwnd));
         // « Épingler au dock et au menu Démarrer »: the Start pin follows the dock pin.
         if let Some(next) = self.bars.get_mut(i).and_then(|b| b.dock.pending_cmd.take()) {
             self.command(i, Some(next), event_loop);

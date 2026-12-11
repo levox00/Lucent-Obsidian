@@ -1158,19 +1158,28 @@ pub struct ClickFocus {
 }
 
 impl ClickFocus {
-    pub fn begin(hwnd: HWND) -> Option<Self> {
+    pub fn begin(hwnd: HWND, dock: HWND) -> Option<Self> {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return None;
             }
-            let previous = GetForegroundWindow().0 as isize;
             let input = last_input_tick();
-            // The async raise is applied on the target's input thread. Grant the clicked process
-            // foreground permission while our dock still owns the user's input.
-            let pid = window_pid(hwnd);
-            let delegated = pid != 0 && AllowSetForegroundWindow(pid).is_ok();
-            let requested = SetForegroundWindow(hwnd).as_bool();
-            Some(Self { target: hwnd.0 as isize, previous, input, requested, delegated })
+            let mut previous = GetForegroundWindow();
+            // Use the dock's click permission before offering it to the target process.
+            let mut requested = SetForegroundWindow(hwnd).as_bool();
+            if !requested && !dock.is_invalid() && previous != dock && SetForegroundWindow(dock).as_bool() {
+                // A no-activate dock can take focus explicitly on the click and hand it straight on.
+                previous = GetForegroundWindow();
+                requested = SetForegroundWindow(hwnd).as_bool();
+            }
+            // Only the async raise uses the target's input thread.
+            let delegated = if requested {
+                false
+            } else {
+                let pid = window_pid(hwnd);
+                pid != 0 && AllowSetForegroundWindow(pid).is_ok()
+            };
+            Some(Self { target: hwnd.0 as isize, previous: previous.0 as isize, input, requested, delegated })
         }
     }
 
