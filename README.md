@@ -36,6 +36,7 @@ Not in Lucent Obsidian yet: tray icons kept on the bar and custom CSS. [Lucent 2
 
 - Windows 10 or 11, 64-bit. Live glass needs Windows 10 version 2004 or later; older builds keep a frosted surface.
 - **Ctrl + Alt + Shift + R** gives the Windows taskbar back at any time.
+- **Switching out of a fullscreen game.** Press the Windows key, then click an already-open app on the Lucent bar on the same display. Since [v3.1.19](https://github.com/levox00/Lucent-Obsidian/releases/tag/v3.1.19), Lucent uses Windows mouse activation to hand focus to that window.
 - Download new fork releases from this repository's Releases page. The in-app updater still uses the upstream Lucent Obsidian feed and verifies the upstream signature and SHA-256 hash before installing.
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
 - Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
