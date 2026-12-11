@@ -19,7 +19,7 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 - **File Shelf.** Drop files on the bar to keep them one click away.
 - **Games.** The bar hides in front of a game and gives its memory back while you play.
 - **Your look.** Thirteen themes in glass, stone and plain colours, your own picture or GIF as the Start button or as an app's icon, a bar on any edge and on every screen.
-- **Recipes.** In Settings → Modules & Recipes, export your dock layout and appearance as a `.lucent-recipe.json` file or import and apply a recipe.
+- **Recipes.** In Settings → Modules & Recipes, save your current dock under **My recipes**. Apply or export a saved recipe, or import and apply a `.lucent-recipe.json` file.
 - Pinned and open apps, search, calendar, weather, prayer times, system stats, clipboard history and the other widgets of Lucent.
 
 ![The themes of Lucent Obsidian](docs/themes.jpg)

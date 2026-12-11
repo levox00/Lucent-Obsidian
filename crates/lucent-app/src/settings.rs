@@ -41,10 +41,12 @@ const SIDE: f32 = 232.0;
 const INSET: f32 = 16.0;
 const CARD_R: f32 = 16.0;
 const PILL_H: f32 = 28.0;
-const RECIPE_CONTROLS_H: f32 = PILL_H + 12.0;
+const RECIPE_CONTROLS_H: f32 = PILL_H + FIELD_H + 20.0;
 const RECIPE_STATUS_H: f32 = 24.0;
 const RECIPE_CONFIRM_H: f32 = 74.0;
 const RECIPE_DESCRIPTION_H: f32 = 18.0;
+const SAVED_RECIPE_ROW_H: f32 = 46.0;
+const SAVED_RECIPES_TITLE_H: f32 = 26.0;
 /// A slider's dial: arc, value, − / +.
 const DIAL_H: f32 = 170.0;
 const FIELD_H: f32 = 32.0;
@@ -992,6 +994,7 @@ fn build() -> Table {
     // ------------------------------------------------ Modules & recipes
     b.tab = Tab::Modules;
     b.sec(K("recipes.title"), Some("recipes.desc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::Screens));
     b.row(Label::None, None, Ctl::Custom(Custom::Recipes));
     b.sec(K("modules.title"), Some("modules.desc"));
     b.row(Label::None, None, Ctl::Custom(Custom::Modules));
@@ -1191,7 +1194,8 @@ pub enum Do {
     /// A recipe's layout, to save and load.
     Layout(Vec<Item>),
     ImportRecipe,
-    ExportRecipe,
+    ExportRecipe(Option<Box<recipes::Recipe>>),
+    SaveRecipe(String),
     ApplyRecipe(Box<recipes::Recipe>),
     /// « Install and restart »: the verified installer.
     Install(std::path::PathBuf),
@@ -1221,6 +1225,7 @@ enum Focus {
     Place(Custom),
     Modules,
     Launcher,
+    RecipeName,
 }
 
 /// A city or mosque found by the place search.
@@ -1269,6 +1274,8 @@ struct State {
     confirm: Option<RecipeChoice>,
     recipe_busy: bool,
     recipe_status: Option<(String, bool)>,
+    recipe_name: String,
+    saved_recipes: Vec<recipes::Recipe>,
     tested: Option<(&'static str, String)>,
     secrets: Vec<String>,
     hwnd: isize,
@@ -1278,13 +1285,13 @@ struct State {
 
 enum RecipeChoice {
     Starter(usize),
-    Imported(Box<recipes::Recipe>),
+    Snapshot(Box<recipes::Recipe>),
 }
 
 impl RecipeChoice {
     fn description(&self) -> Option<&str> {
         match self {
-            Self::Imported(recipe) if !recipe.description.is_empty() => Some(&recipe.description),
+            Self::Snapshot(recipe) if !recipe.description.is_empty() => Some(&recipe.description),
             _ => None,
         }
     }
@@ -1339,6 +1346,8 @@ impl SettingsPanel {
             confirm: None,
             recipe_busy: false,
             recipe_status: None,
+            recipe_name: String::new(),
+            saved_recipes: Vec::new(),
             tested: None,
             secrets,
             hwnd,
@@ -1386,7 +1395,8 @@ impl SettingsPanel {
         self.st.recipe_busy = false;
         match result {
             Ok(Some(recipes::FileResult::Imported(recipe))) => {
-                self.st.confirm = Some(RecipeChoice::Imported(Box::new(recipe)));
+                self.st.confirm = Some(RecipeChoice::Snapshot(Box::new(recipe)));
+                self.st.shown_tab = None;
             }
             Ok(Some(recipes::FileResult::Exported(path))) => {
                 self.st.recipe_status = Some((ui_fill(lang, "recipes.exported", &[("path", &path.to_string_lossy())]), false));
@@ -1394,6 +1404,27 @@ impl SettingsPanel {
             Ok(None) => {}
             Err(error) => self.st.recipe_status = Some((error.message(lang), true)),
         }
+        self.panel.redraw();
+    }
+
+    pub fn load_saved_recipes(&mut self, result: Result<Vec<recipes::Recipe>, recipes::Error>, lang: Lang) {
+        match result {
+            Ok(recipes) => self.st.saved_recipes = recipes,
+            Err(error) => self.st.recipe_status = Some((error.message(lang), true)),
+        }
+        self.panel.redraw();
+    }
+
+    pub fn recipe_saved(&mut self, result: Result<recipes::Recipe, recipes::Error>, lang: Lang) {
+        self.st.recipe_status = Some(match result {
+            Ok(recipe) => {
+                let message = ui_fill(lang, "recipes.saved", &[("name", recipe.display_name(lang))]);
+                self.st.saved_recipes.insert(0, recipe);
+                self.st.recipe_name.clear();
+                (message, false)
+            }
+            Err(error) => (error.message(lang), true),
+        });
         self.panel.redraw();
     }
 
@@ -1665,6 +1696,10 @@ impl State {
                             }
                         }
                         Focus::Place(_) => self.place_due = Some(Instant::now()),
+                        Focus::RecipeName if !self.recipe_busy => {
+                            p.cmds.push(Do::SaveRecipe(self.recipe_name.clone()));
+                            self.focus = None;
+                        }
                         _ => {}
                     }
                     return;
@@ -1673,6 +1708,7 @@ impl State {
                     Focus::Search => &mut self.query,
                     Focus::Place(_) => &mut self.place,
                     Focus::Launcher => &mut self.app,
+                    Focus::RecipeName => &mut self.recipe_name,
                     _ => &mut self.modules,
                 };
                 match k {
@@ -1947,6 +1983,7 @@ impl State {
                     + if c.data.get("games:hidden").as_u64().unwrap_or(0) > 0 { PILL_H + 10.0 } else { 0.0 }
             }
             Custom::Recipes => RECIPE_CONTROLS_H + RECIPES.len() as f32 * 62.0
+                + if self.saved_recipes.is_empty() { 0.0 } else { SAVED_RECIPES_TITLE_H + self.saved_recipes.len() as f32 * SAVED_RECIPE_ROW_H }
                 + if self.recipe_status.is_some() { RECIPE_STATUS_H } else { 0.0 }
                 + self.confirm.as_ref().map_or(0.0, |recipe| RECIPE_CONFIRM_H + if recipe.description().is_some() { RECIPE_DESCRIPTION_H } else { 0.0 }),
             Custom::Update => {
@@ -2545,8 +2582,25 @@ impl State {
                         self.confirm = None;
                         p.cmds.push(Do::ImportRecipe);
                     } else {
-                        p.cmds.push(Do::ExportRecipe);
+                        p.cmds.push(Do::ExportRecipe(None));
                     }
+                }
+                let save = tr(lang, "recipes.saveCurrent");
+                let save_w = pill_w(ui, save, false);
+                let y = top + PILL_H + 10.0;
+                let name_w = r[2] - save_w - 8.0;
+                let field = [ui.at(r, 0.0, name_w), y, name_w, FIELD_H];
+                let focused = self.focus == Some(Focus::RecipeName);
+                ui.text_field(field, &self.recipe_name, tr(lang, "recipes.nameField"), focused.then_some(&mut self.caret), 12.5);
+                if focused {
+                    self.zone = Some(field);
+                }
+                if ui.clicked(field) {
+                    self.focus_on(Focus::RecipeName, String::new(), s, p);
+                }
+                let save_button = [ui.at(r, r[2] - save_w, save_w), y + (FIELD_H - PILL_H) / 2.0, save_w, PILL_H];
+                if pills(ui, save_button, &[(save.into(), None, true)], false).is_some() && !self.recipe_busy {
+                    p.cmds.push(Do::SaveRecipe(self.recipe_name.clone()));
                 }
                 top += RECIPE_CONTROLS_H;
                 if let Some((text, error)) = &self.recipe_status {
@@ -2557,7 +2611,7 @@ impl State {
                 if let Some(recipe) = &self.confirm {
                     let (name, hint) = match recipe {
                         RecipeChoice::Starter(n) => (RECIPES[*n].name(lang), tr(lang, "recipes.confirmHint")),
-                        RecipeChoice::Imported(recipe) => (
+                        RecipeChoice::Snapshot(recipe) => (
                             recipe.display_name(lang).into(),
                             if recipe.has_layout() { tr(lang, "recipes.confirmHint") } else { lucent_core::i18n::bi(lang, "Appliquer ces réglages d’apparence au dock.", "Apply these appearance settings to the current dock.") },
                         ),
@@ -2576,12 +2630,36 @@ impl State {
                                 p.changed = true;
                                 p.cmds.push(Do::Layout(RECIPES[n].items()));
                             }
-                            (0, Some(RecipeChoice::Imported(recipe))) => p.cmds.push(Do::ApplyRecipe(recipe)),
+                            (0, Some(RecipeChoice::Snapshot(recipe))) => p.cmds.push(Do::ApplyRecipe(recipe)),
                             _ => {}
                         }
                         ui.moving = true;
                     }
                     top += RECIPE_CONFIRM_H;
+                }
+                if !self.saved_recipes.is_empty() {
+                    ui.label(tr(lang, "recipes.savedTitle"), 13.0, 600, r[0], r[2], top + 10.0, Align::Start, t.text);
+                    top += SAVED_RECIPES_TITLE_H;
+                    let export = tr(lang, "recipes.export");
+                    let actions_w = pill_w(ui, &apply, false) + pill_w(ui, export, false) + 8.0;
+                    for recipe in &self.saved_recipes {
+                        let card = [r[0], top, r[2], SAVED_RECIPE_ROW_H - 4.0];
+                        ui.quad(Quad::new(card[0], card[1], card[2], card[3], t.card_hover).radius(8.0));
+                        let name_w = card[2] - actions_w - 32.0;
+                        let cy = card[1] + card[3] / 2.0;
+                        ui.label(recipe.display_name(lang), 13.0, 600, ui.at(card, 12.0, name_w), name_w, cy, Align::Start, t.text);
+                        let buttons = [ui.at(card, card[2] - actions_w - 12.0, actions_w), cy - PILL_H / 2.0, actions_w, PILL_H];
+                        match pills(ui, buttons, &[(apply.clone(), None, false), (export.into(), None, false)], false) {
+                            Some(0) => {
+                                self.confirm = Some(RecipeChoice::Snapshot(Box::new(recipe.clone())));
+                                self.shown_tab = None;
+                                ui.moving = true;
+                            }
+                            Some(1) if !self.recipe_busy => p.cmds.push(Do::ExportRecipe(Some(Box::new(recipe.clone())))),
+                            _ => {}
+                        }
+                        top += SAVED_RECIPE_ROW_H;
+                    }
                 }
                 let aw = pill_w(ui, &apply, false);
                 for (n, rc) in RECIPES.iter().enumerate() {
@@ -2597,6 +2675,7 @@ impl State {
                     let selected = matches!(self.confirm, Some(RecipeChoice::Starter(i)) if i == n);
                     if pills(ui, b, &[(apply.clone(), None, selected)], false).is_some() {
                         self.confirm = Some(RecipeChoice::Starter(n));
+                        self.shown_tab = None;
                         ui.moving = true;
                     }
                 }

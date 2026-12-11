@@ -2370,7 +2370,10 @@ impl App {
         // access violation, the whole screen froze) as it opened with that big excluded window over a duplicated output.
         let scale = bar.scale;
         match settings::SettingsPanel::new(event_loop, &mut self.gpus, work, scale, self.lang, self.settings.settings_always_on_top, secrets, tab.unwrap_or(settings::Tab::General)) {
-            Ok(p) => self.settings_panel = Some(p),
+            Ok(mut p) => {
+                p.load_saved_recipes(recipes::saved(&recipes::directory()), self.lang);
+                self.settings_panel = Some(p);
+            }
             Err(e) => eprintln!("lucent-obsidian: settings: {e}"),
         }
     }
@@ -2482,8 +2485,17 @@ impl App {
                 self.edit_bar = self.settings_target;
                 self.apply_layout(&items);
             }
-            settings::Do::ImportRecipe => self.recipe_dialog(false),
-            settings::Do::ExportRecipe => self.recipe_dialog(true),
+            settings::Do::ImportRecipe => self.recipe_dialog(Ok(None)),
+            settings::Do::ExportRecipe(recipe) => {
+                let recipe = recipe.map_or_else(|| self.current_recipe(), |saved| Ok(*saved));
+                self.recipe_dialog(recipe.map(Some));
+            }
+            settings::Do::SaveRecipe(name) => {
+                let result = self.current_recipe().and_then(|recipe| recipes::save_local(&recipes::directory(), recipe, &name));
+                if let Some(p) = &mut self.settings_panel {
+                    p.recipe_saved(result, self.lang);
+                }
+            }
             settings::Do::ApplyRecipe(recipe) => {
                 let result = self.apply_imported_recipe(event_loop, &recipe).map(|()| recipe.display_name(self.lang).to_string());
                 if let Some(p) = &mut self.settings_panel {
@@ -2493,23 +2505,22 @@ impl App {
         }
     }
 
-    fn recipe_dialog(&mut self, export: bool) {
+    fn current_recipe(&self) -> Result<recipes::Recipe, recipes::Error> {
+        let target = self.settings_target.checked_sub(1).and_then(|n| self.bars.get(n));
+        if let Some(bar) = target {
+            recipes::Recipe::capture(self.lang, &self.settings_for(&bar.monitor), &self.layout_of(&bar.monitor))
+        } else {
+            recipes::Recipe::capture(self.lang, &self.settings, &self.layout)
+        }
+    }
+
+    fn recipe_dialog(&mut self, recipe: Result<Option<recipes::Recipe>, recipes::Error>) {
         let Some(p) = &mut self.settings_panel else { return };
         if !p.begin_recipe_io() {
             return;
         }
         let (owner, id) = (p.panel.hwnd.0 as isize, p.panel.window.id());
         let lang = self.lang;
-        let target = self.settings_target.checked_sub(1).and_then(|n| self.bars.get(n));
-        let recipe = if export {
-            let (s, items) = match target {
-                Some(bar) => (self.settings_for(&bar.monitor), self.layout_of(&bar.monitor)),
-                None => (self.settings.clone(), self.layout.clone()),
-            };
-            recipes::Recipe::capture(lang, &s, &items).map(Some)
-        } else {
-            Ok(None)
-        };
         let proxy = self.proxy.clone();
         if let Err(e) = std::thread::Builder::new().name("lucent-recipe-file".into()).spawn(move || {
             let result = recipe.and_then(|recipe| recipes::file_dialog(owner, lang, recipe));
