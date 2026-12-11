@@ -4070,10 +4070,17 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
             let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| e.to_string())?;
             let mut buf = [0u16; 512];
             let mut len = buf.len() as u32;
-            let name = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok() { String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() } else { String::new() };
-            let r = if name.rsplit(['\\', '/']).next() == Some("explorer.exe") { Ok(()) } else { TerminateProcess(h, 1).map_err(|e| e.to_string()) };
+            let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
+                .and_then(|_| {
+                    let path = String::from_utf16_lossy(&buf[..len as usize]);
+                    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+                    if name.eq_ignore_ascii_case("explorer.exe") {
+                        return Ok(());
+                    }
+                    TerminateProcess(h, 1)
+                });
             let _ = CloseHandle(h);
-            r?;
+            r.map_err(|e| e.to_string())?;
         }
     }
     Ok(())

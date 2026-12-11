@@ -9,6 +9,7 @@ pub enum Action {
     Open,
     NewWindow,
     Close,
+    EndTask,
     Pin,
     Unpin,
     /// The widget picker.
@@ -104,6 +105,7 @@ impl Action {
             Action::Open => "external-link",
             Action::NewWindow => "app-window",
             Action::Close => "x",
+            Action::EndTask => "power",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
             Action::AddWidgets => "layout-grid",
@@ -129,7 +131,7 @@ fn entry(action: Action, label: &'static str, icon: char, enabled: bool, separat
     Entry { action, label, icon, enabled, separator_before }
 }
 
-/// On an app icon: Open (New window once it runs), Close window(s), then the pin choices (dock, Start menu, both).
+/// On an app icon: Open or New window, window and process actions while running, then the pin choices.
 #[cfg(test)]
 pub fn app_entries(lang: Lang, windows: usize, can_launch: bool, pinned: bool) -> Vec<Entry> {
     app_entries_with(lang, windows, can_launch, pinned, None)
@@ -145,6 +147,7 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
     if windows > 0 {
         let label = i18n::dock(lang, if windows == 1 { Dock::CloseWindow } else { Dock::CloseWindows });
         e.push(entry(Action::Close, label, '\u{E711}', true, false));
+        e.push(entry(Action::EndTask, i18n::bi(lang, "Fin de tâche", "End Task"), '\u{E7E8}', true, false));
     }
     e.push(if pinned {
         entry(Action::Unpin, i18n::dock(lang, Dock::Unpin), '\u{E77A}', true, true)
@@ -306,8 +309,10 @@ mod tests {
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
         assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::Unpin, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]);
         assert_eq!(app_entries(Lang::En, 2, true, true)[1].label, "Close all windows");
+        let german = app_entries(Lang::De, 1, false, false);
+        assert_eq!((german[2].label, german[2].enabled), ("Task beenden", true));
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));

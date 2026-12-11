@@ -2929,6 +2929,7 @@ impl Dock {
             (Action::Open, Some(a)) => a.launch_path.clone().map(Command::Launch),
             (Action::NewWindow, Some(a)) => a.launch_path.clone().map(Command::NewWindow),
             (Action::Close, Some(a)) => Some(Command::Close(a.windows.iter().map(|w| w.hwnd).collect())),
+            (Action::EndTask, Some(a)) if !a.windows.is_empty() => Some(Command::Kill(a.windows.iter().map(|w| w.hwnd).collect())),
             (Action::Pin, Some(a)) => a.launch_path.clone().map(|target| Command::Pin { target, name: a.name.clone(), icon_key: a.icon_key.clone() }),
             (Action::Unpin, Some(a)) => a.pinned_path.clone().map(Command::Unpin),
             (Action::UninstallConfirm, Some(a)) => a.launch_path.clone().map(|t| Command::Uninstall(t, a.name.clone())),
@@ -3284,9 +3285,13 @@ mod tests {
         assert_eq!({ let p = centre(&d, "c"); click(&mut d, Button::Right, p) }, None);
         let menu = d.menu.clone().expect("open");
         assert_eq!(d.frame(1.0 / 60.0, &mut Fixed, 1.0).context_menu, Some(menu.rect));
-        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::Close, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
+        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
         let row = menu.rows[1];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
+        assert!(d.menu.is_none());
+        { let p = centre(&d, "c"); click(&mut d, Button::Right, p) };
+        let row = d.menu.as_ref().unwrap().rows[2];
+        assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Kill(vec![8, 9])));
         assert!(d.menu.is_none());
         // Start button menu: its picture, then the dock entries (Â« Add Widgetsâ€¦ Â», Â« Restore and quit Â»).
         let start = d.rect_of(&Key::Start, layout::start_tile(&d.size));
