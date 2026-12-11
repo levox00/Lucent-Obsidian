@@ -710,6 +710,8 @@ impl Bar {
             self.interactive = interactive;
             overlay::set_click_through(self.hwnd, !interactive);
         }
+        let click_window = if interactive { self.dock.window_click_at(self.cursor_local()) } else { None };
+        overlay::set_dock_click_window(self.hwnd, click_window, self.focused);
     }
 
     fn show(&mut self) {
@@ -726,6 +728,7 @@ impl Bar {
 
     fn hide(&mut self) {
         self.shown = false;
+        overlay::set_dock_click_window(self.hwnd, None, false);
         overlay::hide(self.hwnd);
         if self.main() {
             graphics::set_paused(true);
