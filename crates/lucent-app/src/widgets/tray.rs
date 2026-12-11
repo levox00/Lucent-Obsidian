@@ -136,18 +136,13 @@ impl DockWidget for Tray {
         let icons: Vec<&Value> =
             tray.as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf") && !quitting.iter().any(|(q, _)| q == text(i, "id"))).collect();
         let small = cx.size.small;
-        let label_h = small + 9.0;
         let mut y = r[1];
         if icons.is_empty() {
             ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), small, 400, r[0], r[2], y + 10.0, Align::Center, muted_c);
             y += 24.0;
-        } else {
-            // Reserve room above the grid so the name fits inside the card and the icons stay still on hover.
-            y += label_h + 4.0;
         }
         let (cell, gap, grid_w) = grid_metrics(cx.size);
         let gx = r[0] + (r[2] - grid_w) / 2.0;
-        let mut tip = None;
         for (i, icon) in icons.iter().enumerate() {
             let (col, row) = (i % COLUMNS, i / COLUMNS);
             // Reading order: the first icon at the reading start.
@@ -165,7 +160,10 @@ impl DockWidget for Tray {
                 None => ui.glyph(glyph::LAYERS, icon_size * 0.68, b[0] + cell / 2.0, b[1] + cell / 2.0, muted_c),
             }
             if hovered {
-                tip = Some((b[0] + b[2] / 2.0, text(icon, "name")));
+                let name = text(icon, "name");
+                if !name.is_empty() {
+                    ui.tooltip = Some((b[0] + b[2] / 2.0, name.to_string()));
+                }
             }
             if ui.clicked(b) {
                 self.menu = None;
@@ -214,13 +212,6 @@ impl DockWidget for Tray {
             y += 16.0;
             y += drive_rows(ui, r, y, &usb);
             y += eject_status(ui, r, y);
-        }
-        if let Some((cx_icon, name)) = tip.filter(|(_, name)| !name.is_empty()) {
-            let w = (ui.measure(name, small, 500) + 16.0).min(r[2]);
-            let x = (cx_icon - w / 2.0).clamp(r[0], r[0] + r[2] - w);
-            let menu = cx.theme.menu;
-            ui.quad(Quad::new(x, r[1], w, label_h, [menu[0], menu[1], menu[2], 0.97]).radius(6.0).border(1.0, cx.theme.border));
-            ui.label(name, small, 500, x + 8.0, w - 16.0, r[1] + label_h / 2.0, Align::Center, text_c);
         }
         y - r[1]
     }

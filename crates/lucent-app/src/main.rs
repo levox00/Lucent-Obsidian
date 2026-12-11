@@ -523,6 +523,7 @@ struct Bar {
     frame_size: (u32, u32),
     capture_rect: Option<RECT>,
     lyrics_capture: Option<[f32; 4]>,
+    tooltip_capture: Option<[f32; 4]>,
     lum: f32,
     lum_target: f32,
     last_frame: Option<Instant>,
@@ -562,6 +563,35 @@ impl Drop for Bar {
 
 fn dock_window_rect(base: RECT, scale: f64, dock: &Dock) -> RECT {
     overlay::bar_rect(base, scale, dock.window_height() as f64, PAD as f64, dock.settings.edge_offset(), &dock.settings.position)
+}
+
+fn backdrop_look(mut look: Look, opacity: f32, theme: &ui::theme::Theme, backdrop: widgets::Backdrop, covers_flyout: bool) -> Look {
+    let [_, _, w, h] = backdrop.rect;
+    // Clear mode removes the dock capsule, while overlays keep their surface.
+    look.opacity = opacity;
+    look.radius = look.radius.min(w.min(h) / 2.0);
+    if backdrop.style != widgets::BackdropStyle::Dock {
+        if look.hollow {
+            look.hollow = false;
+            look.frost.pure = 1.0;
+            if !covers_flyout {
+                look.opacity *= theme.menu[3];
+            }
+            look.body = [theme.menu[0], theme.menu[1], theme.menu[2]];
+        } else if look.frost.pure < 1.0 {
+            // Mix in the menu's colour to keep text legible over bright glass and artwork.
+            look.frost.pure = if backdrop.style == widgets::BackdropStyle::Tooltip { 0.4 } else { 0.66 };
+            look.body = std::array::from_fn(|i| {
+                theme.menu[i] + (look.ambient[1][i] - theme.menu[i]) * look.ambient_mix * 0.1
+            });
+        }
+    }
+    look.opacity *= backdrop.alpha;
+    look.bulge = 0.0;
+    look.blob = [0.0; 4];
+    look.blob_ext = 0.0;
+    look.reach = 0.0;
+    look
 }
 
 impl Bar {
@@ -604,6 +634,7 @@ impl Bar {
         self.dock.set_window(w as f32 / self.scale as f32, h as f32 / self.scale as f32);
         self.capture_rect = None;
         self.lyrics_capture = None;
+        self.tooltip_capture = None;
         self.sync_capture();
         self.force();
     }
@@ -762,7 +793,7 @@ impl Bar {
             return;
         }
         let mut target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
-        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.lyrics_capture) {
+        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.lyrics_capture).chain(self.tooltip_capture) {
             let popup = Self::rect_of(self.to_screen(popup));
             target = RECT {
                 left: target.left.min(popup.left),
@@ -811,6 +842,7 @@ impl Bar {
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004;
 
         self.lyrics_capture = frame.lyrics.map(|caption| caption.capture);
+        self.tooltip_capture = frame.tooltip.map(|tooltip| tooltip.rect);
         self.sync_capture();
         let pill = frame.pill;
         let screen = self.to_screen(pill);
@@ -828,34 +860,11 @@ impl Bar {
             },
             inner,
         };
-        let backdrop = |widgets::Backdrop { rect: [x, y, w, h], alpha, style }, covers_flyout: bool| {
-            let mut look = glass.look;
-            // Clear mode removes the dock capsule, while overlays keep their surface.
-            look.opacity = self.dock.opacity();
-            look.radius = look.radius.min(w.min(h) / 2.0);
-            if style == widgets::BackdropStyle::Menu {
-                let music_theme = self.dock.music_theme();
-                let theme = music_theme.as_ref().unwrap_or(&self.dock.theme);
-                if look.hollow {
-                    look.hollow = false;
-                    look.frost.pure = 1.0;
-                    if !covers_flyout {
-                        look.opacity *= theme.menu[3];
-                    }
-                    look.body = [theme.menu[0], theme.menu[1], theme.menu[2]];
-                } else if look.frost.pure < 1.0 {
-                    // Mix in the menu's colour to keep text legible over bright glass and artwork.
-                    look.frost.pure = 0.66;
-                    look.body = std::array::from_fn(|i| {
-                        theme.menu[i] + (look.ambient[1][i] - theme.menu[i]) * look.ambient_mix * 0.1
-                    });
-                }
-            }
-            look.opacity *= alpha;
-            look.bulge = 0.0;
-            look.blob = [0.0; 4];
-            look.blob_ext = 0.0;
-            look.reach = 0.0;
+        let backdrop = |layer: widgets::Backdrop, covers_flyout: bool| {
+            let [x, y, w, h] = layer.rect;
+            let music_theme = (layer.style != widgets::BackdropStyle::Dock).then(|| self.dock.music_theme()).flatten();
+            let theme = music_theme.as_ref().unwrap_or(&self.dock.theme);
+            let look = backdrop_look(glass.look, self.dock.opacity(), theme, layer, covers_flyout);
             let inner = if self.live() {
                 let [x, y, w, h] = self.to_screen([x, y, w, h]);
                 let (x, y) = (x - self.origin[0] as f32, y - self.origin[1] as f32);
@@ -872,8 +881,8 @@ impl Bar {
         };
         // The caption yields to flyouts, so both can use the same backdrop layer.
         let popup = frame.flyout_backdrop.or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
-        let menu = frame.context_menu.map(|rect| {
-            backdrop(widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu }, self.dock.widgets.flyout.is_some())
+        let menu = frame.context_menu.map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu }).or(frame.tooltip).map(|top| {
+            backdrop(top, frame.context_menu.is_some() && self.dock.widgets.flyout.is_some())
         });
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
         let scene = scene_hash(&glass, popup.as_ref(), menu.as_ref(), &frame.quads, &frame.texts);
@@ -1413,6 +1422,7 @@ impl App {
             frame_size: (0, 0),
             capture_rect: None,
             lyrics_capture: None,
+            tooltip_capture: None,
             lum: -1.0,
             lum_target: 0.0,
             last_frame: None,

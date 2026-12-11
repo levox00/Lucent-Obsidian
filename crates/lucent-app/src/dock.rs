@@ -303,6 +303,7 @@ pub struct Frame {
     /// The capsule, `[x, y, w, h]` CSS px in the window.
     pub pill: [f32; 4],
     pub flyout_backdrop: Option<widgets::Backdrop>,
+    pub tooltip: Option<widgets::Backdrop>,
     pub lyrics: Option<crate::lyrics::Caption>,
     pub context_menu: Option<[f32; 4]>,
     pub hover: Hover,
@@ -1639,9 +1640,9 @@ impl Dock {
         let parts = CxParts { settings: &self.settings, theme: &self.theme, size: &self.size, lang: self.lang, now: chrono::Local::now(), card_radius, icons: &self.icons, pictures: &self.pictures };
         // A scrolling widget strip: tiles cut to its visible part (flyouts are not).
         self.widgets.tile_clip = self.strip_window(1).map(|(x, w)| ([x, pill[1] - 200.0, w, pill[3] + 400.0], self.fades(1)));
-        let mut wf = widgets::Frame { painter: &mut p, backdrop: None, acts: Vec::new(), moving: false, wake: None };
+        let mut wf = widgets::Frame { painter: &mut p, backdrop: None, tooltip: None, acts: Vec::new(), moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
-        let (mut acts, wmoving, wwake, backdrop) = (wf.acts, wf.moving, wf.wake, wf.backdrop);
+        let (mut acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
         moving |= wmoving;
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
@@ -1701,6 +1702,32 @@ impl Dock {
         let over = (quads.len(), texts.len());
         quads.append(&mut p.quads);
         texts.append(&mut p.texts);
+        let flyout_backdrop = backdrop.and_then(|mut backdrop| {
+            backdrop.rect = self.to_window(backdrop.rect)?;
+            Some(backdrop)
+        });
+        let tooltip = if self.menu.is_none() {
+            tooltip.zip(flyout_backdrop).and_then(|((anchor, name), tray)| {
+                const PAD_X: f32 = 10.0;
+                const GAP: f32 = 6.0;
+                let edge = widgets::EDGE;
+                let mut overlay = Painter::new(s, self.screen);
+                let font = self.size.small.max(11.0);
+                let h = font + 10.0;
+                let w = (overlay.measure(m, &name, font, 550, false) + 2.0 * PAD_X).min(self.screen.0 - 2.0 * edge);
+                if w <= 2.0 * PAD_X || self.screen.1 < h + 2.0 * edge {
+                    return None;
+                }
+                let x = (tray.rect[0] + anchor - w / 2.0).clamp(edge, self.screen.0 - w - edge);
+                // At the top edge of the display the tooltip can overlap the tray. Its top layer stays unclipped.
+                let y = (tray.rect[1] - h - GAP).clamp(edge, self.screen.1 - h - edge);
+                overlay.label(m, &name, font, 550, x + PAD_X, w - 2.0 * PAD_X, y + h / 2.0, Align::Center, with_alpha(self.theme.text, tray.alpha));
+                texts.append(&mut overlay.texts);
+                Some(widgets::Backdrop { rect: [x, y, w, h], alpha: tray.alpha, style: widgets::BackdropStyle::Tooltip })
+            })
+        } else {
+            None
+        };
         let focus = self.widgets.wants_focus();
         let mut load_icons = Vec::new();
         for k in std::mem::take(&mut self.widgets.want_icons) {
@@ -1727,11 +1754,7 @@ impl Dock {
             }
         }
         let wake = [wake, wave_wake, lyric_wake].into_iter().flatten().reduce(f32::min);
-        let flyout_backdrop = backdrop.and_then(|mut backdrop| {
-            backdrop.rect = self.to_window(backdrop.rect)?;
-            Some(backdrop)
-        });
-        Frame { pill: self.screen_pill(), flyout_backdrop, lyrics, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
+        Frame { pill: self.screen_pill(), flyout_backdrop, tooltip, lyrics, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
     fn pressed(&self, key: &Key) -> bool {
@@ -3315,7 +3338,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_hover_name_fits_above_the_first_icon() {
+    fn the_tray_tooltip_renders_above_a_compact_flyout() {
         let mut d = dock(Lang::En);
         d.set_layout(vec![Item { instance: "tray".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
         d.widgets.data.apply("tray", serde_json::json!([{"id": "test", "name": "Game service"}]));
@@ -3325,6 +3348,9 @@ mod tests {
         }
         let frame = d.frame(1.0, &mut Fixed, 1.0);
         let card = frame.flyout_backdrop.unwrap().rect;
+        let expected_height = 2.0 * widgets::FLYOUT_PAD + d.size.icon * 0.73 + 6.0;
+        assert!((card[3] - expected_height).abs() < 0.01);
+        assert!(frame.tooltip.is_none());
         let glyph = widgets::ui::glyph::LAYERS.to_string();
         let icon = frame.texts.iter().find(|t| t.text == glyph).unwrap();
         let [w, h] = Fixed.measure(&icon.text, icon.style);
@@ -3332,10 +3358,13 @@ mod tests {
 
         let hovered = d.frame(1.0, &mut Fixed, 1.0);
         assert_eq!(hovered.flyout_backdrop.unwrap().rect, card);
-        let label = hovered.texts.iter().find(|t| t.text == "Game service").unwrap();
-        let [w, h] = Fixed.measure(&label.text, label.style);
-        assert!(label.x >= card[0] && label.x + w <= card[0] + card[2]);
-        assert!(label.y >= card[1].max(label.clip[1]) && label.y + h < icon.y);
+        let tooltip = hovered.tooltip.expect("independent hover surface");
+        assert_eq!(tooltip.style, widgets::BackdropStyle::Tooltip);
+        assert!(tooltip.rect[1] + tooltip.rect[3] < card[1]);
+        let (index, label) = hovered.texts.iter().enumerate().find(|(_, t)| t.text == "Game service").unwrap();
+        assert!(index >= hovered.over.1);
+        assert_eq!(label.color, d.theme.text);
+        assert!(label.clip[1] <= tooltip.rect[1] && label.y < card[1]);
     }
 
     #[test]
