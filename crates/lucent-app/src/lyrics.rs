@@ -230,8 +230,18 @@ impl Lyrics {
                 );
             }
             if let Some((rows, widths)) = current {
-                let mask = smoothstep(0.16, 1.0, t);
-                paint_lines(p, m, theme, rows, widths, area, mask, false, smoothstep(0.12, 0.68, t) * playback_opacity, outline);
+                let start_width = from.size[0].min(w);
+                let width_change = target[0].min(w) - start_width;
+                let (reveal, alpha) = if width_change == 0.0 {
+                    (smoothstep(0.16, 1.0, t), smoothstep(0.12, 0.68, t))
+                } else {
+                    // Track the painted width, including any clipping at the dock's current edge.
+                    let progress = ((size[0] - start_width) / width_change).clamp(0.0, 1.0);
+                    (progress, progress)
+                };
+                let shrinks = width_change < 0.0;
+                let mask = if shrinks { 1.0 - reveal } else { reveal };
+                paint_lines(p, m, theme, rows, widths, area, mask, shrinks, alpha * playback_opacity, outline);
             }
         });
         Some(Caption {
@@ -434,10 +444,20 @@ mod tests {
             let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
             (caption, painter.texts)
         };
+        let check_reveal = |line: &lucent_render::TextDraw, progress: f32, from_edges: bool| {
+            let fade = line.horizontal_fade.unwrap();
+            assert_eq!(fade.outside, from_edges);
+            let half = Fixed.measure(&line.text, line.style)[0].min(area[2] - 2.0 * PADDING) / 2.0 + 5.0;
+            let feather = (fade.outer - fade.inner) / 2.0;
+            let mask = ((fade.inner + fade.outer) / 2.0 + feather) / (half + 2.0 * feather);
+            let reveal = if from_edges { 1.0 - mask } else { mask };
+            assert!((reveal - progress).abs() < 0.0001, "{}: reveal {reveal}, resize {progress}", line.text);
+            assert!((line.color[3] - theme.text[3] * progress).abs() < 0.0001);
+        };
         lyrics.change_line(Some("Short".into()), false);
         let (old, old_text) = draw(&mut lyrics, 1.0);
 
-        lyrics.change_line(Some("A much longer lyric that wraps across two lines".into()), false);
+        lyrics.change_line(Some("A longer lyric wraps softly".into()), false);
         let (start, _) = draw(&mut lyrics, 0.0);
         let (growing, grow_text) = draw(&mut lyrics, 0.45);
         assert_eq!(start.backdrop.rect, old.backdrop.rect);
@@ -448,12 +468,12 @@ mod tests {
         let outgoing = grow_text.iter().find(|line| line.text == "Short").unwrap();
         assert_eq!(outgoing.y, old_text[0].y);
         assert!(outgoing.horizontal_fade.unwrap().outside);
-        assert!(
-            grow_text
-                .iter()
-                .filter(|line| line.text != "Short")
-                .all(|line| !line.horizontal_fade.unwrap().outside)
-        );
+        let grow_progress = (growing.backdrop.rect[2] - old.backdrop.rect[2]) / (start.capture[2] - old.backdrop.rect[2]);
+        let incoming: Vec<_> = grow_text.iter().filter(|line| line.text != "Short").collect();
+        assert_eq!(incoming.len(), 2);
+        for line in incoming {
+            check_reveal(line, grow_progress, false);
+        }
 
         // A seek during the grow starts the shrink at the visible size, with a mask that closes inward.
         lyrics.change_line(Some("New".into()), false);
@@ -465,6 +485,9 @@ mod tests {
         assert!(settled.backdrop.rect[2] < shrinking.backdrop.rect[2]);
         assert!(shrinking.backdrop.rect[2] < growing.backdrop.rect[2]);
         assert_eq!(shrinking.backdrop.alpha, 1.0);
+        let shrink_progress = (retargeted.backdrop.rect[2] - shrinking.backdrop.rect[2]) / (retargeted.backdrop.rect[2] - settled.backdrop.rect[2]);
+        let incoming = shrink_text.iter().find(|line| line.text == "New").unwrap();
+        check_reveal(incoming, shrink_progress, true);
         assert!(
             shrink_text
                 .iter()
