@@ -4,8 +4,10 @@ use std::f32::consts::TAU;
 
 use lucent_core::providers::lyrics;
 use lucent_core::win32::dock::DockEdge;
+use lucent_render::text::HorizontalFade;
 
 use crate::dock::Measure;
+use crate::smoothstep;
 use crate::ui::paint::{Align, Painter};
 use crate::ui::theme::{Theme, ink_on, with_alpha};
 use crate::widgets::act::{Act, lyrics_key};
@@ -20,7 +22,22 @@ const PADDING: f32 = 12.0;
 const FONT: f32 = 16.0;
 const WEIGHT: u16 = 600;
 const LINE_HEIGHT: f32 = 19.0;
-const TRANSITION: f32 = 0.22;
+const TRANSITION: f32 = 0.32;
+const SHORT_GAP_MS: i64 = 500;
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    size: [f32; 2],
+    opacity: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Caption {
+    pub backdrop: Backdrop,
+    /// Bounds of both endpoints, so the glass capture stays put during the animation.
+    pub capture: [f32; 4],
+    pub moving: bool,
+}
 
 #[derive(Default)]
 pub struct Lyrics {
@@ -29,6 +46,9 @@ pub struct Lyrics {
     current: Option<String>,
     previous: Option<String>,
     transition: f32,
+    keep_gap: bool,
+    from: Option<Geometry>,
+    painted: Option<Geometry>,
 }
 
 impl Lyrics {
@@ -61,9 +81,10 @@ impl Lyrics {
         let position = live_position(media, now);
         let index = lyrics::current(lines, position);
         let line = index.map(|i| lines[i].1.as_str()).filter(|line| !line.trim().is_empty());
-        if self.current.as_deref() != line {
-            self.previous = std::mem::replace(&mut self.current, line.map(str::to_owned));
-            self.transition = 0.0;
+        let next = lines.get(index.map_or(0, |i| i + 1)).map(|line| line.0);
+        let keep_gap = line.is_none() && index.is_some_and(|i| short_gap(lines, i));
+        if self.current.as_deref() != line || self.keep_gap != keep_gap {
+            self.change_line(line.map(str::to_owned), keep_gap);
         }
         if crate::motion::reduced() {
             self.transition = 1.0;
@@ -73,84 +94,172 @@ impl Lyrics {
         if self.transition >= 1.0 {
             self.previous = None;
         }
-        let next = lines.get(index.map_or(0, |i| i + 1)).map(|line| line.0);
         if status != "Playing" {
             return None;
         }
         next.map(|at| (at - position).max(16) as f32 / 1000.0)
     }
 
-    /// Paint the text and return its dock-material backdrop and whether the line is still moving.
-    pub fn paint(&self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], edge: DockEdge, outline: Option<f32>) -> Option<(Backdrop, bool)> {
-        if self.current.is_none() && self.previous.is_none() {
-            return None;
-        }
+    fn change_line(&mut self, line: Option<String>, keep_gap: bool) {
+        self.previous = std::mem::replace(&mut self.current, line);
+        self.from = self.painted;
+        self.keep_gap = keep_gap;
+        self.transition = 0.0;
+    }
+
+    pub fn paint(&mut self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], outline: Option<f32>) -> Option<Caption> {
         let [x, y, w, h] = area;
         let max_text = w - 2.0 * PADDING;
-        let (current, previous) = {
-            let mut measure = |line: &str| p.measure(m, line, FONT, WEIGHT, false);
-            let current = wrap_lyric(self.current.as_deref().unwrap_or(""), max_text, &mut measure);
-            let previous = wrap_lyric(self.previous.as_deref().unwrap_or(""), max_text, &mut measure);
-            (current, previous)
-        };
-        let text_width = current
-            .iter()
-            .chain(&previous)
-            .map(|line| p.measure(m, line, FONT, WEIGHT, false))
-            .fold(0.0_f32, f32::max)
-            .min(max_text);
-        let two_lines = !current[1].is_empty() || !previous[1].is_empty();
-        let card_w = text_width + 2.0 * PADDING;
-        let card_h = if two_lines { 2.0 * LINE_HEIGHT + 10.0 } else { LINE_HEIGHT + 13.0 };
-        let center = y + h / 2.0;
+        let visible = self.current.is_some() || self.keep_gap;
         let t = self.transition;
-        let ease = t * t * (3.0 - 2.0 * t);
-        let opacity = match (self.previous.is_some(), self.current.is_some()) {
-            (false, true) => ease,
-            (true, false) => 1.0 - ease,
-            _ => 1.0,
+        if !visible && t >= 1.0 {
+            self.painted = None;
+            return None;
+        }
+        let mut layout = |lyric| {
+            let mut measure = |line: &str| p.measure(m, line, FONT, WEIGHT, false);
+            let rows = wrap_lyric(lyric, max_text, &mut measure);
+            let widths = rows.map(|row| measure(row).min(max_text));
+            (rows, widths)
         };
-        let rect = [x + (w - card_w) / 2.0, center - card_h / 2.0, card_w, card_h];
-        let travel = if edge == DockEdge::Top { 9.0 } else { -9.0 };
-        let mut paint_lines = |lines: [&str; 2], center: f32, alpha: f32| {
-            if alpha <= 0.0 {
-                return;
-            }
-            let first_y = center - if lines[1].is_empty() { 0.0 } else { LINE_HEIGHT / 2.0 };
-            for (i, line) in lines.into_iter().enumerate() {
-                let first = p.texts.len();
-                p.label(
+        let current = self.current.as_deref().map(&mut layout);
+        let previous = self.previous.as_deref().map(layout);
+        let target = current
+            .map(|(rows, widths)| {
+                let height = if rows[1].is_empty() {
+                    LINE_HEIGHT + 13.0
+                } else {
+                    2.0 * LINE_HEIGHT + 10.0
+                };
+                [widths[0].max(widths[1]) + 2.0 * PADDING, height]
+            })
+            .or(self.from.map(|geometry| geometry.size))?;
+        let from = self.from.unwrap_or(Geometry {
+            size: target,
+            opacity: 0.0,
+        });
+        let ease = smoothstep(0.0, 1.0, t);
+        let limits = [w, h];
+        let size = std::array::from_fn(|i| (from.size[i] + (target[i] - from.size[i]) * ease).min(limits[i]));
+        let target_opacity = if visible { 1.0 } else { 0.0 };
+        let opacity = from.opacity + (target_opacity - from.opacity) * ease;
+        self.painted = Some(Geometry { size, opacity });
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let rect_at = |[width, height]: [f32; 2]| {
+            let (width, height) = (width.min(w), height.min(h));
+            [cx - width / 2.0, cy - height / 2.0, width, height]
+        };
+        let rect = rect_at(size);
+        let capture = if t < 1.0 {
+            rect_at(std::array::from_fn(|i| from.size[i].max(target[i])))
+        } else {
+            rect
+        };
+        let grows = target[0] > from.size[0] || (target[0] == from.size[0] && target[1] > from.size[1]);
+        p.clipped(rect, |p| {
+            let outgoing = smoothstep(0.0, 0.74, t);
+            if let Some((rows, widths)) = previous {
+                let mask = if grows { outgoing } else { 1.0 - outgoing };
+                paint_lines(
+                    p,
                     m,
-                    line,
-                    FONT,
-                    WEIGHT,
-                    x + PADDING,
-                    max_text,
-                    first_y + i as f32 * LINE_HEIGHT,
-                    Align::Center,
-                    with_alpha(theme.text, alpha),
+                    theme,
+                    rows,
+                    widths,
+                    area,
+                    mask,
+                    grows,
+                    (1.0 - outgoing) * from.opacity,
+                    outline,
                 );
-                if let Some(thickness) = outline.filter(|_| p.texts.len() > first) {
-                    // Keep the theme's text legible over glass, album art and transparent backgrounds.
-                    let text = p.texts.pop().expect("painted lyric line");
-                    let color = with_alpha(ink_on(theme.text), alpha * 0.8);
-                    let radius = thickness * p.s;
-                    for i in 0..12 {
-                        let (dy, dx) = (i as f32 * TAU / 12.0).sin_cos();
-                        p.texts.push(lucent_render::TextDraw {
-                            x: text.x + dx * radius,
-                            y: text.y + dy * radius,
-                            color,
-                            ..text.clone()
-                        });
-                    }
-                    p.texts.push(text);
-                }
             }
-        };
-        paint_lines(previous, center + travel * ease, 1.0 - ease);
-        paint_lines(current, center - travel * (1.0 - ease), ease);
-        Some((Backdrop { rect, alpha: opacity, style: BackdropStyle::Dock }, self.transition < 1.0))
+            if let Some((rows, widths)) = current {
+                let mask = smoothstep(0.16, 1.0, t);
+                paint_lines(p, m, theme, rows, widths, area, mask, false, smoothstep(0.12, 0.68, t), outline);
+            }
+        });
+        Some(Caption {
+            backdrop: Backdrop {
+                rect,
+                alpha: opacity,
+                style: BackdropStyle::Dock,
+            },
+            capture,
+            moving: t < 1.0,
+        })
+    }
+}
+
+/// A timing gap between lyrics can contain several empty timestamps. Keep the capsule through short gaps.
+fn short_gap(lines: &[lyrics::Line], i: usize) -> bool {
+    let Some(previous) = lines[..i].iter().rposition(|line| !line.1.trim().is_empty()) else {
+        return false;
+    };
+    lines[i + 1..]
+        .iter()
+        .find(|line| !line.1.trim().is_empty())
+        .is_some_and(|line| line.0.saturating_sub(lines[previous + 1].0) <= SHORT_GAP_MS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_lines(
+    p: &mut Painter,
+    m: &mut dyn Measure,
+    theme: &Theme,
+    rows: [&str; 2],
+    widths: [f32; 2],
+    area: [f32; 4],
+    mask: f32,
+    outside: bool,
+    alpha: f32,
+    outline: Option<f32>,
+) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let [x, y, w, h] = area;
+    let first_y = y + h / 2.0 - if rows[1].is_empty() { 0.0 } else { LINE_HEIGHT / 2.0 };
+    for (i, line) in rows.into_iter().enumerate() {
+        let first = p.texts.len();
+        p.label(
+            m,
+            line,
+            FONT,
+            WEIGHT,
+            x + PADDING,
+            w - 2.0 * PADDING,
+            first_y + i as f32 * LINE_HEIGHT,
+            Align::Center,
+            with_alpha(theme.text, alpha),
+        );
+        let Some(text) = p.texts.get_mut(first) else { continue };
+        if (!outside && mask < 1.0) || (outside && mask > 0.0) {
+            let half = (widths[i] / 2.0 + 5.0) * p.s;
+            let feather = (8.0 * p.s).min(half * 0.4);
+            let edge = (half + 2.0 * feather) * mask - feather;
+            text.horizontal_fade = Some(HorizontalFade {
+                center: (x + w / 2.0) * p.s,
+                inner: edge - feather,
+                outer: edge + feather,
+                outside,
+            });
+        }
+        if let Some(thickness) = outline {
+            // Keep the theme's text legible over glass, album art and transparent backgrounds.
+            let text = p.texts.pop().expect("painted lyric line");
+            let color = with_alpha(ink_on(theme.text), alpha * 0.8);
+            let radius = thickness * p.s;
+            for i in 0..12 {
+                let (dy, dx) = (i as f32 * TAU / 12.0).sin_cos();
+                p.texts.push(lucent_render::TextDraw {
+                    x: text.x + dx * radius,
+                    y: text.y + dy * radius,
+                    color,
+                    ..text.clone()
+                });
+            }
+            p.texts.push(text);
+        }
     }
 }
 
@@ -202,6 +311,99 @@ fn wrap_lyric<'a>(line: &'a str, width: f32, mut measure: impl FnMut(&str) -> f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixed;
+
+    impl Measure for Fixed {
+        fn measure(&mut self, text: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+            [text.chars().count() as f32 * 8.0, 20.0]
+        }
+
+        fn has_icons(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn resizing_starts_at_the_drawn_size_and_keeps_capture_stable() {
+        let theme = crate::ui::theme::theme("liquid-glass", "");
+        let area = [0.0, 0.0, 180.0, HEIGHT];
+        let mut lyrics = Lyrics::default();
+        let draw = |lyrics: &mut Lyrics, t| {
+            lyrics.transition = t;
+            let mut painter = Painter::new(1.0, (180.0, HEIGHT));
+            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+            (caption, painter.texts)
+        };
+        lyrics.change_line(Some("Short".into()), false);
+        let (old, old_text) = draw(&mut lyrics, 1.0);
+
+        lyrics.change_line(Some("A much longer lyric that wraps across two lines".into()), false);
+        let (start, _) = draw(&mut lyrics, 0.0);
+        let (growing, grow_text) = draw(&mut lyrics, 0.45);
+        assert_eq!(start.backdrop.rect, old.backdrop.rect);
+        assert_eq!(start.capture, growing.capture);
+        assert!(growing.backdrop.rect[2] > old.backdrop.rect[2]);
+        assert!(growing.backdrop.rect[3] > old.backdrop.rect[3]);
+        assert_eq!(growing.backdrop.alpha, 1.0);
+        let outgoing = grow_text.iter().find(|line| line.text == "Short").unwrap();
+        assert_eq!(outgoing.y, old_text[0].y);
+        assert!(outgoing.horizontal_fade.unwrap().outside);
+        assert!(
+            grow_text
+                .iter()
+                .filter(|line| line.text != "Short")
+                .all(|line| !line.horizontal_fade.unwrap().outside)
+        );
+
+        // A seek during the grow starts the shrink at the visible size, with a mask that closes inward.
+        lyrics.change_line(Some("New".into()), false);
+        let (retargeted, _) = draw(&mut lyrics, 0.0);
+        let (shrinking, shrink_text) = draw(&mut lyrics, 0.45);
+        let (settled, _) = draw(&mut lyrics, 1.0);
+        assert_eq!(retargeted.backdrop.rect, growing.backdrop.rect);
+        assert_eq!(retargeted.capture, shrinking.capture);
+        assert!(settled.backdrop.rect[2] < shrinking.backdrop.rect[2]);
+        assert!(shrinking.backdrop.rect[2] < growing.backdrop.rect[2]);
+        assert_eq!(shrinking.backdrop.alpha, 1.0);
+        assert!(
+            shrink_text
+                .iter()
+                .filter(|line| line.text != "New")
+                .all(|line| !line.horizontal_fade.unwrap().outside)
+        );
+    }
+
+    #[test]
+    fn short_timing_gaps_keep_the_capsule_and_long_gaps_fade_it_away() {
+        let lines = lyrics::parse_lrc("[00:01.00]First\n[00:02.00]\n[00:02.12]\n[00:02.20]Next\n[00:03.00]\n[00:07.00]Last\n[00:10.00]");
+        assert!(short_gap(&lines, 1));
+        assert!(short_gap(&lines, 2));
+        assert!(!short_gap(&lines, 4));
+        assert!(!short_gap(&lines, 6));
+
+        let theme = crate::ui::theme::theme("liquid-glass", "");
+        let area = [0.0, 0.0, 180.0, HEIGHT];
+        let mut painter = Painter::new(1.0, (180.0, HEIGHT));
+        let mut caption = Lyrics::default();
+        caption.change_line(Some("First".into()), false);
+        caption.transition = 1.0;
+        let old = caption.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        caption.change_line(None, true);
+        caption.transition = 1.0;
+        painter.texts.clear();
+        let gap = caption.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        assert_eq!(gap.backdrop.rect, old.backdrop.rect);
+        assert_eq!(gap.backdrop.alpha, 1.0);
+        assert!(painter.texts.is_empty());
+
+        caption.change_line(None, false);
+        caption.transition = 0.5;
+        let exit = caption.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        assert_eq!(exit.backdrop.alpha, 0.5);
+        caption.transition = 1.0;
+        assert!(caption.paint(&mut painter, &mut Fixed, &theme, area, None).is_none());
+    }
 
     #[test]
     fn lyrics_follow_the_selected_width_and_open_toward_the_screen() {

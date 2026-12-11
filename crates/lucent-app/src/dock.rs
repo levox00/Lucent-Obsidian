@@ -303,7 +303,7 @@ pub struct Frame {
     /// The capsule, `[x, y, w, h]` CSS px in the window.
     pub pill: [f32; 4],
     pub flyout_backdrop: Option<widgets::Backdrop>,
-    pub lyrics_backdrop: Option<widgets::Backdrop>,
+    pub lyrics: Option<crate::lyrics::Caption>,
     pub context_menu: Option<[f32; 4]>,
     pub hover: Hover,
     /// Physical px.
@@ -1659,7 +1659,7 @@ impl Dock {
             f.apply(&mut quads, &mut texts, s, vwin, screen);
             f.apply(&mut p.quads, &mut p.texts, s, vwin, screen);
         }
-        let mut lyrics_backdrop = None;
+        let mut lyrics = None;
         let lyric_wake = if self.shows_lyrics() {
             let wake = self.lyrics.step(&self.widgets.data, chrono::Utc::now().timestamp_millis(), dt, &mut acts);
             // Menus, previews, and app names have priority over the caption on the same part of the screen.
@@ -1668,15 +1668,15 @@ impl Dock {
                 if let Some(area) = crate::lyrics::area(self.screen_pill(), self.screen, edge, self.settings.lyrics_width == "screen") {
                     let mut caption = Painter::new(s, self.screen);
                     let outline = self.settings.lyrics_outline.then_some(self.settings.lyrics_outline_thickness as f32);
-                    if let Some((mut backdrop, changing)) = self.lyrics.paint(&mut caption, m, &self.theme, area, edge, outline) {
-                        moving |= changing;
+                    if let Some(mut painted) = self.lyrics.paint(&mut caption, m, &self.theme, area, outline) {
+                        moving |= painted.moving;
                         if self.settings.auto_hide_style == "slide" {
-                            backdrop.alpha *= 1.0 - self.slide;
+                            painted.backdrop.alpha *= 1.0 - self.slide;
                             for t in &mut caption.texts {
                                 t.color[3] *= 1.0 - self.slide;
                             }
                         }
-                        lyrics_backdrop = Some(backdrop);
+                        lyrics = Some(painted);
                         texts.append(&mut caption.texts);
                     }
                 }
@@ -1719,7 +1719,7 @@ impl Dock {
             backdrop.rect = self.to_window(backdrop.rect)?;
             Some(backdrop)
         });
-        Frame { pill: self.screen_pill(), flyout_backdrop, lyrics_backdrop, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
+        Frame { pill: self.screen_pill(), flyout_backdrop, lyrics, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
     fn pressed(&self, key: &Key) -> bool {
@@ -3275,7 +3275,7 @@ mod tests {
         assert!(first.y < narrow.pill[1]);
         assert_eq!(first.color, d.theme.text);
         assert!(!narrow.texts.iter().any(|t| t.text == line));
-        let narrow_backdrop = narrow.lyrics_backdrop.expect("dock-width lyrics backdrop");
+        let narrow_backdrop = narrow.lyrics.expect("dock-width lyrics backdrop").backdrop;
         assert_eq!(narrow_backdrop.style, widgets::BackdropStyle::Dock);
 
         d.theme = theme::theme("transparent", "");
@@ -3286,7 +3286,7 @@ mod tests {
         assert_eq!(ink.color, d.theme.text);
         assert!(ink.y < wide.pill[1] * 2.0);
         assert!(full.next().is_none());
-        let wide_backdrop = wide.lyrics_backdrop.expect("screen-width lyrics backdrop");
+        let wide_backdrop = wide.lyrics.expect("screen-width lyrics backdrop").backdrop;
         assert_eq!(wide_backdrop.style, widgets::BackdropStyle::Dock);
         assert!(wide_backdrop.rect[2] > narrow_backdrop.rect[2]);
 

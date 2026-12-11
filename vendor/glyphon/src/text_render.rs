@@ -148,6 +148,9 @@ impl TextRenderer {
         for text_area in text_areas {
             let x_min = text_area.bounds.left.max(0);
             let y_min = text_area.bounds.top.max(0);
+            let horizontal_fade = text_area.horizontal_fade.map_or([0.0; 4], |fade| {
+                [fade.center, fade.inner, fade.outer, if fade.outside { 1.0 } else { 0.0 }]
+            });
 
             let bounds = GlyphBounds {
                 x: Bounds {
@@ -206,6 +209,7 @@ impl TextRenderer {
                         line_y: 0.0,
                         scale_factor: text_area.scale,
                         color,
+                        horizontal_fade,
                         metadata: glyph.metadata,
                         cache_key,
                     },
@@ -276,6 +280,7 @@ impl TextRenderer {
                             y: physical_glyph.y,
                             line_y: run.line_y,
                             color,
+                            horizontal_fade,
                             metadata: glyph.metadata,
                             cache_key: GlyphonCacheKey::Text(physical_glyph.cache_key),
                             scale_factor: text_area.scale,
@@ -425,6 +430,7 @@ struct GlyphMetadata {
     line_y: f32,
     scale_factor: f32,
     color: Color,
+    horizontal_fade: [f32; 4],
     metadata: usize,
     cache_key: GlyphonCacheKey,
 }
@@ -630,5 +636,6 @@ where
             } as u16,
         ],
         depth,
+        horizontal_fade: metadata.horizontal_fade,
     }))
 }

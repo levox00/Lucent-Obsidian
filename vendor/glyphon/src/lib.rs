@@ -60,6 +60,7 @@ pub(crate) struct GlyphToRender {
     color: u32,
     content_type_with_srgb: [u16; 2],
     depth: f32,
+    horizontal_fade: [f32; 4],
 }
 
 /// The screen resolution to use when rendering text.
@@ -104,6 +105,16 @@ impl Default for TextBounds {
     }
 }
 
+/// A soft horizontal mask, symmetric around `center` in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizontalFade {
+    pub center: f32,
+    pub inner: f32,
+    pub outer: f32,
+    /// Keep the text outside the mask instead of the text in the middle.
+    pub outside: bool,
+}
+
 /// A text area containing text to be rendered along with its overflow behavior.
 #[derive(Clone)]
 pub struct TextArea<'a> {
@@ -120,6 +131,7 @@ pub struct TextArea<'a> {
     pub bounds: TextBounds,
     /// The default color of the text area.
     pub default_color: Color,
+    pub horizontal_fade: Option<HorizontalFade>,
     /// Additional custom glyphs to render.
     pub custom_glyphs: &'a [CustomGlyph],
 }

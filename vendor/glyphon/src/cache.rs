@@ -94,6 +94,11 @@ impl Cache {
                     offset: mem::size_of::<u32>() as u64 * 6,
                     shader_location: 5,
                 },
+                wgpu::VertexAttribute {
+                    format: VertexFormat::Float32x4,
+                    offset: mem::offset_of!(GlyphToRender, horizontal_fade) as u64,
+                    shader_location: 6,
+                },
             ],
         };
 

@@ -103,7 +103,7 @@ impl Painter {
             if x0 >= l + fl && x1 <= rr - fr {
                 self.texts.push(t);
             } else {
-                self.texts.extend(cut(x0, x1, t.clip).map(|(clip, a)| TextDraw { text: t.text.clone(), style: t.style, x: t.x, y: t.y, color: [t.color[0], t.color[1], t.color[2], t.color[3] * a], clip }));
+                self.texts.extend(cut(x0, x1, t.clip).map(|(clip, a)| TextDraw { color: [t.color[0], t.color[1], t.color[2], t.color[3] * a], clip, ..t.clone() }));
             }
         }
     }
@@ -137,7 +137,7 @@ impl Painter {
         let [w, h] = m.measure(text, style);
         let left = if from_end { x * self.s - w } else { x * self.s };
         let clip = self.clip_px();
-        self.texts.push(TextDraw { text: text.to_string(), style, x: left.round(), y: (cy * self.s - h / 2.0).round(), color, clip });
+        self.texts.push(TextDraw { text: text.to_string(), style, x: left.round(), y: (cy * self.s - h / 2.0).round(), color, clip, horizontal_fade: None });
         w / self.s
     }
 

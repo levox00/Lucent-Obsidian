@@ -522,7 +522,7 @@ struct Bar {
     origin: [i32; 2],
     frame_size: (u32, u32),
     capture_rect: Option<RECT>,
-    lyrics_rect: Option<[f32; 4]>,
+    lyrics_capture: Option<[f32; 4]>,
     lum: f32,
     lum_target: f32,
     last_frame: Option<Instant>,
@@ -607,7 +607,7 @@ impl Bar {
         self.renderer.resize(w, h);
         self.dock.set_window(w as f32 / self.scale as f32, h as f32 / self.scale as f32);
         self.capture_rect = None;
-        self.lyrics_rect = None;
+        self.lyrics_capture = None;
         self.sync_capture();
         self.force();
     }
@@ -766,7 +766,7 @@ impl Bar {
             return;
         }
         let mut target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
-        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.lyrics_rect) {
+        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.lyrics_capture) {
             let popup = Self::rect_of(self.to_screen(popup));
             target = RECT {
                 left: target.left.min(popup.left),
@@ -814,7 +814,7 @@ impl Bar {
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004;
 
-        self.lyrics_rect = frame.lyrics_backdrop.map(|backdrop| backdrop.rect);
+        self.lyrics_capture = frame.lyrics.map(|caption| caption.capture);
         self.sync_capture();
         let pill = frame.pill;
         let screen = self.to_screen(pill);
@@ -875,7 +875,7 @@ impl Bar {
             GlassDraw { look, hover: Default::default(), viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s], inner }
         };
         // The caption yields to flyouts, so both can use the same backdrop layer.
-        let popup = frame.flyout_backdrop.or(frame.lyrics_backdrop).map(|popup| backdrop(popup, false));
+        let popup = frame.flyout_backdrop.or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
         let menu = frame.context_menu.map(|rect| {
             backdrop(widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu }, self.dock.widgets.flyout.is_some())
         });
@@ -1416,7 +1416,7 @@ impl App {
             origin: [0; 2],
             frame_size: (0, 0),
             capture_rect: None,
-            lyrics_rect: None,
+            lyrics_capture: None,
             lum: -1.0,
             lum_target: 0.0,
             last_frame: None,
@@ -3843,6 +3843,10 @@ fn scene_hash(glass: &GlassDraw, popup: Option<&GlassDraw>, menu: Option<&GlassD
         f(&[t.style.size, t.x, t.y]);
         f(&t.color);
         f(&t.clip);
+        if let Some(fade) = t.horizontal_fade {
+            f(&[fade.center, fade.inner, fade.outer]);
+            fade.outside.hash(&mut h2);
+        }
         t.text.hash(&mut h2);
         (t.style.weight, t.style.icons).hash(&mut h2);
     }

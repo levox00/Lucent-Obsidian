@@ -71,6 +71,8 @@ pub struct TextStyle {
 /// shortcut: a marker char instead of a `TextStyle` field (11 call sites), move to a field if more faces come.
 pub const DISPLAY: char = '';
 
+pub use glyphon::HorizontalFade;
+
 /// One string to draw this frame. `x` / `y`: top-left of its line box, px in the target.
 #[derive(Clone, Debug)]
 pub struct TextDraw {
@@ -82,6 +84,7 @@ pub struct TextDraw {
     pub color: [f32; 4],
     /// Clip rect `[left, top, right, bottom]` px.
     pub clip: [f32; 4],
+    pub horizontal_fade: Option<HorizontalFade>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -245,6 +248,7 @@ impl Text {
                     scale: 1.0,
                     bounds: TextBounds { left: d.clip[0].floor() as i32, top: d.clip[1].floor() as i32, right: d.clip[2].ceil() as i32, bottom: d.clip[3].ceil() as i32 },
                     default_color: Color::rgba(c[0], c[1], c[2], c[3]),
+                    horizontal_fade: d.horizontal_fade,
                     custom_glyphs: &[],
                 })
             });
@@ -277,6 +281,13 @@ fn has_han(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_shader_validates_with_horizontal_fades() {
+        let shader = include_str!("../../../vendor/glyphon/src/shader.wgsl");
+        let module = naga::front::wgsl::parse_str(shader).unwrap_or_else(|e| panic!("{}", e.emit_to_string(shader)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).expect("valid text shader");
+    }
 
     #[test]
     fn han_text_is_set_in_one_face() {

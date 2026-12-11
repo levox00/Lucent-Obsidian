@@ -6,6 +6,7 @@ struct VertexInput {
     @location(3) color: u32,
     @location(4) content_type_with_srgb: u32,
     @location(5) depth: f32,
+    @location(6) horizontal_fade: vec4f,
 }
 
 struct VertexOutput {
@@ -13,6 +14,7 @@ struct VertexOutput {
     @location(0) color: vec4<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) content_type: u32,
+    @location(3) @interpolate(flat) horizontal_fade: vec4f,
 };
 
 struct Params {
@@ -106,6 +108,7 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
     }
 
     vert_output.content_type = content_type;
+    vert_output.horizontal_fade = in_vert.horizontal_fade;
 
     vert_output.uv = vec2<f32>(uv) / vec2<f32>(dim);
 
@@ -114,12 +117,19 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+    let fade = in_frag.horizontal_fade;
+    var opacity = in_frag.color.a;
+    if fade.z > fade.y {
+        let edge = smoothstep(fade.y, fade.z, abs(in_frag.position.x - fade.x));
+        opacity *= select(1.0 - edge, edge, fade.w > 0.5);
+    }
     switch in_frag.content_type {
         case 0u: {
-            return textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
+            let glyph = textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
+            return vec4f(glyph.rgb, glyph.a * opacity);
         }
         case 1u: {
-            return vec4<f32>(in_frag.color.rgb, in_frag.color.a * textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x);
+            return vec4<f32>(in_frag.color.rgb, opacity * textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x);
         }
         default: {
             return vec4<f32>(0.0);
