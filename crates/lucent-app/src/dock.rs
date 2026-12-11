@@ -7,6 +7,7 @@
 //! a swapchain resize. Every item glides to its slot (exponential spring); the capsule width follows the row.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use lucent_core::i18n::{self, Dock as Str, Lang};
 use lucent_core::storage::settings::Settings;
@@ -87,6 +88,7 @@ pub enum Key {
 pub enum Command {
     Launch(String),
     NewWindow(String),
+    LaunchElevated(String),
     /// Taskbar semantics on this window: focus, minimize when focused, restore when minimized.
     Activate(i64),
     /// From a preview card: bring that window to the front (restoring it).
@@ -148,11 +150,33 @@ pub enum Button {
     Middle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppClickAction {
+    NewWindow,
+    CycleWindows,
+    LaunchElevated,
+}
+
+#[derive(Clone, Copy)]
+pub struct ModifiedAppClick {
+    pub action: AppClickAction,
+    pub double_click_time: Duration,
+    pub double_click_radius: [f32; 2],
+}
+
 struct Press {
     /// None: the capsule's own background.
     key: Option<Key>,
     at: (f32, f32),
     button: Button,
+    app_click: Option<ModifiedAppClick>,
+}
+
+struct LastModifiedClick {
+    id: String,
+    action: AppClickAction,
+    at: (f32, f32),
+    time: Instant,
 }
 
 /// Settings a dock changed itself (compared by value, for tests).
@@ -373,6 +397,7 @@ pub struct Dock {
     label: f32,
     label_app: Option<String>,
     press: Option<Press>,
+    last_modified_click: Option<LastModifiedClick>,
     drag: Option<Drag>,
     /// An app list that arrived mid-drag, applied on drop.
     pending: Option<Vec<AppEntry>>,
@@ -550,6 +575,7 @@ impl Dock {
             label: 0.0,
             label_app: None,
             press: None,
+            last_modified_click: None,
             drag: None,
             pending: None,
             swallow: false,
@@ -935,7 +961,7 @@ impl Dock {
 
     /// The window a left press on an app icon would activate (its genie snapshot can start on the press).
     pub fn pressed_window(&self) -> Option<i64> {
-        let Some(Press { key: Some(Key::App(id)), button: Button::Left, .. }) = &self.press else { return None };
+        let Some(Press { key: Some(Key::App(id)), button: Button::Left, app_click: None, .. }) = &self.press else { return None };
         match self.click_target(id)? {
             Command::Activate(h) => Some(h),
             _ => None,
@@ -2239,7 +2265,7 @@ impl Dock {
         }
         // A widget pressed and dragged away from the bar (not a slider it captured): it is pulled off.
         let locked = self.settings.lock_widgets;
-        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = self.press.as_ref().filter(|_| !locked) {
+        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left, .. }) = self.press.as_ref().filter(|_| !locked) {
             let dy = if self.top() { p.1 - at.1 } else { at.1 - p.1 };
             if self.widgets.input.active.is_none() && dy > 12.0 && dy > (p.0 - at.0).abs() && !self.settings.side() {
                 self.pull = Some(Pull { k: *k, at: *at, out: false });
@@ -2260,7 +2286,7 @@ impl Dock {
             return;
         }
         // The Start button dragged sideways: it moves along the bar.
-        if let Some(Press { key: Some(Key::Start), at, button: Button::Left }) = &self.press {
+        if let Some(Press { key: Some(Key::Start), at, button: Button::Left, .. }) = &self.press {
             if drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                 self.sdrag = Some(AppsDrag { start: at.0 - (pill[0] + pill[2] / 2.0), x: rel });
                 self.menu = None;
@@ -2270,7 +2296,7 @@ impl Dock {
             }
         }
         // The separator dragged sideways: the whole open-apps group moves along the strip.
-        if let Some(Press { key: Some(Key::Separator), at, button: Button::Left }) = &self.press {
+        if let Some(Press { key: Some(Key::Separator), at, button: Button::Left, .. }) = &self.press {
             if drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                 self.adrag = Some(AppsDrag { start: at.0 - (pill[0] + pill[2] / 2.0), x: rel });
                 self.close_preview();
@@ -2279,7 +2305,7 @@ impl Dock {
             }
         }
         // A widget dragged sideways (not a slider it captured): it moves along the strip.
-        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = self.press.as_ref().filter(|_| !locked) {
+        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left, .. }) = self.press.as_ref().filter(|_| !locked) {
             if self.widgets.input.active.is_none() && drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                 let k = *k;
                 let slot = self.pos.get(&Key::Widget(k)).copied().unwrap_or(rel);
@@ -2290,7 +2316,7 @@ impl Dock {
             }
         }
         if self.drag.is_none() {
-            if let Some(Press { key: Some(Key::App(id)), at, button: Button::Left }) = &self.press {
+            if let Some(Press { key: Some(Key::App(id)), at, button: Button::Left, .. }) = &self.press {
                 if drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                     if let Some(from) = self.apps.iter().position(|a| &a.id == id) {
                         let slot = self.pos.get(&Key::App(id.clone())).copied().unwrap_or(rel);
@@ -2305,8 +2331,12 @@ impl Dock {
         }
     }
 
-    pub fn pointer_down(&mut self, button: Button, p: (f32, f32)) {
+    pub fn pointer_down(&mut self, button: Button, p: (f32, f32), app_click: Option<ModifiedAppClick>) {
         let p = self.unfold(p);
+        let app_click = app_click.filter(|_| button == Button::Left && matches!(self.key_at(p), Some(Key::App(_))));
+        if app_click.is_none() {
+            self.last_modified_click = None;
+        }
         self.cursor = p;
         self.widgets.input.cursor = p;
         // A press the widgets do not see must not pair with an older one into a click.
@@ -2371,7 +2401,7 @@ impl Dock {
                     self.grab = Some(Grab { offset: self.settings.dock_offset as f32, y: p.1, win: self.placed, moved: false });
                 }
             }
-            self.press = Some(Press { key, at: p, button });
+            self.press = Some(Press { key, at: p, button, app_click });
         }
     }
 
@@ -2610,7 +2640,10 @@ impl Dock {
                 self.open_menu(press.key, p, m, s);
                 None
             }
-            Button::Left if self.key_at(p) == press.key => self.click(press.key?),
+            Button::Left if self.key_at(p) == press.key => match (press.key?, press.app_click) {
+                (Key::App(id), Some(click)) => self.modified_app_click(id, click, press.at),
+                (key, _) => self.click(key),
+            },
             Button::Left => None,
             Button::Middle => match press.key? {
                 Key::App(id) if self.key_at(p) == Some(Key::App(id.clone())) => {
@@ -2690,6 +2723,35 @@ impl Dock {
         // The focused window (minimizes), else the first one still on screen, else the first (restores).
         let w = app.windows.iter().find(|w| w.is_active).or_else(|| app.windows.iter().find(|w| !w.is_minimized)).unwrap_or(&app.windows[0]);
         Some(Command::Activate(w.hwnd))
+    }
+
+    fn modified_app_click(&mut self, id: String, click: ModifiedAppClick, at: (f32, f32)) -> Option<Command> {
+        self.close_preview();
+        self.hover_app = None;
+        let now = Instant::now();
+        if self.last_modified_click.take().is_some_and(|last| {
+            last.id == id && last.action == click.action && now.duration_since(last.time) <= click.double_click_time
+                && (last.at.0 - at.0).abs() <= click.double_click_radius[0]
+                && (last.at.1 - at.1).abs() <= click.double_click_radius[1]
+        }) {
+            return None;
+        }
+        let app = self.apps.iter().find(|app| app.id == id)?;
+        let command = match click.action {
+            AppClickAction::NewWindow => app.launch_path.clone().map(Command::NewWindow),
+            AppClickAction::LaunchElevated => app.launch_path.clone().map(Command::LaunchElevated),
+            AppClickAction::CycleWindows => {
+                let active = app.windows.iter().find(|window| window.is_active).map(|window| window.hwnd);
+                // The window list follows Z-order, so use handle order to keep the cycle stable as focus changes.
+                let handles = || app.windows.iter().map(|window| window.hwnd);
+                handles().filter(|&hwnd| active.is_none_or(|current| hwnd > current)).min()
+                    .or_else(|| handles().min())
+                    .map(Command::Focus)
+                    .or_else(|| app.launch_path.clone().map(Command::Launch))
+            }
+        }?;
+        self.last_modified_click = Some(LastModifiedClick { id, action: click.action, at, time: now });
+        Some(command)
     }
 
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {
@@ -3064,8 +3126,41 @@ mod tests {
 
     fn click(d: &mut Dock, b: Button, p: (f32, f32)) -> Option<Command> {
         d.pointer_move(p);
-        d.pointer_down(b, p);
+        d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn modified_app_double_clicks_dispatch_once() {
+        let mut d = dock(Lang::En);
+        let p = centre(&d, "b");
+        for (action, expected) in [
+            (AppClickAction::NewWindow, Command::NewWindow("b.lnk".into())),
+            (AppClickAction::LaunchElevated, Command::LaunchElevated("b.lnk".into())),
+        ] {
+            let click = ModifiedAppClick { action, double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
+            d.pointer_down(Button::Left, p, Some(click));
+            assert!(d.pressed_window().is_none());
+            assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(expected));
+            d.pointer_down(Button::Left, p, Some(click));
+            assert!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0).is_none());
+        }
+        assert_eq!(click(&mut d, Button::Left, p), Some(Command::Activate(7)));
+    }
+
+    #[test]
+    fn control_click_cycles_in_the_same_order_after_focus_changes() {
+        let mut d = dock(Lang::En);
+        let p = centre(&d, "c");
+        let control = ModifiedAppClick { action: AppClickAction::CycleWindows, double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
+        for (order, active, expected) in [([10, 8, 9], 8, 9), ([9, 8, 10], 9, 10), ([10, 9, 8], 10, 8)] {
+            let app = d.apps.iter_mut().find(|app| app.id == "c").unwrap();
+            app.windows = order.into_iter().map(|hwnd| AppWindow { hwnd, title: String::new(), is_minimized: false, is_active: hwnd == active }).collect();
+            d.pointer_down(Button::Left, p, Some(control));
+            assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::Focus(expected)));
+            d.pointer_down(Button::Left, p, Some(control));
+            assert!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0).is_none());
+        }
     }
 
     #[test]
@@ -3135,7 +3230,7 @@ mod tests {
                 d.settings.lock_widgets = locked;
                 let p = d.target_pill();
                 let at = (p[0] + p[2] / 2.0, p[1] + p[3] / 2.0);
-                d.press = Some(Press { key: Some(Key::Widget(0)), at, button: Button::Left });
+                d.press = Some(Press { key: Some(Key::Widget(0)), at, button: Button::Left, app_click: None });
                 d.pointer_move((at.0 + to.0, at.1 + to.1));
                 assert_eq!(d.wdrag.is_some() || d.pull.is_some(), !locked, "{to:?}");
             }
@@ -3153,7 +3248,7 @@ mod tests {
         let (px, tile, r) = (10.0 * d.tile(), d.tile(), d.target_pill());
         let at = (r[0] + r[2], r[1] + r[3] / 2.0);
         d.pointer_move(at);
-        d.pointer_down(Button::Left, at);
+        d.pointer_down(Button::Left, at, None);
         d.pointer_move((at.0 + 120.0, at.1));
         assert!(d.tile() > tile, "the bar grew");
         assert!((d.settings.start_button_width as f32 * d.tile() - px).abs() < 0.1, "same width, so same zoom");
@@ -3171,7 +3266,7 @@ mod tests {
             let initial = d.size.height;
             let r = d.target_pill();
             let at = (r[0] + r[2], r[1] + r[3] / 2.0);
-            d.pointer_down(Button::Left, at);
+            d.pointer_down(Button::Left, at, None);
             let far = (d.window.0 + 500.0, at.1);
             d.pointer_move(far);
             assert_eq!(d.size.height, lucent_core::storage::settings::MAX_BAR_HEIGHT as f32);
@@ -3217,7 +3312,7 @@ mod tests {
             let mut d = dock(lang);
             let (a, c) = (centre(&d, "a"), centre(&d, "c"));
             d.pointer_move(a);
-            d.pointer_down(Button::Left, a);
+            d.pointer_down(Button::Left, a, None);
             // Past c's centre, in steps (the drag starts after 6 px).
             let dir = if lang.is_rtl() { -1.0 } else { 1.0 };
             for k in 1..=20 {
@@ -3523,7 +3618,7 @@ mod tests {
         assert!(d.set_preview_controls(&target, vec![PreviewAction::Play]));
         let (_, button) = d.preview.as_ref().unwrap().control_buttons(false).next().unwrap();
         let point = (button[0] + button[2] / 2.0, button[1] + button[3] / 2.0);
-        d.pointer_down(Button::Left, point);
+        d.pointer_down(Button::Left, point, None);
         assert!(matches!(d.preview_press, Some(PreviewPress::Control(PreviewAction::Play))));
 
         let settings = Settings { app_preview_controls: false, ..d.settings.clone() };
