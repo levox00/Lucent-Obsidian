@@ -1815,8 +1815,12 @@ impl App {
                 }
             }
             Command::PreviewAction(target, action) => {
-                let bar = self.bars[i].window.id();
-                let _ = self.preview_actions.send(preview_actions::Request { bar, target: target.clone(), action: Some(*action) });
+                let bar = &self.bars[i];
+                if bar.dock.preview_target() == Some(target) {
+                    let _ = self.preview_actions.send(preview_actions::Request {
+                        bar: bar.window.id(), target: target.clone(), action: Some(*action),
+                    });
+                }
                 return;
             }
             Command::SaveOrder(order) => {

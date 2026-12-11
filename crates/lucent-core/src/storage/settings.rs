@@ -200,6 +200,8 @@ pub struct Settings {
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
     pub monitor_pinned: bool,
     pub taskbar_mode: String,
+    /// Media and call controls in app hover previews.
+    pub app_preview_controls: bool,
     /// Hide the Lucent dock when the foreground window on its screen is maximized or fullscreen.
     pub hide_on_fullscreen: bool,
     /// « Seulement sur le bureau » (Lucent 2.1.5 key): the dock shows only while the desktop (or Lucent itself) is in
@@ -353,6 +355,7 @@ impl Default for Settings {
             monitor: None,
             monitor_pinned: false,
             taskbar_mode: "completely_hidden".into(),
+            app_preview_controls: true,
             hide_on_fullscreen: true,
             desktop_only: false,
             keep_other_screens: false,
@@ -641,6 +644,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_FROST_LEVEL, MAX_CUSTOM_CSS, MAX_LYRICS_OUTLINE, MIN_LYRICS_OUTLINE, Settings};
+
+    #[test]
+    fn app_preview_controls_default_on_and_preserve_an_explicit_off() {
+        assert!(Settings::parse(r#"{"schema":8}"#).0.app_preview_controls);
+        let settings = Settings { app_preview_controls: false, ..Settings::default() };
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(!Settings::parse(&saved).0.app_preview_controls);
+    }
 
     #[test]
     fn older_settings_ignore_lyrics_width_and_keep_lyrics_enabled() {

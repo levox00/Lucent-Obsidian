@@ -62,7 +62,7 @@ impl Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    Media { app: String, package: Option<String>, exe: Option<String> },
+    Media { app: String, package: Option<String>, exe: Option<String>, windows: Vec<i64> },
     Discord { windows: Vec<i64> },
 }
 
@@ -76,17 +76,25 @@ fn discord_exe(path: &str) -> bool {
 
 impl Target {
     pub fn for_app(app: &AppEntry) -> Option<Self> {
+        let mut windows: Vec<_> = app.windows.iter().map(|w| w.hwnd).collect();
+        windows.sort_unstable();
         if app.exe_path.as_deref().is_some_and(discord_exe) {
-            return Some(Self::Discord { windows: app.windows.iter().map(|w| w.hwnd).collect() });
+            return Some(Self::Discord { windows });
         }
         let package = [app.launch_path.as_deref(), Some(app.icon_key.as_str())].into_iter().flatten()
             .find_map(|s| s.to_ascii_lowercase().strip_prefix("shell:appsfolder\\").map(str::to_owned));
         let exe = app.exe_path.as_deref().map(str::to_ascii_lowercase);
-        (package.is_some() || exe.is_some()).then(|| Self::Media { app: app.id.clone(), package, exe })
+        (package.is_some() || exe.is_some()).then(|| Self::Media {
+            app: app.id.clone(), package, exe, windows,
+        })
     }
 }
 
-fn media_matches(source: &str, package: Option<&str>, exe: Option<&str>) -> bool {
+fn browser_exe(path: &str) -> bool {
+    matches!(file_name(path), "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe" | "arc.exe")
+}
+
+fn media_matches(source: &str, package: Option<&str>, exe: Option<&str>, window_ids: &[String]) -> bool {
     let source = source.to_ascii_lowercase();
     if package == Some(source.as_str()) {
         return true;
@@ -97,12 +105,22 @@ fn media_matches(source: &str, package: Option<&str>, exe: Option<&str>) -> bool
         return true;
     }
     // Chromium can expose unrelated tabs with a shared app ID. Match app-specific IDs above.
-    let browser = matches!(name, "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe" | "arc.exe");
-    !browser && (source == exe || source == name)
+    !browser_exe(exe) && (source == exe || source == name || window_ids.iter().any(|id| id.eq_ignore_ascii_case(&source)))
 }
 
-fn media_session(manager: &MediaManager, package: Option<&str>, exe: Option<&str>) -> Option<Session> {
-    let mut matching = media_smtc::sessions(manager).into_iter().filter(|s| media_matches(&media_smtc::session_aumid(s), package, exe));
+fn media_session(manager: &MediaManager, package: Option<&str>, exe: Option<&str>, windows: &[i64]) -> Option<Session> {
+    // Desktop apps can register an explicit Windows identity instead of using their executable name.
+    let window_ids = exe.filter(|exe| !browser_exe(exe)).map_or_else(Vec::new, |exe| {
+        windows.iter().filter_map(|&raw| {
+            let hwnd = HWND(raw as isize as *mut _);
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            // The window might have closed since the preview was drawn. Check its current owner.
+            apps_enum::process_image_path(pid).filter(|path| path.eq_ignore_ascii_case(exe))?;
+            apps_enum::window_aumid(hwnd)
+        }).collect()
+    });
+    let mut matching = media_smtc::sessions(manager).into_iter().filter(|s| media_matches(&media_smtc::session_aumid(s), package, exe, &window_ids));
     let session = matching.next()?;
     // A window preview cannot distinguish two sessions with the same app identity.
     matching.next().is_none().then_some(session)
@@ -215,11 +233,11 @@ pub fn start(proxy: EventLoopProxy<UserEvent>) -> Sender<Request> {
         let mut uia = None;
         while let Ok(Request { bar, target, action }) = rx.recv() {
             let (actions, result) = match &target {
-                Target::Media { package, exe, .. } => {
+                Target::Media { package, exe, windows, .. } => {
                     if media.is_none() {
                         media = MediaManager::RequestAsync().and_then(|op| op.join()).ok();
                     }
-                    let session = media.as_ref().and_then(|m| media_session(m, package.as_deref(), exe.as_deref()));
+                    let session = media.as_ref().and_then(|m| media_session(m, package.as_deref(), exe.as_deref(), windows));
                     let result = action.map(|a| {
                         session.as_ref().is_some_and(|s| a.transport().is_some_and(|cmd| {
                             let actions = media_actions(s);
@@ -271,11 +289,20 @@ mod tests {
     #[test]
     fn spotify_sessions_match_without_targeting_the_current_browser_tab() {
         let spotify = r"c:\spotify\spotify.exe";
-        assert!(media_matches("Spotify.exe", None, Some(spotify)));
-        assert!(media_matches("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", None, Some(spotify)));
-        assert!(!media_matches(r"c:\other\spotify.exe", None, Some(spotify)));
-        assert!(!media_matches("chrome.exe", None, Some(r"c:\chrome.exe")));
-        assert!(media_matches("MSEdge._crx_123", Some("msedge._crx_123"), Some(r"c:\msedge.exe")));
+        assert!(media_matches("Spotify.exe", None, Some(spotify), &[]));
+        assert!(media_matches("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", None, Some(spotify), &[]));
+        assert!(!media_matches(r"c:\other\spotify.exe", None, Some(spotify), &[]));
+        assert!(!media_matches("chrome.exe", None, Some(r"c:\chrome.exe"), &[]));
+        assert!(media_matches("MSEdge._crx_123", Some("msedge._crx_123"), Some(r"c:\msedge.exe"), &[]));
+    }
+
+    #[test]
+    fn desktop_window_ids_allow_media_matching_without_adopting_browser_tabs() {
+        let reported = "Vendor.DesktopPlayer";
+        let ids = [reported.to_string()];
+        assert!(media_matches(reported, None, Some(r"c:\player.exe"), &ids));
+        assert!(!media_matches("Other.DesktopPlayer", None, Some(r"c:\player.exe"), &ids));
+        assert!(!media_matches(reported, None, Some(r"c:\chrome.exe"), &ids));
     }
 
     #[test]
@@ -295,8 +322,8 @@ mod tests {
                         discord.extend(discord_buttons(&uia, hwnd).unwrap().into_iter().map(|(action, _)| action));
                     }
                 }
-                Some(Target::Media { package, exe, .. }) if exe.as_deref().is_some_and(|path| file_name(path) == "spotify.exe") => {
-                    spotify.extend(media_session(&media, package.as_deref(), exe.as_deref()).iter().flat_map(media_actions));
+                Some(Target::Media { package, exe, windows, .. }) if exe.as_deref().is_some_and(|path| file_name(path) == "spotify.exe") => {
+                    spotify.extend(media_session(&media, package.as_deref(), exe.as_deref(), &windows).iter().flat_map(media_actions));
                 }
                 _ => {}
             }

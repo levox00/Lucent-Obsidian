@@ -105,6 +105,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("startbtn.windows", "Use Windows logo", "Utiliser le logo Windows"),
     ("settings.dockExtraHeight", "Extra dock height", "Hauteur supplémentaire du dock"),
     ("settings.alwaysOnTop", "Always on top", "Toujours au premier plan"),
+    ("settings.appPreviewControls", "App controls in previews", "Commandes des applications dans les aperçus"),
+    ("settings.appPreviewControlsHint", "Show available playback and call controls when you hover over an app icon.", "Affiche les commandes de lecture et d’appel disponibles au survol d’une icône d’application."),
     ("preview.micOff", "Mute mic", "Couper le micro"),
     ("preview.micOn", "Unmute mic", "Rétablir le micro"),
     ("preview.deafen", "Deafen", "Couper l'écoute"),

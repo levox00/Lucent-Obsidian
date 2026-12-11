@@ -668,6 +668,12 @@ impl Dock {
             self.lang = lang;
             self.menu = None;
         }
+        if self.settings.app_preview_controls && !settings.app_preview_controls {
+            if let Some(preview) = &mut self.preview {
+                preview.set_controls(Vec::new());
+            }
+            self.preview_press.take_if(|press| matches!(press, PreviewPress::Control(_)));
+        }
         self.widgets.side = settings.side();
         self.settings = settings;
         if !self.side() {
@@ -924,10 +930,16 @@ impl Dock {
     }
 
     pub fn preview_target(&self) -> Option<&preview_actions::Target> {
+        if !self.settings.app_preview_controls {
+            return None;
+        }
         self.preview.as_ref()?.target.as_ref()
     }
 
     pub fn set_preview_controls(&mut self, target: &preview_actions::Target, actions: Vec<PreviewAction>) -> bool {
+        if !self.settings.app_preview_controls {
+            return false;
+        }
         let Some(pv) = self.preview.as_mut().filter(|pv| pv.target.as_ref() == Some(target)) else { return false };
         if pv.controls == actions {
             return false;
@@ -3339,6 +3351,33 @@ mod tests {
         assert_eq!(pv.item_at(point), None);
         assert_eq!(click(&mut d, Button::Left, point), Some(Command::PreviewAction(target, PreviewAction::Play)));
         assert!(d.preview.is_some());
+    }
+
+    #[test]
+    fn turning_preview_controls_off_keeps_thumbnails_and_drops_stale_actions() {
+        let mut d = dock(Lang::En);
+        d.apps.iter_mut().find(|app| app.id == "b").unwrap().exe_path = Some("Spotify.exe".into());
+        d.open_preview("b", &mut Fixed, 1.0);
+        let target = d.preview_target().unwrap().clone();
+        assert!(d.set_preview_controls(&target, vec![PreviewAction::Play]));
+        let (_, button) = d.preview.as_ref().unwrap().control_buttons(false).next().unwrap();
+        let point = (button[0] + button[2] / 2.0, button[1] + button[3] / 2.0);
+        d.pointer_down(Button::Left, point);
+        assert!(matches!(d.preview_press, Some(PreviewPress::Control(PreviewAction::Play))));
+
+        let settings = Settings { app_preview_controls: false, ..d.settings.clone() };
+        d.apply_settings(settings, Lang::En);
+        assert!(d.preview_target().is_none());
+        assert!(!d.set_preview_controls(&target, vec![PreviewAction::Pause]));
+        let preview = d.preview.as_ref().unwrap();
+        assert!(preview.controls.is_empty());
+        assert_eq!(preview.items[0].thumb[3], preview::THUMB_H);
+        assert!(d.pointer_up(Button::Left, point, &mut Fixed, 1.0).is_none());
+
+        let settings = Settings { app_preview_controls: true, ..d.settings.clone() };
+        d.apply_settings(settings, Lang::En);
+        assert_eq!(d.preview_target(), Some(&target));
+        assert!(d.set_preview_controls(&target, vec![PreviewAction::Pause]));
     }
 
     #[test]
