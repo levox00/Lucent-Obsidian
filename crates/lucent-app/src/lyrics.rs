@@ -77,6 +77,14 @@ pub struct Caption {
     pub moving: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InlineLine<'a> {
+    pub text: &'a str,
+    pub fill: f32,
+    pub progress: f32,
+    pub opacity: f32,
+}
+
 #[derive(Default)]
 pub struct Lyrics {
     track: String,
@@ -92,13 +100,17 @@ pub struct Lyrics {
 }
 
 impl Lyrics {
-    pub fn inline_line(&self) -> Option<(&str, f32)> {
-        let alpha = self.playback_opacity.unwrap_or(1.0) * smoothstep(0.0, 0.6, self.transition);
-        self.current.as_deref().filter(|_| alpha > 0.0).map(|line| (line, alpha))
-    }
-
-    pub fn inline_moving(&self) -> bool {
-        self.current.is_some() && self.transition < 1.0
+    pub(crate) fn inline_line(&self, data: &Data, now: i64) -> Option<InlineLine<'_>> {
+        let lines = self.lines.as_deref().filter(|lines| !lines.is_empty())?;
+        let opacity = self.playback_opacity.unwrap_or(1.0);
+        if opacity <= 0.0 {
+            return None;
+        }
+        let pos = live_position(data.get("media:state"), now);
+        let Some(i) = lyrics::current(lines, pos).filter(|&i| !lines[i].1.is_empty()) else {
+            return Some(InlineLine { text: "♪", fill: 1.0, progress: 1.0, opacity });
+        };
+        Some(InlineLine { text: &lines[i].1, fill: lyrics::sung(lines, i, pos), progress: lyrics::progress(lines, i, pos), opacity })
     }
 
     /// Fetch once per track and request the next lyric's timestamp even when the rest of the dock is idle.

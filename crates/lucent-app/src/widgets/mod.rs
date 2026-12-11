@@ -790,7 +790,7 @@ impl Widgets {
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
-    pub inline_lyric: Option<(&'p str, f32)>,
+    pub(crate) inline_lyric: Option<crate::lyrics::InlineLine<'p>>,
     /// The open flyout if it uses the dock's glass compositor.
     pub backdrop: Option<Backdrop>,
     pub tooltip: Option<(f32, String)>,

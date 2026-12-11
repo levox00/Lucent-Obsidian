@@ -264,7 +264,7 @@ pub struct Ui<'a> {
     pub pictures: Vec<(String, String)>,
     /// A hover label to position after the surrounding flyout is laid out.
     pub tooltip: Option<(f32, String)>,
-    pub inline_lyric: Option<(&'a str, f32)>,
+    pub(crate) inline_lyric: Option<crate::lyrics::InlineLine<'a>>,
 }
 
 impl<'a> Ui<'a> {
@@ -569,17 +569,15 @@ impl<'a> Ui<'a> {
         w
     }
 
-    pub fn lyric_label(&mut self, text: &str, size: f32, anchor: [f32; 2], width: f32, ink: Rgba) {
-        let [x, y] = anchor;
+    pub fn lyric_outline(&mut self, text: &str, size: f32, weight: u16, x: f32, y: f32, ink: Rgba) {
         if self.cx.settings.lyrics_outline {
             let offset = self.cx.settings.lyrics_outline_thickness as f32;
             let mut outline = crate::ui::theme::ink_on(ink);
-            outline[3] = ink[3] * self.alpha;
+            outline[3] = ink[3];
             for (dx, dy) in [(-offset, 0.0), (offset, 0.0), (0.0, -offset), (0.0, offset)] {
-                self.p.label(self.m, text, size, 500, x + dx, width, y + dy, Align::Start, outline);
+                self.text(text, size, weight, x + dx, y + dy, outline);
             }
         }
-        self.label(text, size, 500, x, width, y, Align::Start, ink);
     }
 
     pub fn clipped<T>(&mut self, r: [f32; 4], f: impl FnOnce(&mut Ui) -> T) -> T {

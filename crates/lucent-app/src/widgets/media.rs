@@ -343,13 +343,27 @@ impl DockWidget for Media {
             a => a.to_string(),
         };
         ui.label(text(m, "title"), font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0) - lift, Align::Start, ink);
-        let subtitle = [ui.at(r, x, w), cy + crate::widgets::ls(8.0) - lift];
-        let alpha = ui.inline_lyric.map_or(0.0, |(_, alpha)| alpha);
+        let x0 = ui.at(r, x, w);
+        let subtitle_y = cy + crate::widgets::ls(8.0) - lift;
+        let line = ui.inline_lyric.filter(|_| full);
+        let alpha = line.map_or(0.0, |line| line.opacity);
         if alpha < 1.0 {
-            ui.label(&second, small, 400, subtitle[0], w, subtitle[1], Align::Start, with_alpha(ink2, 1.0 - alpha));
+            ui.label(&second, small, 400, x0, w, subtitle_y, Align::Start, with_alpha(ink2, 1.0 - alpha));
         }
-        if let Some((line, alpha)) = ui.inline_lyric {
-            ui.lyric_label(line, small, subtitle, w, with_alpha(ink, alpha));
+        if let Some(line) = line {
+            // The original wide tile holds a long line at both ends and scrolls it during its time on screen.
+            let full_w = ui.measure(line.text, small, 700);
+            let overflow = (full_w - w).max(0.0);
+            let offset = overflow * ((line.progress - 0.15) / 0.7).clamp(0.0, 1.0);
+            let lx = if cx.rtl { x0 + w - full_w + offset } else { x0 - offset };
+            ui.clipped([x0, r[1], w, r[3]], |ui| {
+                let ink = with_alpha(ink, line.opacity);
+                ui.lyric_outline(line.text, small, 700, lx, subtitle_y, ink);
+                ui.karaoke(line.text, small, 700, lx, subtitle_y, ink, line.fill);
+            });
+            if text(m, "status") == "Playing" && (line.fill < 1.0 || (overflow > 0.0 && line.progress < 0.85)) {
+                ui.wake_in(1.0 / 60.0);
+            }
         }
         if seek {
             let inset = cx.card_radius.min(14.0);

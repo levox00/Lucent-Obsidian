@@ -1714,16 +1714,14 @@ impl Dock {
         let mut acts = Vec::new();
         let shows_lyrics = self.shows_lyrics();
         let inline = self.settings.lyrics_placement == "dock";
+        let lyric_now = chrono::Utc::now().timestamp_millis();
         let lyric_wake = if shows_lyrics {
-            self.lyrics.step(&self.widgets.data, chrono::Utc::now().timestamp_millis(), dt, &mut acts)
+            self.lyrics.step(&self.widgets.data, lyric_now, dt, &mut acts)
         } else {
             self.lyrics = crate::lyrics::Lyrics::default();
             None
         };
-        let inline_lyric = if inline { self.lyrics.inline_line() } else { None };
-        if inline && self.lyrics.inline_moving() {
-            moving = true;
-        }
+        let inline_lyric = if inline { self.lyrics.inline_line(&self.widgets.data, lyric_now) } else { None };
         let mut wf = widgets::Frame { painter: &mut p, inline_lyric, backdrop: None, tooltip: None, acts, moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
         let (acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
@@ -3552,6 +3550,32 @@ mod tests {
         let outside = d.frame(1.0, &mut Fixed, 1.0);
         assert!(outside.lyrics.is_some());
         assert!(outside.texts.iter().any(|t| t.text == "A lyric" && t.y < outside.pill[1]));
+    }
+
+    #[test]
+    fn dock_lyrics_scroll_a_long_line_and_use_the_original_instrumental_note() {
+        let mut d = dock(Lang::En);
+        d.settings.show_lyrics = true;
+        d.settings.lyrics_placement = "dock".into();
+        d.settings.lyrics_outline = false;
+        d.set_layout(vec![Item { instance: "media".into(), widget: "media".into(), span: Span::Two }]);
+        let lyric = "A sung line that is much too long to fit under the title of the music widget";
+        let key = crate::widgets::act::lyrics_key("Artist", "Track");
+        d.widgets.data.apply("lyrics", serde_json::json!({"key":key,"lines":[[1000,lyric],[5000,""]]}));
+
+        let mut frame_at = |position| {
+            d.widgets.data.apply("media:state", serde_json::json!({"available":true,"title":"Track","artist":"Artist","status":"Paused","positionMs":position,"durationMs":10000}));
+            d.frame(1.0, &mut Fixed, 1.0)
+        };
+        assert!(frame_at(0).texts.iter().any(|t| t.text == "♪"));
+        let start = frame_at(1000);
+        let middle = frame_at(3000);
+        let first = start.texts.iter().find(|t| t.text == lyric).unwrap();
+        let scrolled = middle.texts.iter().find(|t| t.text == lyric).unwrap();
+        assert_eq!(first.style.weight, 700);
+        assert_eq!(first.clip, scrolled.clip);
+        assert!(scrolled.x < first.x);
+        assert!(frame_at(5000).texts.iter().any(|t| t.text == "♪"));
     }
 
     #[test]
