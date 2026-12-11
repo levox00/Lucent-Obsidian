@@ -778,7 +778,7 @@ impl Dock {
         self.lang.is_rtl()
     }
 
-    pub fn shows_lyrics(&self) -> bool {
+    fn shows_lyrics(&self) -> bool {
         self.settings.show_lyrics && self.widgets.items.iter().any(|item| item.widget == "media")
     }
 
@@ -1665,7 +1665,7 @@ impl Dock {
             // Menus, previews, and app names have priority over the caption on the same part of the screen.
             if self.menu.is_none() && self.preview.is_none() && self.widgets.flyout.is_none() && self.label < 0.02 && self.slide < 0.98 {
                 let edge = lucent_core::win32::dock::DockEdge::parse(&self.settings.position);
-                if let Some(area) = crate::lyrics::area(self.screen_pill(), self.screen, edge, self.settings.lyrics_width == "screen") {
+                if let Some(area) = crate::lyrics::area(self.screen_pill(), self.screen, edge) {
                     let mut caption = Painter::new(s, self.screen);
                     let outline = self.settings.lyrics_outline.then_some(self.settings.lyrics_outline_thickness as f32);
                     if let Some(mut painted) = self.lyrics.paint(&mut caption, m, &self.theme, area, outline) {
@@ -3259,42 +3259,45 @@ mod tests {
     }
 
     #[test]
-    fn music_lyrics_wrap_at_dock_width_and_use_a_single_line_at_screen_width() {
+    fn music_lyrics_fit_the_dock_and_keep_the_outline_control() {
         let mut d = dock(Lang::En);
         d.theme = theme::theme("frost", "");
         d.settings.show_lyrics = true;
         d.settings.lyrics_outline = false;
         d.set_layout(vec![Item { instance: "media".into(), widget: "media".into(), span: Span::Two }]);
-        let line = "This line is wider than the dock but fits across the screen ".repeat(2).trim_end().to_string();
-        d.widgets.data.apply("media:state", serde_json::json!({"title":"Track","artist":"Artist","status":"Paused","durationMs":20000}));
+        let long = "This line exceeds the available dock width ".repeat(3).trim_end().to_string();
+        let short = "Short lyric";
+        let media = |position| serde_json::json!({"title":"Track","artist":"Artist","status":"Paused","durationMs":20000,"positionMs":position});
+        d.widgets.data.apply("media:state", media(0));
         let key = crate::widgets::act::lyrics_key("Artist", "Track");
-        d.widgets.data.apply("lyrics", serde_json::json!({"key":key,"lines":[[0,&line]]}));
+        d.widgets.data.apply("lyrics", serde_json::json!({"key":key,"lines":[[0,&long],[4000,short]]}));
 
-        let narrow = d.frame(1.0, &mut Fixed, 1.0);
-        let first = narrow.texts.iter().find(|t| t.text.starts_with("This line") && t.text != line).expect("wrapped first line");
-        assert!(first.y < narrow.pill[1]);
+        let wrapped = d.frame(1.0, &mut Fixed, 1.0);
+        let first = wrapped.texts.iter().find(|t| t.text.starts_with("This line") && t.text != long).expect("wrapped first line");
+        assert!(first.y < wrapped.pill[1]);
         assert_eq!(first.color, d.theme.text);
-        assert!(!narrow.texts.iter().any(|t| t.text == line));
-        let narrow_backdrop = narrow.lyrics.expect("dock-width lyrics backdrop").backdrop;
-        assert_eq!(narrow_backdrop.style, widgets::BackdropStyle::Dock);
+        assert!(!wrapped.texts.iter().any(|t| t.text == long));
+        let wide_backdrop = wrapped.lyrics.expect("wrapped lyrics backdrop").backdrop;
+        assert_eq!(wide_backdrop.style, widgets::BackdropStyle::Dock);
+        assert!(wide_backdrop.rect[2] <= wrapped.pill[2]);
 
         d.theme = theme::theme("transparent", "");
-        d.settings.lyrics_width = "screen".into();
-        let wide = d.frame(1.0, &mut Fixed, 2.0);
-        let mut full = wide.texts.iter().filter(|t| t.text == line);
+        d.widgets.data.apply("media:state", media(5000));
+        let single = d.frame(1.0, &mut Fixed, 2.0);
+        let mut full = single.texts.iter().filter(|t| t.text == short);
         let ink = full.next().expect("full line with the outline switched off");
         assert_eq!(ink.color, d.theme.text);
-        assert!(ink.y < wide.pill[1] * 2.0);
+        assert!(ink.y < single.pill[1] * 2.0);
         assert!(full.next().is_none());
-        let wide_backdrop = wide.lyrics.expect("screen-width lyrics backdrop").backdrop;
-        assert_eq!(wide_backdrop.style, widgets::BackdropStyle::Dock);
+        let narrow_backdrop = single.lyrics.expect("single-line lyrics backdrop").backdrop;
+        assert_eq!(narrow_backdrop.style, widgets::BackdropStyle::Dock);
         assert!(wide_backdrop.rect[2] > narrow_backdrop.rect[2]);
 
         d.settings.lyrics_outline = true;
         for thickness in [0.5, 3.0] {
             d.settings.lyrics_outline_thickness = thickness;
             let frame = d.frame(1.0, &mut Fixed, 2.0);
-            let farthest_x = frame.texts.iter().filter(|t| t.text == line).map(|t| t.x).fold(ink.x, f32::max);
+            let farthest_x = frame.texts.iter().filter(|t| t.text == short).map(|t| t.x).fold(ink.x, f32::max);
             assert_eq!(farthest_x - ink.x, 2.0 * thickness as f32);
         }
     }

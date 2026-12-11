@@ -267,8 +267,6 @@ pub struct Settings {
     /// « Afficher les paroles »: the dock and floating player show the current line of the synced lyrics. Off by
     /// default: it sends the playing track to lrclib.net.
     pub show_lyrics: bool,
-    /// Width available to the lyrics next to the dock: "dock" or "screen".
-    pub lyrics_width: String,
     pub lyrics_outline: bool,
     pub lyrics_outline_thickness: f64,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
@@ -388,7 +386,6 @@ impl Default for Settings {
             music_bulge: 1.0,
             music_ambiance: false,
             show_lyrics: false,
-            lyrics_width: "dock".into(),
             lyrics_outline: true,
             lyrics_outline_thickness: 1.0,
             glass_bulge: true,
@@ -518,9 +515,6 @@ impl Settings {
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
         }
-        if settings.lyrics_width != "screen" {
-            settings.lyrics_width = "dock".into();
-        }
         settings.lyrics_outline_thickness = settings.lyrics_outline_thickness.clamp(MIN_LYRICS_OUTLINE, MAX_LYRICS_OUTLINE);
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
@@ -649,10 +643,12 @@ mod tests {
     use super::{DEFAULT_FROST_LEVEL, MAX_CUSTOM_CSS, MAX_LYRICS_OUTLINE, MIN_LYRICS_OUTLINE, Settings};
 
     #[test]
-    fn lyrics_width_defaults_to_dock_and_remembers_screen_width() {
-        assert_eq!(Settings::parse(r#"{"showLyrics":true}"#).0.lyrics_width, "dock");
-        assert_eq!(Settings::parse(r#"{"lyricsWidth":"screen"}"#).0.lyrics_width, "screen");
-        assert_eq!(Settings::parse(r#"{"lyricsWidth":"invalid"}"#).0.lyrics_width, "dock");
+    fn older_settings_ignore_lyrics_width_and_keep_lyrics_enabled() {
+        let legacy = Settings::parse(r#"{"showLyrics":true,"lyricsWidth":"screen","lyricsOutlineThickness":2.5}"#).0;
+        assert!(legacy.show_lyrics);
+        assert_eq!(legacy.lyrics_outline_thickness, 2.5);
+        let stored = serde_json::to_value(legacy).unwrap();
+        assert!(stored.get("lyricsWidth").is_none());
     }
 
     #[test]

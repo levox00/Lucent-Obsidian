@@ -1,7 +1,4 @@
 en|es|de|tr|ar|ja|pt|it|ru|ko|zh|nl|fa
-Lyrics width|Ancho de la letra|Liedtextbreite|Şarkı sözü genişliği|عرض كلمات الأغنية|歌詞の幅|Largura das letras|Larghezza del testo|Ширина текста песни|가사 너비|歌词宽度|Breedte van songtekst|پهنای متن ترانه
-Dock width|Ancho del dock|Dock-Breite|Çubuk genişliği|عرض الشريط|ドックの幅|Largura da barra|Larghezza della barra|По ширине панели|독 너비|程序坞宽度|Dockbreedte|پهنای داک
-Screen width|Ancho de la pantalla|Bildschirmbreite|Ekran genişliği|عرض الشاشة|画面の幅|Largura do ecrã|Larghezza dello schermo|По ширине экрана|화면 너비|屏幕宽度|Schermbreedte|پهنای نمایشگر
 Lyrics text outline|Contorno de la letra|Liedtextkontur|Şarkı sözü konturu|حدود نص الكلمات|歌詞の縁取り|Contorno da letra|Contorno del testo|Обводка текста песни|가사 텍스트 윤곽선|歌词文字描边|Omtrek van songtekst|حاشیهٔ متن ترانه
 Lyrics outline thickness|Grosor del contorno|Stärke der Liedtextkontur|Şarkı sözü kontur kalınlığı|سماكة حدود الكلمات|歌詞の縁取りの太さ|Espessura do contorno da letra|Spessore del contorno del testo|Толщина обводки текста песни|가사 윤곽선 두께|歌词描边粗细|Dikte van de songtekstomtrek|ضخامت حاشیهٔ متن ترانه
 Usage limit|Límite de uso|Nutzungslimit|Kullanım sınırı|حد الاستخدام|利用上限|Limite de utilização|Limite di utilizzo|Лимит использования|사용량 한도|用量上限|Gebruikslimiet|محدودیت مصرف

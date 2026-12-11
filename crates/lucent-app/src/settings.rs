@@ -889,11 +889,6 @@ fn build() -> Table {
     b.row(K("settings.musicBulge"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
     b.row(K("sysmenu.ambiance"), Some("settings.ambianceHintUi"), toggle!(music_ambiance));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
-    b.row(
-        K("settings.lyricsWidth"),
-        None,
-        seg(&["dock", "screen"], |s| s.lyrics_width.clone(), |s, v| s.lyrics_width = v.into(), |l, v| tr(l, if v == "screen" { "settings.lyricsWidthScreen" } else { "settings.lyricsWidthDock" }).into()),
-    ).show = |s| s.show_lyrics;
     b.row(K("settings.lyricsOutline"), None, toggle!(lyrics_outline)).show = |s| s.show_lyrics;
     b.row(
         K("settings.lyricsOutlineThickness"),

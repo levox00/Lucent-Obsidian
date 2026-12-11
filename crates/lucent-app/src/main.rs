@@ -561,10 +561,6 @@ impl Drop for Bar {
 }
 
 fn dock_window_rect(base: RECT, scale: f64, dock: &Dock) -> RECT {
-    // A side dock normally only reserves a narrow canvas. Its caption needs the rest of the screen in this mode.
-    if dock.side() && dock.settings.lyrics_width == "screen" && dock.shows_lyrics() {
-        return base;
-    }
     overlay::bar_rect(base, scale, dock.window_height() as f64, PAD as f64, dock.settings.edge_offset(), &dock.settings.position)
 }
 

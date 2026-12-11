@@ -263,22 +263,19 @@ fn paint_lines(
     }
 }
 
-/// Width is an upper bound. The visible backdrop only extends as far as the text needs.
-pub fn area(pill: [f32; 4], screen: (f32, f32), edge: DockEdge, full_width: bool) -> Option<[f32; 4]> {
+/// Limit the lyric width to the dock's length and the available room.
+pub fn area(pill: [f32; 4], screen: (f32, f32), edge: DockEdge) -> Option<[f32; 4]> {
     let [x, y, w, h] = pill;
     let (screen_w, screen_h) = screen;
     let (left, top, width) = if edge.vertical() {
         let left = if edge == DockEdge::Left { x + w + GAP } else { MARGIN };
         let right = if edge == DockEdge::Right { x - GAP } else { screen_w - MARGIN };
-        let width = if full_width { right - left } else { h.min(right - left) };
+        let width = h.min(right - left);
         let x = if edge == DockEdge::Right { right - width } else { left };
         (x, (y + (h - HEIGHT) / 2.0).clamp(0.0, (screen_h - HEIGHT).max(0.0)), width)
     } else {
-        let (left, width) = if full_width {
-            (MARGIN, screen_w - 2.0 * MARGIN)
-        } else {
-            (x.max(0.0), (x + w).min(screen_w) - x.max(0.0))
-        };
+        let left = x.max(0.0);
+        let width = (x + w).min(screen_w) - left;
         let top = if edge == DockEdge::Top { y + h + GAP } else { y - GAP - HEIGHT };
         (left, top, width)
     };
@@ -406,22 +403,19 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_follow_the_selected_width_and_open_toward_the_screen() {
+    fn lyrics_follow_the_dock_length_and_open_toward_the_screen() {
         let screen = (1920.0, 340.0);
         let bottom = [560.0, 240.0, 800.0, 50.0];
-        assert_eq!(area(bottom, screen, DockEdge::Bottom, false), Some([560.0, 170.0, 800.0, HEIGHT]));
-        assert_eq!(area(bottom, screen, DockEdge::Bottom, true), Some([16.0, 170.0, 1888.0, HEIGHT]));
+        assert_eq!(area(bottom, screen, DockEdge::Bottom), Some([560.0, 170.0, 800.0, HEIGHT]));
         let top = [560.0, 20.0, 800.0, 50.0];
-        assert_eq!(area(top, screen, DockEdge::Top, true), Some([16.0, 84.0, 1888.0, HEIGHT]));
+        assert_eq!(area(top, screen, DockEdge::Top), Some([560.0, 84.0, 800.0, HEIGHT]));
         let left = [16.0, 200.0, 50.0, 400.0];
         assert_eq!(
-            area(left, (1920.0, 1080.0), DockEdge::Left, false),
+            area(left, (1920.0, 1080.0), DockEdge::Left),
             Some([80.0, 372.0, 400.0, HEIGHT])
         );
-        assert_eq!(
-            area(left, (1920.0, 1080.0), DockEdge::Left, true),
-            Some([80.0, 372.0, 1824.0, HEIGHT])
-        );
+        let right = [1854.0, 200.0, 50.0, 400.0];
+        assert_eq!(area(right, (1920.0, 1080.0), DockEdge::Right), Some([1440.0, 372.0, 400.0, HEIGHT]));
     }
 
     #[test]

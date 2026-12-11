@@ -94,9 +94,6 @@ type Dict = HashMap<&'static str, &'static str>;
 /// Strings only the native dock has (no WebView page shows them yet): `(key, English, French)`. A webview dictionary
 /// that has the key wins; the other languages are in `i18n/native.txt`.
 pub const NATIVE: &[(&str, &str, &str)] = &[
-    ("settings.lyricsWidth", "Lyrics width", "Largeur des paroles"),
-    ("settings.lyricsWidthDock", "Dock width", "Largeur du dock"),
-    ("settings.lyricsWidthScreen", "Screen width", "Largeur de l’écran"),
     ("settings.lyricsOutline", "Lyrics text outline", "Contour du texte des paroles"),
     ("settings.lyricsOutlineThickness", "Lyrics outline thickness", "Épaisseur du contour des paroles"),
     ("ai.usageLimit", "Usage limit", "Limite d’utilisation"),
