@@ -177,7 +177,8 @@ pub fn is_game_path(path: &str) -> bool {
     let p = path.to_lowercase().replace('/', "\\");
     let exe = p.rsplit('\\').next().unwrap_or("");
     // Wallpaper Engine lives in a Steam library but draws the desktop (and its settings window is no game).
-    GAME_DIRS.iter().any(|d| p.contains(d)) && !NOT_GAMES.contains(&exe) && !p.contains("\\wallpaper_engine\\")
+    exe == "fortniteclient-win64-shipping.exe"
+        || (GAME_DIRS.iter().any(|d| p.contains(d)) && !NOT_GAMES.contains(&exe) && !p.contains("\\wallpaper_engine\\"))
 }
 
 /// `is_game_path` for a process, remembered per pid (the foreground poll runs every 150 ms).
@@ -196,10 +197,19 @@ fn game_pid(pid: u32) -> bool {
     game
 }
 
-pub fn d3d_fullscreen() -> bool {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum FullscreenMode {
+    #[default]
+    Normal,
+    Presentation,
+    Exclusive,
+}
+
+pub fn fullscreen_mode() -> FullscreenMode {
     match unsafe { SHQueryUserNotificationState() } {
-        Ok(state) => state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_BUSY,
-        Err(_) => false,
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN) => FullscreenMode::Exclusive,
+        Ok(QUNS_PRESENTATION_MODE | QUNS_BUSY) => FullscreenMode::Presentation,
+        _ => FullscreenMode::Normal,
     }
 }
 
@@ -424,12 +434,28 @@ impl StaleHold {
 }
 
 #[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    #[test]
+    fn a_hold_left_behind_is_released_after_ten_seconds_and_not_before() {
+        let (mut s, t) = (StaleHold::default(), Instant::now());
+        assert!(!s.step(true, t));
+        assert!(!s.step(true, t + Duration::from_secs(9)));
+        assert!(!s.step(false, t + Duration::from_millis(9500)), "the pointer came back: the count starts over");
+        assert!(!s.step(true, t + Duration::from_secs(11)));
+        assert!(s.step(true, t + Duration::from_secs(21)));
+    }
+}
+
+#[cfg(test)]
 mod game_tests {
     #[test]
     fn games_are_told_from_their_launchers() {
         assert!(super::is_game_path(r"D:\SteamLibrary\steamapps\common\Hades\x64\Hades.exe"));
         assert!(super::is_game_path(r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"));
         assert!(super::is_game_path(r"C:\XboxGames\Forza Horizon 5\Content\ForzaHorizon5.exe"));
+        assert!(super::is_game_path(r"D:\CustomLibrary\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe"));
         assert!(!super::is_game_path(r"C:\Riot Games\Riot Client\RiotClientServices.exe"));
         assert!(!super::is_game_path(r"C:\Program Files (x86)\Steam\steam.exe"));
         assert!(!super::is_game_path(r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe"));

@@ -94,6 +94,8 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
             "font" => lucent_render::FONTS.contains(&text),
             "accent" => crate::ui::theme::hex(text).is_some(),
             "autoHideStyle" => matches!(text, "slide" | "fade" | "scale"),
+            "windowAnimationSpeed" => matches!(text, "fast" | "normal" | "smooth"),
+            "lyricsPlacement" => matches!(text, "dock" | "outside"),
             "appsScope" => matches!(text, "all" | "monitor"),
             "windowOverlap" => matches!(text, "float" | "reserve"),
             "timeFormat" => matches!(text, "auto" | "12h" | "24h"),
@@ -131,6 +133,7 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
             | "accentControls"
             | "showLyrics"
             | "lyricsOutline"
+            | "startButtonRound"
             | "startButtonWindowsLogo" => value.is_boolean(),
             _ => false,
         };
@@ -371,10 +374,10 @@ mod tests {
         // Profiles carry machine configuration and app data separately.
         let local = [
             "monitor", "monitorPinned", "taskbarMode", "dockAllMonitors", "glassAllMonitors",
-            "macosWindowAnimation", "windowAnimationStyle", "windowAnimationSpeed", "hasCompletedSetup",
+            "macosWindowAnimation", "windowAnimationStyle", "hasCompletedSetup",
             "simulation", "doNotDisturb", "launchAtLogin", "settingsAlwaysOnTop", "ecoMode", "language",
             "gameMode", "appIcons", "captureVisible", "disabledModules", "appOrder", "winKeySearch",
-            "winKeyMenu", "altTab", "searchHotkey", "startButtonImagePath", "barsPerScreen", "customCss",
+            "winKeyMenu", "altTab", "altTabHover", "adminKeys", "trayPinned", "searchHotkey", "startButtonImagePath", "barsPerScreen", "customCss",
             "schema", "pomodoroFocusMinutes", "pomodoroBreakMinutes", "worldClocks", "automations", "providers", "prayer",
         ];
         let raw = serde_json::to_value(Settings::default()).unwrap();
@@ -399,6 +402,8 @@ mod tests {
             fullscreen_dwell_reveal: true,
             hide_on_fullscreen: false,
             show_lyrics: true,
+            lyrics_placement: "dock".into(),
+            window_animation_speed: "smooth".into(),
             lyrics_outline: false,
             lyrics_outline_thickness: 2.5,
             start_button_windows_logo: true,
@@ -431,6 +436,8 @@ mod tests {
         assert!(current.fullscreen_dwell_reveal);
         assert!(!current.hide_on_fullscreen);
         assert!(current.show_lyrics);
+        assert_eq!(current.lyrics_placement, "dock");
+        assert_eq!(current.window_animation_speed, "smooth");
         assert!(!current.lyrics_outline);
         assert_eq!(current.lyrics_outline_thickness, 2.5);
         assert!(current.start_button_windows_logo);

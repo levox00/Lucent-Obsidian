@@ -98,7 +98,7 @@ fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
     out
 }
 
-fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String> {
+pub(crate) fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String> {
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let out = f().map_err(|e| e.message().to_string());
     if init {
@@ -138,6 +138,71 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
         }
         Ok(tidy(out))
     })
+}
+
+/// Charge of connected devices Windows shows none for, asked of the device itself: the standard GATT Battery Service
+/// (most Bluetooth LE mice, keyboards, pads, earbuds). `(address, percent)`.
+fn gatt_level(address: &str) -> windows::core::Result<u8> {
+    use windows::Devices::Bluetooth::GenericAttributeProfile::{GattCharacteristicUuids, GattServiceUuids};
+    use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
+    use windows::Storage::Streams::DataReader;
+    let none = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+    let addr = u64::from_str_radix(address, 16).map_err(|_| none())?;
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(addr)?.join()?;
+    let service = device.GetGattServicesForUuidAsync(GattServiceUuids::Battery()?)?.join()?.Services()?.into_iter().next().ok_or_else(none)?;
+    let level = (|| {
+        let c = service.GetCharacteristicsForUuidAsync(GattCharacteristicUuids::BatteryLevel()?)?.join()?.Characteristics()?.into_iter().next().ok_or_else(none)?;
+        DataReader::FromBuffer(&c.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?.join()?.Value()?)?.ReadByte()
+    })();
+    // Closed at once: a held service keeps the device's radio link up.
+    let _ = service.Close();
+    let _ = device.Close();
+    level.map(|b| b.min(100))
+}
+
+/// The connected devices, with every charge that can be had. A device that answers nothing never holds the caller: the
+/// readings are waited for 5 s, and no second round starts while one is stuck.
+pub fn connected_with_battery() -> Vec<BtDevice> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static LAST: std::sync::Mutex<Option<HashMap<String, u8>>> = std::sync::Mutex::new(None);
+    let mut out: Vec<BtDevice> = devices().unwrap_or_default().into_iter().filter(|d| d.connected).collect();
+    let ask: Vec<String> = out.iter().filter(|d| d.battery.is_none()).filter_map(|d| address(&d.id)).collect();
+    if !ask.is_empty() && !BUSY.swap(true, Ordering::SeqCst) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("lucent-bt-battery".into()).spawn(move || {
+            let _ = with_com(|| {
+                let read: HashMap<String, u8> = ask.into_iter().filter_map(|a| gatt_level(&a).ok().map(|b| (a, b))).collect();
+                *LAST.lock().unwrap() = Some(read);
+                Ok(())
+            });
+            BUSY.store(false, Ordering::SeqCst);
+            let _ = tx.send(());
+        });
+        if spawned.is_err() {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+    if let Some(levels) = LAST.lock().unwrap().as_ref() {
+        for d in out.iter_mut().filter(|d| d.battery.is_none()) {
+            d.battery = address(&d.id).and_then(|a| levels.get(&a).copied());
+        }
+    }
+    out
+}
+
+/// Wireless Xbox pads (adapter or Bluetooth): Windows only tells empty / low / medium / full.
+pub fn xbox_pads() -> Vec<u8> {
+    use windows::Win32::UI::Input::XboxController::{BATTERY_DEVTYPE_GAMEPAD, BATTERY_TYPE_ALKALINE, BATTERY_TYPE_NIMH, XINPUT_BATTERY_INFORMATION, XInputGetBatteryInformation};
+    (0..4)
+        .filter_map(|i| {
+            let mut b = XINPUT_BATTERY_INFORMATION::default();
+            let ok = unsafe { XInputGetBatteryInformation(i, BATTERY_DEVTYPE_GAMEPAD, &mut b) } == 0;
+            (ok && (b.BatteryType == BATTERY_TYPE_ALKALINE || b.BatteryType == BATTERY_TYPE_NIMH)).then(|| [5, 35, 70, 100][b.BatteryLevel.0.min(3) as usize])
+        })
+        .collect()
 }
 
 /// How long a nearby scan listens at most. A `FindAll` over the same query waits for the whole Bluetooth inquiry
@@ -203,7 +268,11 @@ mod tests {
     #[test]
     #[ignore]
     fn live_batteries() {
-        for d in super::devices().expect("paired") {
+        println!("xbox pads: {:?}", super::xbox_pads());
+        let t = std::time::Instant::now();
+        let all = super::connected_with_battery();
+        println!("{} connected in {:?}", all.len(), t.elapsed());
+        for d in all {
             println!("{:<32} {:<10} connected={} battery={:?}  {}", d.name, d.kind, d.connected, d.battery, d.id);
         }
     }

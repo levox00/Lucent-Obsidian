@@ -37,8 +37,13 @@ pub const SIDE_ACROSS: f32 = 760.0;
 /// The strip's window height behind a side bar (CSS px): room for any flyout above / below the strip, whatever the
 /// real window's width (popups land beside the column, ui/fold.rs).
 const SIDE_STRIP_ROOM: f32 = 2400.0;
-/// Auto-hide slide rate, 1/s (settles in about `SLIDE_OUT`, 300 ms).
-const SLIDE_RATE: f32 = 16.0;
+fn hide_duration(speed: &str) -> f32 {
+    match speed {
+        "fast" => 0.19,
+        "smooth" => 0.36,
+        _ => 0.26,
+    }
+}
 const PREVIEW_RATE: f32 = 25.0;
 /// Layout glide rate, 1/s (positions, capsule width, fades).
 const LAYOUT_RATE: f32 = 20.0;
@@ -836,10 +841,11 @@ impl Dock {
             "scale" => 0.35,
             _ => 1.0,
         };
-        let d = self.slide * travel * (PAD + r[3] + self.lift());
+        let slide = crate::smoothstep(0.0, 1.0, self.slide);
+        let d = slide * travel * (PAD + r[3] + self.lift());
         r[1] += if self.top() { -d } else { d };
         if self.settings.auto_hide_style == "scale" {
-            let k = 1.0 - 0.12 * self.slide;
+            let k = 1.0 - 0.12 * slide;
             let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
             r = [cx - r[2] * k / 2.0, cy - r[3] * k / 2.0, r[2] * k, r[3] * k];
         }
@@ -849,7 +855,7 @@ impl Dock {
     /// The whole dock's opacity (auto-hide Â« Fondu Â» / Â« Moderne Â»).
     pub fn opacity(&self) -> f32 {
         match self.settings.auto_hide_style.as_str() {
-            "fade" | "scale" => 1.0 - self.slide,
+            "fade" | "scale" => 1.0 - crate::smoothstep(0.0, 1.0, self.slide),
             _ => 1.0,
         }
     }
@@ -890,6 +896,15 @@ impl Dock {
         if hidden {
             self.dismiss();
         }
+    }
+
+    pub fn hide_now(&mut self) {
+        self.set_hidden(true);
+        self.slide = 1.0;
+    }
+
+    pub fn hide_settled(&self) -> bool {
+        self.slide == 1.0
     }
 
     /// Something is animating that the scene must keep drawing (a widget drop).
@@ -1024,7 +1039,8 @@ impl Dock {
     /// than what it takes to show the whole picture.
     fn start_room(&self, w: f32) -> f32 {
         match &self.media {
-            Some(m) if !self.side() && self.settings.start_button_fit != "contain" => {
+            // Round: as tall as its tile, or the circle would become an upright pill.
+            Some(m) if !self.side() && !self.settings.start_button_round && self.settings.start_button_fit != "contain" => {
                 let whole = (w - 2.0) * m.h as f32 / m.w.max(1) as f32 + 2.0;
                 (whole - self.tile()).clamp(0.0, self.size.extra)
             }
@@ -1404,7 +1420,11 @@ impl Dock {
             self.pill_w = self.layout.width;
         }
         moving |= approach(&mut self.pill_w, self.layout.width, k, 0.05);
-        moving |= approach(&mut self.slide, self.slide_target, 1.0 - (-dt * SLIDE_RATE).exp(), 0.002);
+        if self.slide != self.slide_target {
+            let step = if crate::motion::reduced() { 1.0 } else { dt / hide_duration(&self.settings.window_animation_speed) };
+            self.slide += (self.slide_target - self.slide).clamp(-step, step);
+            moving |= self.slide != self.slide_target;
+        }
         let full = self.full_target();
         if first {
             self.full = full;
@@ -1645,9 +1665,22 @@ impl Dock {
         let parts = CxParts { settings: &self.settings, theme: &self.theme, size: &self.size, lang: self.lang, now: chrono::Local::now(), card_radius, icons: &self.icons, pictures: &self.pictures };
         // A scrolling widget strip: tiles cut to its visible part (flyouts are not).
         self.widgets.tile_clip = self.strip_window(1).map(|(x, w)| ([x, pill[1] - 200.0, w, pill[3] + 400.0], self.fades(1)));
-        let mut wf = widgets::Frame { painter: &mut p, backdrop: None, tooltip: None, acts: Vec::new(), moving: false, wake: None };
+        let mut acts = Vec::new();
+        let shows_lyrics = self.shows_lyrics();
+        let inline = self.settings.lyrics_placement == "dock";
+        let lyric_wake = if shows_lyrics {
+            self.lyrics.step(&self.widgets.data, chrono::Utc::now().timestamp_millis(), dt, &mut acts)
+        } else {
+            self.lyrics = crate::lyrics::Lyrics::default();
+            None
+        };
+        let inline_lyric = if inline { self.lyrics.inline_line() } else { None };
+        if inline && self.lyrics.inline_moving() {
+            moving = true;
+        }
+        let mut wf = widgets::Frame { painter: &mut p, inline_lyric, backdrop: None, tooltip: None, acts, moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
-        let (mut acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
+        let (acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
         moving |= wmoving;
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
@@ -1677,8 +1710,7 @@ impl Dock {
             f.apply(&mut p.quads, &mut p.texts, s, vwin, screen);
         }
         let mut lyrics = None;
-        let lyric_wake = if self.shows_lyrics() {
-            let wake = self.lyrics.step(&self.widgets.data, chrono::Utc::now().timestamp_millis(), dt, &mut acts);
+        if shows_lyrics && !inline {
             // Menus, previews, and app names have priority over the caption on the same part of the screen.
             if self.menu.is_none() && self.preview.is_none() && self.widgets.flyout.is_none() && self.label < 0.02 && self.slide < 0.98 {
                 let edge = lucent_core::win32::dock::DockEdge::parse(&self.settings.position);
@@ -1698,11 +1730,7 @@ impl Dock {
                     }
                 }
             }
-            wake
-        } else {
-            self.lyrics = crate::lyrics::Lyrics::default();
-            None
-        };
+        }
         let over = (quads.len(), texts.len());
         quads.append(&mut p.quads);
         texts.append(&mut p.texts);
@@ -1770,10 +1798,12 @@ impl Dock {
         let k = if self.pressed(&Key::Start) { 0.94 } else { 1.0 };
         r = [r[0] + r[2] * (1.0 - k) / 2.0, r[1] + r[3] * (1.0 - k) / 2.0, r[2] * k, r[3] * k];
         // The widget cards' corners (concentric with the capsule), squarer while the button is small.
-        let radius = (widgets::card_radius(self.radius() + self.start_room(node.w) / 2.0, &self.size) * k).min(start_radius(r[2], r[3]));
+        let round = self.settings.start_button_round;
+        let most = if round { r[2].min(r[3]) / 2.0 } else { start_radius(r[2], r[3]) };
+        let radius = if round { most } else { (widgets::card_radius(self.radius() + self.start_room(node.w) / 2.0, &self.size) * k).min(most) };
         // The glass tile's rim is a picture: its corners follow in steps, one picture each.
         let glass = is_glass(t) && self.media.is_none();
-        let (rim, rim_radius) = rim_step(start_radius(r[2], r[3]) / r[2].min(r[3]).max(1.0));
+        let (rim, rim_radius) = rim_step(most / r[2].min(r[3]).max(1.0));
         let radius = if glass { rim_radius * r[2].min(r[3]) } else { radius };
         let hover = hovered == Some(&Key::Start);
         let base = if t.icon_theme {
@@ -2572,6 +2602,11 @@ impl Dock {
         }
         match button {
             Button::Right => {
+                if let Some(Key::Widget(k)) = press.key.as_ref().filter(|_| self.key_at(p) == press.key) {
+                    if self.widgets.takes_right_click(*k, p) {
+                        return None;
+                    }
+                }
                 self.open_menu(press.key, p, m, s);
                 None
             }
@@ -2604,6 +2639,9 @@ impl Dock {
         self.wdrag = None;
         self.adrag = None;
         self.sdrag = None;
+        self.sbar = None;
+        self.grab = None;
+        self.resize = None;
         let had = self.preview.is_some();
         self.close_preview();
         let flyout = self.widgets.close();
@@ -2675,7 +2713,12 @@ impl Dock {
                 let frame = self.widgets.items.get(*k).filter(|it| it.widget == "media-frame").map(|it| widgets::frame_file(&self.widgets.data, &it.instance).is_some());
                 (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame, self.settings.lock_widgets))
             }
-            (None, Some(Key::Start)) => (Target::Start, menu::start_entries(self.lang, self.settings.start_button_image_path.is_some() || self.settings.start_button_windows_logo)),
+            (None, Some(Key::Start)) => {
+                let mut e = menu::start_entries(self.lang, self.settings.start_button_image_path.is_some() || self.settings.start_button_windows_logo);
+                let at = e.iter().position(|x| x.action == menu::Action::Undo).unwrap_or(e.len());
+                e.splice(at..at, menu::shape_entries(self.lang, self.settings.start_button_round, self.settings.start_button_width, self.side()));
+                (Target::Start, e)
+            }
             _ => (Target::Dock, menu::dock_entries(self.lang)),
         };
         // Every bar menu but an app's (widget, Start, empty bar): the four edges, before Settings.
@@ -2839,6 +2882,17 @@ impl Dock {
                     return None;
                 }
                 self.settings.position = edge.into();
+                Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))))
+            }
+            (Action::StartSquare | Action::StartCircle | Action::StartOval, _) => {
+                let s = &mut self.settings;
+                let was_round = std::mem::replace(&mut s.start_button_round, action != Action::StartSquare);
+                s.start_button_width = match action {
+                    Action::StartOval => s.start_button_width.max(1.75),
+                    // Already square: the width the user gave it stays.
+                    Action::StartSquare if !was_round => s.start_button_width,
+                    _ => 1.0,
+                };
                 Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))))
             }
             (Action::LockWidgets, _) => {
@@ -3370,6 +3424,29 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_can_appear_under_the_song_title_without_a_separate_capsule() {
+        let mut d = dock(Lang::En);
+        d.settings.show_lyrics = true;
+        d.settings.lyrics_placement = "dock".into();
+        d.settings.lyrics_outline = false;
+        d.set_layout(vec![Item { instance: "media".into(), widget: "media".into(), span: Span::Two }]);
+        d.widgets.data.apply("media:state", serde_json::json!({"available":true,"title":"Track","artist":"Artist","status":"Paused","positionMs":0}));
+        let key = crate::widgets::act::lyrics_key("Artist", "Track");
+        d.widgets.data.apply("lyrics", serde_json::json!({"key":key,"lines":[[0,"A lyric"]]}));
+
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(frame.lyrics.is_none());
+        let title = frame.texts.iter().find(|t| t.text == "Track").unwrap();
+        let lyric = frame.texts.iter().find(|t| t.text == "A lyric").unwrap();
+        assert!(lyric.y > title.y && lyric.y < frame.pill[1] + frame.pill[3]);
+
+        d.settings.lyrics_placement = "outside".into();
+        let outside = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(outside.lyrics.is_some());
+        assert!(outside.texts.iter().any(|t| t.text == "A lyric" && t.y < outside.pill[1]));
+    }
+
+    #[test]
     fn the_tray_tooltip_renders_above_a_compact_flyout() {
         let mut d = dock(Lang::En);
         d.set_layout(vec![Item { instance: "tray".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
@@ -3474,6 +3551,66 @@ mod tests {
         let before = d.target_pill();
         d.frame(1.0 / 60.0, &mut Fixed, 1.0);
         assert!(before[2] > 4.0 && before == d.target_pill(), "{before:?} vs {:?}", d.target_pill());
+    }
+
+    #[test]
+    fn dismiss_lets_go_of_everything_that_holds_the_bar() {
+        let mut d = dock(Lang::En);
+        d.toggle_start();
+        d.sbar = Some((0, 0.0));
+        d.preview_press = Some(PreviewPress::Window(0, false));
+        assert!(d.holds());
+        d.dismiss();
+        for _ in 0..240 {
+            d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        }
+        assert!(!d.holds());
+    }
+
+    #[test]
+    fn the_start_menu_picks_a_circle_an_oval_or_the_square() {
+        let mut d = dock(Lang::En);
+        let mut pick = |a: Action| {
+            let start = d.rect_of(&Key::Start, layout::start_tile(&d.size));
+            click(&mut d, Button::Right, (start[0] + 5.0, start[1] + 5.0));
+            let m = d.menu.clone().expect("start menu");
+            let row = m.rows[m.entries.iter().position(|e| e.action == a).expect("entry")];
+            assert!(matches!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Apply(_))));
+            let checked: Vec<_> = menu::shape_entries(Lang::En, d.settings.start_button_round, d.settings.start_button_width, false).iter().filter(|e| e.icon == '\u{E73E}').map(|e| e.action).collect();
+            assert_eq!(checked, [a]);
+            (d.settings.start_button_round, d.settings.start_button_width)
+        };
+        assert_eq!(pick(Action::StartOval), (true, 1.75));
+        assert_eq!(pick(Action::StartCircle), (true, 1.0));
+        assert_eq!(pick(Action::StartSquare), (false, 1.0));
+    }
+
+    #[test]
+    fn reveal_reverses_at_the_current_position_and_uses_the_selected_speed() {
+        for style in ["slide", "scale", "fade"] {
+            let mut d = dock(Lang::En);
+            d.settings.auto_hide_style = style.into();
+            d.settings.window_animation_speed = "smooth".into();
+            d.set_hidden(true);
+            d.frame(0.06, &mut Fixed, 1.0);
+            let leaving = (d.pill(), d.opacity());
+            d.set_hidden(false);
+            assert_eq!(leaving, (d.pill(), d.opacity()));
+            d.frame(0.06, &mut Fixed, 1.0);
+            assert_eq!(d.slide, 0.0);
+
+            if !crate::motion::reduced() {
+                let mut progress = Vec::new();
+                for speed in ["fast", "normal", "smooth"] {
+                    d.settings.window_animation_speed = speed.into();
+                    d.hide_now();
+                    d.set_hidden(false);
+                    d.frame(0.08, &mut Fixed, 1.0);
+                    progress.push(d.slide);
+                }
+                assert!(progress[0] < progress[1] && progress[1] < progress[2]);
+            }
+        }
     }
 
     #[test]

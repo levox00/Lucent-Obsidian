@@ -708,7 +708,6 @@ fn build() -> Table {
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
-    b.row(K("settings.dwellReveal"), None, toggle!(fullscreen_dwell_reveal)).show = |s| s.hide_on_fullscreen && !(s.keep_other_screens && s.dock_all_monitors);
     b.row(
         K("settings.windowOverlap"),
         Some("settings.windowOverlapHint"),
@@ -745,6 +744,7 @@ fn build() -> Table {
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
     b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
     b.row(K("settings.hideExpandedApps"), Some("settings.hideExpandedAppsHint"), toggle!(hide_on_fullscreen));
+    b.row(K("settings.dwellReveal"), Some("settings.dwellRevealHint"), toggle!(fullscreen_dwell_reveal)).show = |s| s.hide_on_fullscreen && !(s.keep_other_screens && s.dock_all_monitors);
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
     b.row(K("settings.macosWindowAnimation"), Some("settings.macosWindowAnimationHint"), toggle!(macos_window_animation));
     b.row(
@@ -755,10 +755,10 @@ fn build() -> Table {
     .show = |s| s.macos_window_animation;
     b.row(
         K("settings.animSpeed"),
-        Some("settings.animSpeedHint"),
+        Some("settings.dockAnimSpeedHint"),
         seg(&["fast", "normal", "smooth"], |s| s.window_animation_speed.clone(), |s, v| s.window_animation_speed = v.into(), |l, v| dk(l, &format!("anim.speed.{v}"), v)),
     )
-    .show = |s| s.macos_window_animation;
+    .show = |s| s.macos_window_animation || s.auto_hide_dock || s.desktop_only || s.hide_on_fullscreen;
 
     b.sec(K("settings.taskbar"), Some("settings.taskbarDesc"));
     b.row(K("settings.appPreviewControls"), Some("settings.appPreviewControlsHint"), toggle!(app_preview_controls));
@@ -815,6 +815,8 @@ fn build() -> Table {
         }),
     );
     b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
+    b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).show = |s| s.alt_tab;
+    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
 
     // ------------------------------------------------ Appearance
@@ -892,6 +894,14 @@ fn build() -> Table {
     b.row(K("settings.musicBulge"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
     b.row(K("sysmenu.ambiance"), Some("settings.ambianceHintUi"), toggle!(music_ambiance));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
+    b.row(
+        K("settings.lyricsPlacement"),
+        None,
+        seg(&["dock", "outside"], |s| s.lyrics_placement.clone(), |s, v| s.lyrics_placement = v.into(), |l, v| {
+            tr(l, if v == "dock" { "settings.lyricsInDock" } else { "settings.lyricsOutside" }).into()
+        }),
+    )
+    .show = |s| s.show_lyrics;
     b.row(K("settings.lyricsOutline"), None, toggle!(lyrics_outline)).show = |s| s.show_lyrics;
     b.row(
         K("settings.lyricsOutlineThickness"),

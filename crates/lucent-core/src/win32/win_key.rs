@@ -29,6 +29,9 @@
 //! open the keys that drive it. Lucent must answer (`alt_ack`, from its UI loop) within `ALT_WAIT`, else the helper gives
 //! this Alt+Tab, and the next ones until Lucent answers again, to Windows. Windows keeps it over a fullscreen game, with
 //! a screen reader running, over an elevated window (the hook is not called there) and once its own switcher is open.
+//!
+//! **Administrator apps** (`adminKeys`): the same helper, started elevated by `admin_keys`, is called over them too. It
+//! brings the dock forward itself (`let_dock_forward`): the dock's own input is dropped there.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -149,7 +152,7 @@ impl Alt {
         }
         // Its release was missed (an elevated window came to the front): never hold the keyboard.
         if !e.alt {
-            return (Alt::Idle, None, false);
+            return (Alt::Idle, (self == Alt::Ours).then_some(AltKey::Cancel), false);
         }
         match self {
             Alt::Windows => (self, None, false),
@@ -190,6 +193,8 @@ const ALT_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// What the helper hooks (`KEYS`).
 const KEYS_WIN: u32 = 1;
 const KEYS_ALT: u32 = 2;
+/// Start the helper as administrator when `admin_keys` is set up.
+const KEYS_ADMIN: u32 = 4;
 /// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
 /// sometimes a few hundred ms late.
 const REHOOK_DELAYS: [u64; 2] = [150, 600];
@@ -223,6 +228,10 @@ static TARGET_THREAD: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN: AtomicU32 = AtomicU32::new(0);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
 static DOCK: AtomicIsize = AtomicIsize::new(0);
+/// Helper: the dock's process, and that this copy runs as administrator (it must not write files: the user's folders are
+/// not safe for it).
+static DOCK_PID: AtomicU32 = AtomicU32::new(0);
+static ADMIN: AtomicBool = AtomicBool::new(false);
 /// `KEYS_*` the helper was started for.
 static KEYS: AtomicU32 = AtomicU32::new(0);
 /// Helper, hook thread only: `Alt`, the answer timer (0: none), and that Lucent stopped answering.
@@ -257,6 +266,9 @@ pub fn set_alt_handler(handler: impl Fn(AltKey) + Send + Sync + 'static) {
 
 /// The UI loop got the Alt+Tab key: it is alive.
 pub fn alt_ack() {
+    if super::admin_keys::ack() {
+        return;
+    }
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(HELPER_THREAD.load(Ordering::SeqCst), WM_ALT_ACK, WPARAM(0), LPARAM(0));
     }
@@ -265,9 +277,10 @@ pub fn alt_ack() {
 /// Start the helper process for the lone Win key and / or Alt+Tab, or stop it (neither, or no dock). Idempotent, and
 /// restarted when the dock window or the keys changed; the helper is killed by the thread that started it, and exits on
 /// its own when Lucent does.
-pub fn set_enabled(dock: Option<HWND>, win: bool, alt_tab: bool) {
+pub fn set_enabled(dock: Option<HWND>, win: bool, alt_tab: bool, admin: bool) {
     let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 };
     let dock = dock.filter(|_| keys != 0);
+    let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
         if DOCK.load(Ordering::SeqCst) != d.0 as isize || KEYS.load(Ordering::SeqCst) != keys {
             start_or_stop(None);
@@ -303,14 +316,18 @@ fn start_or_stop(dock: Option<HWND>) {
         if HOOK_THREAD.compare_exchange(HOOK_STARTING, tid, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return; // turned off before it started
         }
-        let helper = std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .args([WINKEY_FLAG.to_string(), tid.to_string(), DOCK.load(Ordering::SeqCst).to_string(), std::process::id().to_string(), KEYS.load(Ordering::SeqCst).to_string()])
-                .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
-                .spawn()
-        });
+        let keys = KEYS.load(Ordering::SeqCst);
+        let args = [tid as i64, DOCK.load(Ordering::SeqCst) as i64, std::process::id() as i64, keys as i64];
+        // The administrator copy, else the normal helper (it only misses the keys pressed over administrator apps).
+        let admin = if keys & KEYS_ADMIN != 0 { super::admin_keys::start(args) } else { None };
+        let helper = match &admin {
+            Some(_) => Ok(None),
+            None => std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe).arg(WINKEY_FLAG).args(args.map(|a| a.to_string())).creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0).spawn().map(Some)
+            }),
+        };
         match helper {
-            Ok(mut helper) => {
+            Ok(helper) => {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if msg.message == WM_OPEN_SEARCH {
                         let _ = std::thread::Builder::new().name("lucent-winkey-open".into()).spawn(open_search);
@@ -327,8 +344,11 @@ fn start_or_stop(dock: Option<HWND>) {
                     DispatchMessageW(&msg);
                 }
                 // Windows drops the helper's hook with its process: Start is back at once.
-                let _ = helper.kill();
-                let _ = helper.wait();
+                drop(admin);
+                if let Some(mut helper) = helper {
+                    let _ = helper.kill();
+                    let _ = helper.wait();
+                }
             }
             Err(err) => eprintln!("[lucent] could not start the Windows key helper: {err}"),
         }
@@ -345,7 +365,7 @@ pub fn run_helper(args: &[String]) {
     use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_TIMER, WM_USER,
     };
     let num = |i: usize| args.get(i).and_then(|a| a.parse::<i64>().ok());
@@ -364,6 +384,18 @@ pub fn run_helper(args: &[String]) {
         TARGET_THREAD.store(target as u32, Ordering::SeqCst);
         DOCK.store(dock as isize, Ordering::SeqCst);
         KEYS.store(num(3).unwrap_or(KEYS_WIN as i64) as u32, Ordering::SeqCst);
+        DOCK_PID.store(pid as u32, Ordering::SeqCst);
+        // Started by the administrator task: only the dock that waits for it may use it.
+        if let Some(protocol) = num(4) {
+            let hook = GetCurrentThreadId();
+            let ack = move || {
+                let _ = PostThreadMessageW(hook, WM_ALT_ACK, WPARAM(0), LPARAM(0));
+            };
+            if !super::admin_keys::attach(pid as u32, protocol, ack) {
+                return;
+            }
+            ADMIN.store(true, Ordering::SeqCst);
+        }
         // Out of context: posted to this thread's queue, Lucent's own windows included.
         let events = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
         let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -412,7 +444,9 @@ fn stop_alt_timer() -> bool {
 fn give_back_alt_tab() {
     const VK_TAB: u16 = 0x09;
     const VK_MENU: u16 = 0x12;
-    super::exit_log("the dock did not answer Alt+Tab: handed back to Windows");
+    if !ADMIN.load(Ordering::SeqCst) {
+        super::exit_log("the dock did not answer Alt+Tab: handed back to Windows");
+    }
     ALT_DEAD.store(true, Ordering::SeqCst);
     let tab = [(VK_TAB, 0, false, false), (VK_TAB, 0, true, false)];
     if held(VK_MENU) {
@@ -465,7 +499,15 @@ fn alt_tab(vk: u32, pressed: bool, alt: bool) -> bool {
     }
     let code = ALT_KEYS.iter().position(|k| *k == key).unwrap_or(0);
     unsafe {
-        let _ = PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_ALT, WPARAM(code), LPARAM(GetCurrentThreadId() as isize));
+        let hook = GetCurrentThreadId() as isize;
+        if key == AltKey::Commit && ADMIN.load(Ordering::SeqCst) {
+            let _ = std::thread::Builder::new().name("lucent-keys-front".into()).spawn(move || {
+                let_dock_forward(false);
+                let _ = PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_ALT, WPARAM(code), LPARAM(hook));
+            });
+            return swallow;
+        }
+        let _ = PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_ALT, WPARAM(code), LPARAM(hook));
         if state == Alt::Idle && next == Alt::Ours {
             stop_alt_timer();
             ALT_TIMER.store(SetTimer(None, 0, ALT_WAIT.as_millis() as u32, None), Ordering::SeqCst);
@@ -497,7 +539,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         WIN_DOWN.store(next.down, Ordering::SeqCst);
         WIN_CHORD.store(next.chord, Ordering::SeqCst);
         #[cfg(debug_assertions)]
-        if is_win || verdict != Verdict::Pass {
+        if (is_win || verdict != Verdict::Pass) && !ADMIN.load(Ordering::SeqCst) {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("lucent-winkey-probe.log")) {
                 let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
@@ -513,12 +555,36 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             Verdict::Toggle => {
                 // Never block here: a posted message to the dock process, which does the work on a short thread.
                 let tid = TARGET_THREAD.load(Ordering::SeqCst);
-                let _ = unsafe { PostThreadMessageW(tid, WM_OPEN_SEARCH, WPARAM(0), LPARAM(0)) };
+                let open = move || {
+                    let _ = unsafe { PostThreadMessageW(tid, WM_OPEN_SEARCH, WPARAM(0), LPARAM(0)) };
+                };
+                if ADMIN.load(Ordering::SeqCst) {
+                    let _ = std::thread::Builder::new().name("lucent-keys-front".into()).spawn(move || {
+                        let_dock_forward(true);
+                        open();
+                    });
+                } else {
+                    open();
+                }
                 return LRESULT(1);
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// Administrator helper: give the dock the right to set the foreground window, and for the Start menu put the dock there.
+/// The key being handled must reach Windows first: any later input takes the right back.
+fn let_dock_forward(front: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SetForegroundWindow};
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    may_take_foreground();
+    unsafe {
+        if front {
+            let _ = SetForegroundWindow(HWND(DOCK.load(Ordering::SeqCst) as *mut core::ffi::c_void));
+        }
+        let _ = AllowSetForegroundWindow(DOCK_PID.load(Ordering::SeqCst));
+    }
 }
 
 /// Not while Windows' own Start is open (the press closes it), and only when our replayed Win press can reach the
@@ -553,24 +619,32 @@ pub fn open_native_start() {
     send(&[(VK_LWIN as u16, 0, false, true), (VK_LWIN as u16, 0, true, true)]);
 }
 
-fn foreground_accepts_input() -> bool {
+unsafe fn elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::OpenProcessToken;
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    let mut info = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    let ok = unsafe { GetTokenInformation(token, TokenElevation, Some(&mut info as *mut _ as _), size_of::<TOKEN_ELEVATION>() as u32, &mut len) };
+    let _ = unsafe { CloseHandle(token) };
+    ok.ok().map(|_| info.TokenIsElevated != 0)
+}
+
+/// This process runs as administrator.
+pub fn elevated_self() -> bool {
+    unsafe { elevated(windows::Win32::System::Threading::GetCurrentProcess()) == Some(true) }
+}
+
+fn foreground_accepts_input() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    unsafe fn elevated(process: HANDLE) -> Option<bool> {
-        let mut token = HANDLE::default();
-        unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
-        let mut info = TOKEN_ELEVATION::default();
-        let mut len = 0u32;
-        let ok = unsafe { GetTokenInformation(token, TokenElevation, Some(&mut info as *mut _ as _), size_of::<TOKEN_ELEVATION>() as u32, &mut len) };
-        let _ = unsafe { CloseHandle(token) };
-        ok.ok().map(|_| info.TokenIsElevated != 0)
+    if elevated_self() {
+        return true;
     }
     unsafe {
-        if elevated(GetCurrentProcess()) == Some(true) {
-            return true;
-        }
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
             return true; // desktop / Start transition: nothing above us
@@ -705,8 +779,8 @@ mod tests {
         // Escape closes it: releasing Alt then switches nothing, and another Tab opens it again.
         assert_eq!(alt(&[(TAB, true, true, false, false), (0x1B, true, true, false, false), (TAB, true, true, false, false)]), [(fwd, true), (Some(AltKey::Cancel), true), (fwd, true)]);
         assert_eq!(alt(&[(TAB, true, true, false, false), (0x1B, true, true, false, false), ALT_UP])[2], (None, false));
-        // A missed Alt release never holds the keyboard; Tab alone, Ctrl+Alt+Tab and AltGr+Tab are Windows'.
-        assert_eq!(alt(&[(TAB, true, true, false, false), (A, true, false, false, false), (A, true, true, false, false)])[1..], [(None, false), (None, false)]);
+        // A missed Alt release never holds the keyboard and closes the card; Tab alone, Ctrl+Alt+Tab and AltGr+Tab are Windows'.
+        assert_eq!(alt(&[(TAB, true, true, false, false), (A, true, false, false, false), (A, true, true, false, false)])[1..], [(Some(AltKey::Cancel), false), (None, false)]);
         assert_eq!(alt(&[(TAB, true, false, false, false), (TAB, true, true, false, true)]), [(None, false), (None, false)]);
     }
 

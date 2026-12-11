@@ -2,7 +2,8 @@
 //!
 //! Hidden icons: a chevron tile; its card is a grid of notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
-//! hover = the app's name. Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
+//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
@@ -42,6 +43,37 @@ struct Tray {
     menu: Option<String>,
     /// Apps just quit: hidden from the grid until the list drops them (5 s at most), so the next one can be quit at once.
     quitting: Vec<(String, std::time::Instant)>,
+    /// Some icon is kept on the bar.
+    pinned: bool,
+    /// Those that open their app's own menu, as drawn.
+    own_menu: Vec<[f32; 4]>,
+    /// The last click on a kept icon, for double clicks.
+    clicked: Option<(String, std::time::Instant)>,
+}
+
+/// `C:\…\UniKeyNT.exe` -> `unikeynt`, as `tray_pinned` stores it.
+fn pin_name(icon: &Value) -> String {
+    let exe = text(icon, "exe").to_lowercase();
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or_default();
+    file.strip_suffix(".exe").unwrap_or(file).to_string()
+}
+
+/// The kept icons of running apps, in the order they were kept.
+fn kept<'a>(cx: &Cx<'a>) -> Vec<&'a Value> {
+    let all = cx.data.get("tray").as_array().map_or(&[][..], Vec::as_slice);
+    cx.settings.tray_pinned.iter().filter_map(|n| all.iter().find(|i| !flag(i, "isSelf") && pin_name(i) == *n)).collect()
+}
+
+/// What the app shows now, else the picture of the last listing.
+fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {
+    let live = ui.cx.data.get(&format!("tray:icon:{}", text(icon, "exe").to_lowercase()));
+    match live.as_str().or_else(|| icon.get("iconPng").and_then(Value::as_str)) {
+        Some(png) => ui.app_icon(png, r),
+        None => {
+            let muted = ui.t().muted;
+            ui.glyph(glyph::LAYERS, r[2] * 0.68, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, muted)
+        }
+    }
 }
 
 fn drives(cx: &Cx) -> Vec<Value> {
@@ -100,12 +132,48 @@ fn eject_status(ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
     18.0
 }
 
+/// Size of a kept icon and its slot.
+fn pin_size(size: &Size) -> (f32, f32) {
+    let icon = (size.icon * 0.72).round();
+    (icon, icon + 8.0)
+}
+
 impl DockWidget for Tray {
-    fn width(&mut self, _cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
-        chevron_width(size)
+    fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
+        self.pinned = !cx.settings.tray_pinned.is_empty();
+        chevron_width(size) + kept(cx).len() as f32 * pin_size(size).1
     }
 
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
+        let cx = ui.cx;
+        let (icon_w, slot) = pin_size(cx.size);
+        let chevron = chevron_width(cx.size).min(r[2]);
+        // A left / right bar only has room for the chevron: the kept icons stay in the card.
+        let fit = ((r[2] - chevron + 0.5) / slot).max(0.0) as usize;
+        self.own_menu.clear();
+        for (i, icon) in kept(cx).into_iter().take(fit).enumerate() {
+            let b = [ui.at(r, i as f32 * slot, slot), r[1], slot, r[3]];
+            if ui.hovered(b) {
+                ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(cx.card_radius.min(8.0)));
+            }
+            draw_icon(ui, icon, [b[0] + (slot - icon_w) / 2.0, r[1] + (r[3] - icon_w) / 2.0, icon_w, icon_w]);
+            let id = text(icon, "id").to_string();
+            if flag(icon, "hasMenu") {
+                self.own_menu.push(b);
+                if ui.clicked_with(b, Button::Right) {
+                    ui.act(Act::Tray(id.clone(), Action::Menu));
+                }
+            }
+            if ui.clicked(b) {
+                let double = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+                let again = flag(icon, "hasMenu") && self.clicked.take().is_some_and(|(c, at)| c == id && at.elapsed() < double);
+                if !again {
+                    self.clicked = Some((id.clone(), std::time::Instant::now()));
+                }
+                ui.act(Act::Tray(id, if again { Action::DoubleClick } else { Action::Click }));
+            }
+        }
+        let r = [ui.at(r, r[2] - chevron, chevron), r[1], chevron, r[3]];
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
@@ -150,10 +218,7 @@ impl DockWidget for Tray {
             }
             let icon_size = CELL - 2.0 * ICON_INSET;
             let inner = [b[0] + ICON_INSET, b[1] + ICON_INSET, icon_size, icon_size];
-            match icon.get("iconPng").and_then(Value::as_str) {
-                Some(png) => ui.app_icon(png, inner),
-                None => ui.glyph(glyph::LAYERS, icon_size * 0.68, b[0] + CELL / 2.0, b[1] + CELL / 2.0, muted_c),
-            }
+            draw_icon(ui, icon, inner);
             if hovered {
                 let name = text(icon, "name");
                 if !name.is_empty() {
@@ -179,7 +244,18 @@ impl DockWidget for Tray {
                 y += 6.0;
                 ui.label(text(icon, "name"), cx.size.small, 600, r[0] + 4.0, r[2] - 8.0, y + 10.0, Align::Start, text_c);
                 y += 22.0;
-                for (action, key, g, danger) in [(Action::Open, "tray.open", glyph::OPEN, false), (Action::Settings, "tray.settings", glyph::SETTINGS, false), (Action::Quit, "tray.quit", glyph::POWER, true)] {
+                let pin = pin_name(icon);
+                let on = cx.settings.tray_pinned.contains(&pin);
+                let b = [r[0], y, r[2], 30.0];
+                if ui.row(b) {
+                    ui.act(Act::TrayPin(pin, !on));
+                    self.menu = None;
+                }
+                ui.glyph(if on { glyph::UNPIN } else { glyph::PIN }, 13.0, ui.at(b, 10.0, 14.0) + 7.0, y + 15.0, with_alpha(text_c, 0.8));
+                ui.label(cx.t(if on { "tray.unpin" } else { "tray.pin" }), cx.size.small, 500, ui.at(b, 32.0, b[2] - 40.0), b[2] - 40.0, y + 15.0, Align::Start, text_c);
+                y += 30.0;
+                let own = flag(icon, "hasMenu").then_some((Action::Menu, "tray.appMenu", glyph::LIST, false));
+                for (action, key, g, danger) in own.into_iter().chain([(Action::Open, "tray.open", glyph::OPEN, false), (Action::Settings, "tray.settings", glyph::SETTINGS, false), (Action::Quit, "tray.quit", glyph::POWER, true)]) {
                     let b = [r[0], y, r[2], 30.0];
                     let c = if danger { RED } else { text_c };
                     if ui.row(b) {
@@ -212,7 +288,15 @@ impl DockWidget for Tray {
     }
 
     fn needs(&self, open: bool) -> Vec<Need> {
-        if open { vec![Need::Tray, Need::Usb] } else { Vec::new() }
+        match (open, self.pinned) {
+            (true, _) => vec![Need::Tray, Need::Usb],
+            (false, true) => vec![Need::TrayPinned],
+            _ => Vec::new(),
+        }
+    }
+
+    fn takes_right_click(&self, p: (f32, f32)) -> bool {
+        self.own_menu.iter().any(|r| super::ui::inside(*r, p))
     }
 }
 

@@ -532,12 +532,15 @@ struct Bar {
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
+    hide_when_settled: bool,
     /// Shown over a fullscreen app for the Lucent menu (Windows key); hidden again once nothing holds it.
     peek: bool,
     /// Live DWM thumbnails registered for its preview card.
     thumbs: Vec<(i64, [f32; 4])>,
     /// A hover delay ends then: draw again.
     wake_at: Option<Instant>,
+    /// When the bar was made: live glass that has no picture soon after falls back to the theme surface.
+    made: Instant,
     /// Where the window sits (work area or whole monitor): a flyout grows the window inside it.
     base: RECT,
     /// WS_EX_NOACTIVATE is off for a keyboard flyout.
@@ -551,6 +554,9 @@ struct Bar {
     /// Theme whose stone is in the Start picture's texture (None: the user's picture, or none).
     stone: Option<String>,
 }
+
+/// How long a live-glass bar waits for its first picture of the desktop.
+const FIRST_PICTURE_WAIT: Duration = Duration::from_millis(1500);
 
 impl Drop for Bar {
     fn drop(&mut self) {
@@ -916,10 +922,16 @@ impl Bar {
             self.layout(base);
         }
         self.sync_hit(index, watch);
+        if self.hide_when_settled && self.dock.hide_settled() {
+            self.hide_when_settled = false;
+            self.hide();
+            return true;
+        }
         if self.peek && !self.dock.holds() {
             // The menu opened over a fullscreen app closed: back behind it.
             self.peek = false;
             if self.full {
+                self.dock.hide_now();
                 self.hide();
                 return true;
             }
@@ -1070,12 +1082,36 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.glass_refraction = from.glass_refraction;
     to.start_button_width = from.start_button_width;
     to.start_button_windows_logo = from.start_button_windows_logo;
+    to.start_button_round = from.start_button_round;
     to.start_slot = from.start_slot;
     to.apps_max = from.apps_max;
     to.apps_scope = from.apps_scope.clone();
     to.position = from.position.clone();
     to.size = from.size.clone();
     to.dock_offset = from.dock_offset;
+}
+
+/// « All bars »: a screen's own look takes the settings that just changed and keeps its other ones.
+fn follow_look(own: &mut Settings, old: &Settings, new: &Settings) {
+    use serde_json::{Value, to_value};
+    let (Ok(Value::Object(mut mine)), Ok(Value::Object(old)), Ok(Value::Object(new))) = (to_value(&*own), to_value(old), to_value(new)) else { return };
+    mine.extend(new.into_iter().filter(|(k, v)| old.get(k) != Some(v)));
+    if let Ok(s) = serde_json::from_value(Value::Object(mine)) {
+        *own = s;
+    }
+}
+
+/// « All bars »: a screen's own widgets take what was just added, removed or resized and keep their own order.
+fn follow_layout(own: &mut Vec<widgets::Item>, old: &[widgets::Item], new: &[widgets::Item]) {
+    let find = |l: &[widgets::Item], id: &str| l.iter().find(|it| it.instance == id).cloned();
+    own.retain(|o| find(old, &o.instance).is_none() || find(new, &o.instance).is_some());
+    for it in new.iter().filter(|it| find(old, &it.instance).as_ref() != Some(*it)) {
+        match own.iter_mut().find(|o| o.instance == it.instance) {
+            Some(o) => *o = it.clone(),
+            None if find(old, &it.instance).is_none() => own.push(it.clone()),
+            None => {}
+        }
+    }
 }
 
 /// A bar's body: the shared one, unless its own look asks for a flat one (live glass needs the shared capture).
@@ -1129,9 +1165,10 @@ impl App {
             self.set_start_list(snap.start_list);
         }
         if snap.layout != self.layout {
+            self.edit_bar = 0;
             self.apply_layout(&snap.layout);
         }
-        self.apply_settings(event_loop, snap.settings, true);
+        self.apply_for(event_loop, 0, snap.settings);
         self.undoing = false;
     }
 
@@ -1289,13 +1326,14 @@ impl App {
     /// Settings changed for bar `n` (0 = all bars): that screen keeps its own look, everything else is the app's.
     fn apply_for(&mut self, event_loop: &ActiveEventLoop, n: usize, s: Settings) {
         let s = match n {
-            0 => s,
+            0 => {
+                self.all_looks_follow(&s);
+                s
+            }
             n => {
                 if let Some(name) = self.bars.get(n - 1).and_then(|b| b.monitor.name()) {
                     self.screen_settings.insert(name, s.clone());
-                    if let Ok(j) = serde_json::to_string(&self.screen_settings) {
-                        let _ = self.host.db().kv_set("screen_settings", &j);
-                    }
+                    self.save_screen_settings();
                 }
                 let mut g = s;
                 copy_look(&mut g, &self.settings);
@@ -1303,6 +1341,23 @@ impl App {
             }
         };
         self.apply_settings(event_loop, s, true);
+    }
+
+    fn save_screen_settings(&self) {
+        if let Ok(j) = serde_json::to_string(&self.screen_settings) {
+            let _ = self.host.db().kv_set("screen_settings", &j);
+        }
+    }
+
+    /// Before `new` replaces the shared settings: the screens with their own look take what changes.
+    fn all_looks_follow(&mut self, new: &Settings) {
+        if !self.settings.bars_per_screen || self.screen_settings.is_empty() {
+            return;
+        }
+        for own in self.screen_settings.values_mut() {
+            follow_look(own, &self.settings, new);
+        }
+        self.save_screen_settings();
     }
 
     /// The settings of the bar on `monitor`: the app's, with that screen's own look when bars differ per screen.
@@ -1429,9 +1484,11 @@ impl App {
             shown: false,
             full: false,
             auto_hidden: false,
+            hide_when_settled: false,
             peek: false,
             thumbs: Vec::new(),
             wake_at: None,
+            made: Instant::now(),
             base,
             focused: false,
             accepts_files: false,
@@ -1498,7 +1555,7 @@ impl App {
     /// The keyboard helper for the keys Lucent takes over: the lone Win key (it gives the primary dock the keyboard) and
     /// Alt+Tab.
     fn sync_keys(&self) {
-        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, self.settings.alt_tab);
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, self.settings.alt_tab, self.settings.admin_keys);
     }
 
     /// Hidden, ready for the next Alt+Tab (a window and its renderer take too long to build on the key press).
@@ -1554,7 +1611,7 @@ impl App {
         if matches!(event, WindowEvent::RedrawRequested) {
             return self.draw_switcher();
         }
-        let pick = s.window_event(event);
+        let pick = s.window_event(event, self.settings.alt_tab_hover);
         self.switch_to(pick);
     }
 
@@ -1597,10 +1654,13 @@ impl App {
             // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a
             // fullscreen app shows over it until the menu closes (`peek`).
             bar.auto_hidden = false;
+            bar.hide_when_settled = false;
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
             bar.show();
             bar.sync_hit(0, &self.watch);
+            // Else it still believes the bar slid away, and never hides it again.
+            self.watch.update(0, |d| d.revealed = true);
             bar.redraw();
             return;
         }
@@ -1679,7 +1739,7 @@ impl App {
         if self.settings_save.is_some() {
             self.save_settings();
         }
-        win_key::set_enabled(None, false, false);
+        win_key::set_enabled(None, false, false, false);
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
@@ -1869,14 +1929,28 @@ impl App {
 
     fn on_watch(&mut self, event: watch::Event, event_loop: &ActiveEventLoop) {
         match event {
-            watch::Event::Fullscreen(i, full) => {
+            watch::Event::Fullscreen(i, state) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
+                let full = matches!(state, watch::Fullscreen::Hidden | watch::Fullscreen::Rehide);
                 bar.full = full;
-                if full {
-                    bar.dock.dismiss();
-                    bar.hide();
-                } else if !bar.auto_hidden {
-                    bar.show();
+                match state {
+                    watch::Fullscreen::Hidden => {
+                        bar.hide_when_settled = false;
+                        bar.peek = false;
+                        bar.dock.hide_now();
+                        bar.hide();
+                    }
+                    watch::Fullscreen::Rehide => {
+                        bar.hide_when_settled = true;
+                        bar.dock.set_hidden(true);
+                        bar.redraw();
+                    }
+                    watch::Fullscreen::Clear | watch::Fullscreen::Peek if !bar.auto_hidden => {
+                        bar.hide_when_settled = false;
+                        bar.dock.set_hidden(false);
+                        bar.show();
+                    }
+                    _ => {}
                 }
                 // The title-bar genie is refused behind a fullscreen app.
                 set_overlays_hidden(self.bars.iter().any(|b| b.full));
@@ -1896,16 +1970,28 @@ impl App {
                     AutoHideEffect::StartHide => bar.dock.set_hidden(true),
                     AutoHideEffect::FinishHide => {
                         bar.auto_hidden = true;
-                        bar.hide();
+                        if !bar.full && !bar.dock.hide_settled() {
+                            bar.hide_when_settled = true;
+                        } else {
+                            bar.hide();
+                        }
                     }
                     AutoHideEffect::Reveal => {
                         bar.auto_hidden = false;
-                        bar.dock.set_hidden(false);
                         if !bar.full {
+                            bar.hide_when_settled = false;
+                            bar.dock.set_hidden(false);
                             bar.show();
                         }
                     }
                 }
+                bar.redraw();
+            }
+            watch::Event::ReleaseHolds(i) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                lucent_core::win32::exit_log(&format!("lucent-obsidian: dock {i} was held open, released"));
+                bar.dock.dismiss();
+                bar.sync_hit(i, &self.watch);
                 bar.redraw();
             }
             watch::Event::Monitors => {
@@ -1915,6 +2001,16 @@ impl App {
                 }
             }
             watch::Event::Tick => {
+                // The screen cannot be captured (rotated, another GPU, refused by the driver): a dock that waited for its
+                // first picture never came up, and the taskbar stayed. A picture that comes later takes over (`on_frame`).
+                for bar in self.bars.iter_mut().filter(|b| b.frame_size == (0, 0) && b.made.elapsed() > FIRST_PICTURE_WAIT) {
+                    lucent_core::win32::exit_log(&format!("lucent-obsidian: {} shown without live glass ({})", bar.label, graphics::status()));
+                    bar.upload_flat();
+                    if bar.visible() {
+                        bar.show();
+                    }
+                    bar.force();
+                }
                 if let Some(t) = &self.taskbar {
                     t.enforce();
                 }
@@ -1985,7 +2081,7 @@ impl App {
 
     /// The docks, auto-hide and fullscreen rules for the watcher.
     fn sync_watch(&self) {
-        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)) }).collect();
+        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)) }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens && s.dock_all_monitors;
@@ -2708,15 +2804,31 @@ impl App {
                 if !new.auto_hide_dock && !new.desktop_only {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
                         bar.auto_hidden = false;
-                        bar.dock.set_hidden(false);
                         if !bar.full {
+                            bar.hide_when_settled = false;
+                            bar.dock.set_hidden(false);
                             bar.show();
                         }
                     }
                 }
                 self.sync_watch();
+                // The watcher never hides a dock whose place it does not know.
+                for (i, bar) in self.bars.iter_mut().enumerate() {
+                    bar.sync_hit(i, &self.watch);
+                }
             }
             self.sync_bands();
+        }
+        if new.admin_keys != old.admin_keys {
+            let (on, host) = (new.admin_keys, self.host.clone());
+            if !on {
+                self.sync_keys(); // the helper stops before its file goes
+            }
+            // Windows' administrator prompt: off this thread; `admin:keys` carries the answer.
+            let _ = std::thread::Builder::new().name("lucent-admin-keys".into()).spawn(move || {
+                let r = lucent_core::win32::admin_keys::set(on);
+                host.emit("admin:keys", serde_json::json!({ "on": on, "error": r.err() }));
+            });
         }
         if (new.win_key_menu, new.alt_tab) != (old.win_key_menu, old.alt_tab) {
             self.sync_keys();
@@ -2728,6 +2840,7 @@ impl App {
             genie::set_style(&new.window_animation_style, &new.window_animation_speed);
             genie::set_title_bar_hook(new.macos_window_animation);
         }
+        // Keep the existing guard alive when the taskbar mode changes.
         if new.taskbar_mode != old.taskbar_mode && let Some(t) = &mut self.taskbar {
             t.set_mode(&new.taskbar_mode);
             if let Err(e) = self.sync_bars(event_loop) {
@@ -2808,7 +2921,7 @@ impl App {
             self.runner.send(a);
         }
         if let Some(s) = out.changed {
-            self.apply_settings(event_loop, s, true);
+            self.apply_for(event_loop, 0, s);
         }
         if let Some(items) = out.layout {
             self.apply_layout(&items);
@@ -2935,6 +3048,12 @@ impl App {
             eprintln!("lucent-obsidian: layout: {e}");
         }
         if key == "layout" {
+            for k in self.bars.iter().filter_map(|b| self.layout_key(&b.monitor)) {
+                let Some(j) = self.host.db().kv_get(&k) else { continue };
+                let mut own = widgets::layout(Some(&j), &[]);
+                follow_layout(&mut own, &stored, items);
+                let _ = self.host.db().kv_set(&k, &widgets::layout_json(&own));
+            }
             self.layout = widgets::layout(Some(&json), &self.settings.disabled_modules);
         }
         self.refresh_layouts(&added);
@@ -3112,6 +3231,8 @@ impl ApplicationHandler<UserEvent> for App {
         static UPDATES: std::sync::Once = std::sync::Once::new();
         UPDATES.call_once(|| {
             self.rt.spawn(update::watch(self.host.clone()));
+            // Live notification-area icons; its window exists only while the taskbar is replaced.
+            lucent_core::win32::tray_host::start(self.host.clone());
         });
         if !self.bars.is_empty() {
             return;
@@ -3236,6 +3357,10 @@ impl ApplicationHandler<UserEvent> for App {
                         p.panel.set_icon(&key, &mips);
                         p.panel.redraw();
                     }
+                    // Tray icons that change (a counter, an animation) are a new picture each time.
+                    if self.icon_cache.len() >= 512 {
+                        self.icon_cache.clear();
+                    }
                     self.icon_cache.insert(key, mips);
                 }
             }
@@ -3311,6 +3436,8 @@ impl ApplicationHandler<UserEvent> for App {
                     s.show_lyrics = w.show_lyrics;
                     s.app_icons = w.app_icons;
                     s.game_mode = w.game_mode;
+                    s.tray_pinned = w.tray_pinned;
+                    self.all_looks_follow(&s);
                     self.apply_settings(event_loop, s, false);
                 }
             }
@@ -3325,18 +3452,31 @@ impl ApplicationHandler<UserEvent> for App {
                     self.quit(event_loop, concat!("main.rs:", line!()));
                 }
             }
+            UserEvent::Data(topic, v) if topic == "admin:keys" => {
+                let (on, failed) = (widgets::data::flag(&v, "on"), v.get("error").and_then(|e| e.as_str()));
+                match failed {
+                    None if on == self.settings.admin_keys => self.sync_keys(),
+                    Some(e) if on => {
+                        // Refused: the switch goes back, with nothing to undo.
+                        eprintln!("lucent-obsidian: administrator key helper: {e}");
+                        self.settings.admin_keys = false;
+                        self.save_settings();
+                        if let Some(p) = &self.settings_panel {
+                            p.panel.redraw();
+                        }
+                        self.toast(event_loop, toast::Toast::new("admin-keys", "warning", i18n::ui(self.lang, "settings.adminKeysFailed"), None));
+                    }
+                    _ => {}
+                }
+            }
             UserEvent::Data(topic, _) if topic == "open:games" => self.open_settings(event_loop, Some(settings::Tab::Gaming)),
             UserEvent::Data(topic, v) if topic == "game:boosted" => {
                 self.boosted_at = Some(Instant::now());
-                // Straight to the cards: `toast` holds back behind a fullscreen app, and that is the game.
-                if let Some(anchor) = self.toast_anchor().filter(|_| !self.settings.do_not_disturb) {
+                // Never over the game: a new topmost window throws an exclusive fullscreen game back to the desktop.
+                if self.gaming.is_none() {
                     let size = widgets::format::gb(self.lang, v.as_f64().unwrap_or(0.0) / (1u64 << 30) as f64);
                     let (title, line) = (lucent_core::i18n::bi(self.lang, "Mode gaming optimisé", "Gaming mode optimized"), lucent_core::i18n::bi(self.lang, "Mémoire libérée : {size}", "Memory freed: {size}").replace("{size}", &size));
-                    let exclude = self.panels_excluded();
-                    let t = toast::Toast::new("game-boost", "success", title, Some(line));
-                    if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
-                        eprintln!("lucent-obsidian: toast: {e}");
-                    }
+                    self.toast(event_loop, toast::Toast::new("game-boost", "success", title, Some(line)));
                 }
             }
             UserEvent::Data(topic, _) if topic == "shelf:dragged" => {
@@ -3927,6 +4067,12 @@ fn set_autostart(on: bool) {
 }
 
 fn main() {
+    // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
+    // administrator, where nothing below may touch the user's files.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == win_key::WINKEY_FLAG) {
+        return win_key::run_helper(&args[1..]);
+    }
     // Own settings / layout / db, apart from the Tauri Lucent's.
     lucent_core::storage::db::set_data_folder("lucent-obsidian");
     overlay::start_float_keeper();
@@ -3941,15 +4087,13 @@ fn main() {
         return;
     }
     lucent_core::diagnostics::mark_start();
+    // « Over administrator apps »: the elevated copy that installs or removes the key helper.
+    if args.first().is_some_and(|a| a == lucent_core::win32::admin_keys::SETUP_FLAG) {
+        std::process::exit(lucent_core::win32::admin_keys::run_setup(&args[1..]));
+    }
     // `--quit` (the installer, before it replaces the exe): close the running copy gracefully, taskbar first.
     if std::env::args().any(|a| a == shell::QUIT_FLAG) {
         std::process::exit(if shell::quit_running(std::time::Duration::from_secs(10)) { 0 } else { 1 });
-    }
-    // The Win key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock.
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(at) = args.iter().position(|a| a == win_key::WINKEY_FLAG) {
-        win_key::run_helper(&args[at + 1..]);
-        return;
     }
     let options = match parse_args() {
         Ok(o) => o,
@@ -4131,6 +4275,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_bars_changes_reach_a_screen_with_its_own_look() {
+        let old = Settings::default();
+        let mut own = Settings { theme: "black".into(), dock_offset: 7.0, ..old.clone() };
+        let new = Settings { size: "large".into(), dock_offset: 20.0, ..old.clone() };
+        assert_ne!(old.size, new.size);
+        follow_look(&mut own, &old, &new);
+        assert_eq!((own.size.as_str(), own.dock_offset), ("large", 20.0), "what changed for all bars");
+        assert_eq!(own.theme, "black", "its own theme stays");
+    }
+
+    #[test]
+    fn all_bars_widgets_reach_a_screen_with_its_own_layout() {
+        let full = widgets::layout(None, &[]);
+        let (a, b, c) = (full[0].clone(), full[1].clone(), full[2].clone());
+        let mut own = vec![b.clone(), a.clone()];
+        follow_layout(&mut own, &[a.clone(), b.clone()], &[a.clone(), c.clone()]);
+        assert_eq!(own, vec![a, c], "b removed, c added");
+    }
 
     #[test]
     fn luminance_reads_the_pill_area_only() {

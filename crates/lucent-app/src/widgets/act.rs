@@ -13,7 +13,7 @@ use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
 use lucent_core::win32::power::{self, PowerAction};
-use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, recent, telemetry, tray_icons, usb, wifi, working_set};
+use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, telemetry, tray_icons, usb, wifi, working_set};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -56,6 +56,11 @@ pub enum Act {
     KeyboardLayout(i64),
     Eject(String),
     Tray(String, tray_icons::Action),
+    /// Keep a hidden icon on the bar, or not (`tray_pinned` name).
+    TrayPin(String, bool),
+    /// Windows' notification center: one gone, all gone.
+    NoteDismiss(u32),
+    NotesClear,
     ClipPaste(u64),
     ClipPin(u64, bool),
     ClipDelete(u64),
@@ -214,6 +219,9 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Desktops => ("desktops", Some(s(1))),
         Need::ScreenTime => ("screen-time", Some(s(60))),
         Need::Tray => ("tray", Some(s(3))),
+        // The icons themselves are pushed as they change (`tray_host`); this only notices apps that start or end.
+        Need::TrayPinned => ("tray", Some(s(15))),
+        Need::Notifications => ("notifications", Some(s(4))),
         Need::Recent => ("recent", Some(s(30))),
         Need::Games => ("games", Some(s(120))),
         Need::KeyboardLayouts => ("keyboards", None),
@@ -242,16 +250,24 @@ fn fetch(need: Need, host: &HostRef) -> Value {
             let day = chrono::Local::now().format("%Y-%m-%d").to_string();
             host.db().screen_time_day(&day).map(|d| value(&d)).unwrap_or_default()
         }
-        Need::Tray => value(&tray_icons::list()),
+        Need::Tray | Need::TrayPinned => value(&tray_icons::list()),
+        Need::Notifications => value(&notifications::list()),
         Need::Recent => value(&recent::list(12)),
         Need::Games => value(&games::launcher(host.db())),
         Need::KeyboardLayouts => value(&telemetry::keyboard_layouts()),
         Need::Wifi => wifi::list(false).map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
         Need::Bluetooth => bluetooth::devices().map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
         Need::Batteries => {
-            let bt = bluetooth::devices().unwrap_or_default().into_iter().filter(|d| d.connected);
-            let mut l: Vec<Value> = bt.filter_map(|d| d.battery.map(|b| serde_json::json!({ "name": d.name, "kind": d.kind, "battery": b, "charging": false }))).collect();
+            // A device that tells no charge is listed too (`battery` null): the flyout says so.
+            let mut l: Vec<Value> = bluetooth::connected_with_battery().into_iter().map(|d| serde_json::json!({ "name": d.name, "kind": d.kind, "battery": d.battery, "charging": false })).collect();
             l.extend(lucent_core::win32::hidpp::batteries().iter().map(value));
+            // An Xbox pad over Bluetooth is already there, with its exact charge.
+            if !l.iter().any(|d| d["kind"] == "controller" && d["battery"].is_number()) {
+                l.retain(|d| d["kind"] != "controller" || !d["name"].as_str().is_some_and(|n| n.to_lowercase().contains("xbox")));
+                l.extend(bluetooth::xbox_pads().into_iter().map(|b| serde_json::json!({ "name": "Xbox Controller", "kind": "controller", "battery": b, "charging": false, "about": true })));
+            }
+            // Known charges first: the tile shows the first ones.
+            l.sort_by_key(|d| d["battery"].is_null());
             Value::Array(l)
         }
         Need::Mixer => audio::sessions().map(|l| value(&l)).unwrap_or_default(),
@@ -730,6 +746,20 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 report("tray icon", tray_icons::act(&id, action).map(drop));
                 poller.now(Need::Tray);
             })
+        }
+        Act::TrayPin(name, on) => edit_settings(host, |s| {
+            s.tray_pinned.retain(|n| *n != name);
+            if on {
+                s.tray_pinned.push(name);
+            }
+        }),
+        Act::NoteDismiss(id) => {
+            report("notification", notifications::dismiss(id));
+            poller.now(Need::Notifications);
+        }
+        Act::NotesClear => {
+            report("notifications", notifications::clear());
+            poller.now(Need::Notifications);
         }
         Act::Launch(t) if t == GAMES_APP => emit("open:games", Value::Null),
         Act::Launch(t) => slow("launch", move || report("launch", apps_enum::launch(&t))),

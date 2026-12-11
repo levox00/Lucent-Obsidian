@@ -181,6 +181,8 @@ impl TaskbarGuard {
             return None;
         }
         guardian::install_crash_guards();
+        // Dropping the previous guard (the mode changed in Settings) latched « quitting », which refuses every hide.
+        taskbar::cancel_quit();
         taskbar::init();
         appbar::repair_from_persisted();
         guardian::spawn();

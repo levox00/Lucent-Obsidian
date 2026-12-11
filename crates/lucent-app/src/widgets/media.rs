@@ -343,7 +343,14 @@ impl DockWidget for Media {
             a => a.to_string(),
         };
         ui.label(text(m, "title"), font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0) - lift, Align::Start, ink);
-        ui.label(&second, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0) - lift, Align::Start, ink2);
+        let subtitle = [ui.at(r, x, w), cy + crate::widgets::ls(8.0) - lift];
+        let alpha = ui.inline_lyric.map_or(0.0, |(_, alpha)| alpha);
+        if alpha < 1.0 {
+            ui.label(&second, small, 400, subtitle[0], w, subtitle[1], Align::Start, with_alpha(ink2, 1.0 - alpha));
+        }
+        if let Some((line, alpha)) = ui.inline_lyric {
+            ui.lyric_label(line, small, subtitle, w, with_alpha(ink, alpha));
+        }
         if seek {
             let inset = cx.card_radius.min(14.0);
             self.seek_bar(ui, [r[0] + inset, r[1] + r[3] - 6.0, r[2] - 2.0 * inset, 3.0], m);

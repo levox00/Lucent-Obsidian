@@ -228,6 +228,12 @@ Section "Uninstall"
     nsExec::Exec '"$INSTDIR\${BIN}" --quit'
     Pop $0
   ${EndIf}
+  ; The administrator key helper (Settings > General), if it was turned on: Windows asks for admin rights. Never asked in a
+  ; silent run.
+  ${IfNot} ${Silent}
+  ${AndIf} ${FileExists} "$PROGRAMFILES64\Lucent Obsidian Keys\*.*"
+    ExecShellWait "runas" "$INSTDIR\${BIN}" "--lucent-admin-keys off"
+  ${EndIf}
   Delete "$INSTDIR\${BIN}"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

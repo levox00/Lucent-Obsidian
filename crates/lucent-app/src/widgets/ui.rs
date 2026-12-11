@@ -264,11 +264,12 @@ pub struct Ui<'a> {
     pub pictures: Vec<(String, String)>,
     /// A hover label to position after the surrounding flyout is laid out.
     pub tooltip: Option<(f32, String)>,
+    pub inline_lyric: Option<(&'a str, f32)>,
 }
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new(), tooltip: None }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new(), tooltip: None, inline_lyric: None }
     }
 
     pub fn id(&self, n: u64) -> u64 {
@@ -559,6 +560,19 @@ impl<'a> Ui<'a> {
             self.clipped([from, cy - size * 1.5, fw, size * 3.0], |ui| ui.text(text, size, weight, x, cy, color));
         }
         w
+    }
+
+    pub fn lyric_label(&mut self, text: &str, size: f32, anchor: [f32; 2], width: f32, ink: Rgba) {
+        let [x, y] = anchor;
+        if self.cx.settings.lyrics_outline {
+            let offset = self.cx.settings.lyrics_outline_thickness as f32;
+            let mut outline = crate::ui::theme::ink_on(ink);
+            outline[3] = ink[3] * self.alpha;
+            for (dx, dy) in [(-offset, 0.0), (offset, 0.0), (0.0, -offset), (0.0, offset)] {
+                self.p.label(self.m, text, size, 500, x + dx, width, y + dy, Align::Start, outline);
+            }
+        }
+        self.label(text, size, 500, x, width, y, Align::Start, ink);
     }
 
     pub fn clipped<T>(&mut self, r: [f32; 4], f: impl FnOnce(&mut Ui) -> T) -> T {

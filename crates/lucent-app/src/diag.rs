@@ -119,6 +119,7 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
         "settings": diagnostics::picked_settings(&settings),
         "dockWidgets": layout,
         "recentActivity": diagnostics::activity(),
+        "mediaPlayers": lucent_core::win32::media_smtc::players(),
         "recentErrors": diagnostics::errors(),
         "exitLog": diagnostics::exit_log_tail(20),
     });

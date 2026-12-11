@@ -22,6 +22,10 @@ pub enum Action {
     /// Start button: pick a picture or GIF for it, or go back to the Lucent mark.
     StartPicture,
     StartPictureReset,
+    /// Start button: its shape.
+    StartSquare,
+    StartCircle,
+    StartOval,
     /// Pin choices: the dock, Lucent's Start menu, or both.
     PinStart,
     UnpinStart,
@@ -116,7 +120,7 @@ impl Action {
             Action::AppIconReset => "image",
             Action::TaskManager => "activity",
             Action::Undo => "undo-2",
-            Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight => return None,
+            Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight | Action::StartSquare | Action::StartCircle | Action::StartOval => return None,
         })
     }
 }
@@ -181,6 +185,14 @@ pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>, locke
     rest[0].separator_before = true;
     e.extend(rest);
     e
+}
+
+/// The Start button's shapes, the current one checked. A side bar has no room for the oval.
+pub fn shape_entries(lang: Lang, round: bool, width: f64, side: bool) -> Vec<Entry> {
+    let now = if !round { Action::StartSquare } else if width > 1.0 && !side { Action::StartOval } else { Action::StartCircle };
+    let rows = [(Action::StartSquare, "Bouton carré", "Square button"), (Action::StartCircle, "Bouton rond", "Circle button"), (Action::StartOval, "Bouton ovale", "Oval button")];
+    let shown = if side { 2 } else { 3 };
+    rows[..shown].iter().enumerate().map(|(i, &(a, fr, en))| entry(a, i18n::bi(lang, fr, en), if a == now { '\u{E73E}' } else { ' ' }, true, i == 0)).collect()
 }
 
 /// On the Start button: its icon actions, then the bar's own entries.

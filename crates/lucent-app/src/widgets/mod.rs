@@ -31,6 +31,7 @@ pub mod devices;
 mod folder;
 pub(crate) mod media;
 pub use media::{frame_file, frame_ratio, frame_with_ratio, FRAME_MAX_RATIO};
+mod notifications;
 pub mod prayer;
 mod provider;
 mod revenue;
@@ -206,7 +207,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
     ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
     ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
-    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"),
+    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"),
 ];
 
 /// The stored layout (`kv.layout`, JSON) as `sanitizeLayout` reads it: unknown widgets and repeated instances
@@ -265,6 +266,10 @@ pub enum Need {
     /// The launcher index (search).
     AppIndex,
     Tray,
+    /// Hidden icons kept on the bar: the same list, read rarely.
+    TrayPinned,
+    /// Windows' notification center.
+    Notifications,
     Recent,
     KeyboardLayouts,
     Wifi,
@@ -335,6 +340,10 @@ pub trait DockWidget {
     fn tick(&self, _cx: &Cx, _open: bool) -> Option<f32> {
         None
     }
+    /// A right click there is the widget's own (no dock menu).
+    fn takes_right_click(&self, _p: (f32, f32)) -> bool {
+        false
+    }
     /// Its open flyout takes the keyboard (search).
     fn wants_focus(&self) -> bool {
         false
@@ -350,6 +359,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         .or_else(|| search::make(id))
         .or_else(|| tray::make(id))
         .or_else(|| clipboard::make(id))
+        .or_else(|| notifications::make(id))
         .or_else(|| weather::make(id))
         .or_else(|| prayer::make(id))
         .or_else(|| utility::make(id))
@@ -519,6 +529,10 @@ impl Widgets {
         self.flyout.as_ref().filter(|f| !f.closing).map(|f| f.index)
     }
 
+    pub fn takes_right_click(&self, i: usize, p: (f32, f32)) -> bool {
+        self.inst.get(i).is_some_and(|w| w.takes_right_click(p))
+    }
+
     /// Keyboard focus is wanted: a focus-taking flyout is open.
     pub fn wants_focus(&self) -> bool {
         self.open_index().is_some_and(|i| self.inst[i].wants_focus())
@@ -583,6 +597,7 @@ impl Widgets {
             let mut ui = Ui::new(out.painter, m, &mut self.input, &mut out.acts, &c, 1.0);
             ui.id_base = i as u64 * 1_000_003;
             ui.open = open == Some(i);
+            ui.inline_lyric = out.inline_lyric;
             self.inst[i].tile(&mut ui, r, span_on(self.items[i].span, self.side));
             out.moving |= ui.moving;
             self.want_icons.append(&mut ui.icons);
@@ -775,6 +790,7 @@ impl Widgets {
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
+    pub inline_lyric: Option<(&'p str, f32)>,
     /// The open flyout if it uses the dock's glass compositor.
     pub backdrop: Option<Backdrop>,
     pub tooltip: Option<(f32, String)>,
@@ -826,7 +842,7 @@ mod tests {
         // "apps" is the dock's own icon strip (dock.rs), not a widget instance.
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         assert!(missing.is_empty(), "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 59, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub and Games");
+        assert_eq!(KNOWN.len(), 60, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games and Notifications");
     }
 
     #[test]

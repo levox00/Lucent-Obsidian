@@ -154,6 +154,8 @@ pub struct Candidate {
     pub status: Status,
     /// This is the session Windows itself reports as current (tie-breaker within a rank).
     pub is_current: bool,
+    /// It names a track. A player without one would leave the widget empty, so it comes after those that do.
+    pub titled: bool,
 }
 
 /// Index of the session to present, or `None` when there are no sessions.
@@ -161,7 +163,7 @@ pub fn pick_session(candidates: &[Candidate]) -> Option<usize> {
     candidates
         .iter()
         .enumerate()
-        .min_by_key(|(index, c)| (session_rank(&c.aumid, c.status), !c.is_current, *index))
+        .min_by_key(|(index, c)| (!c.titled, session_rank(&c.aumid, c.status), !c.is_current, *index))
         .map(|(index, _)| index)
 }
 
@@ -270,6 +272,36 @@ fn observe(session: &GlobalSystemMediaTransportControlsSession) -> Observed {
     }
 }
 
+fn session_title(session: &GlobalSystemMediaTransportControlsSession) -> windows::core::Result<String> {
+    Ok(session.TryGetMediaPropertiesAsync()?.join()?.Title()?.to_string())
+}
+
+/// What Windows lists, for the diagnostic file: the app, its state and whether it names a track (never the title).
+pub fn players() -> serde_json::Value {
+    let read = || -> windows::core::Result<Vec<serde_json::Value>> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let list = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?.GetSessions()?;
+        (0..list.Size()?)
+            .map(|i| {
+                let s = list.GetAt(i)?;
+                let title = match session_title(&s) {
+                    Ok(t) if t.trim().is_empty() => "empty".to_string(),
+                    Ok(_) => "yes".to_string(),
+                    Err(e) => format!("error {:#X}", e.code().0),
+                };
+                Ok(serde_json::json!({ "app": session_aumid(&s), "status": session_status(&s).name(), "title": title }))
+            })
+            .collect()
+    };
+    match std::thread::spawn(move || read().map_err(|e| e.code().0)).join() {
+        Ok(Ok(list)) => list.into(),
+        Ok(Err(code)) => format!("error {code:#X}").into(),
+        Err(_) => "error".into(),
+    }
+}
+
 pub fn sessions(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<GlobalSystemMediaTransportControlsSession> {
     let mut sessions: Vec<GlobalSystemMediaTransportControlsSession> = Vec::new();
     if let Ok(list) = manager.GetSessions() {
@@ -290,12 +322,15 @@ pub fn sessions(manager: &GlobalSystemMediaTransportControlsSessionManager) -> V
 fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<(GlobalSystemMediaTransportControlsSession, String)> {
     let current = manager.GetCurrentSession().ok().map(|s| session_aumid(&s));
     let mut sessions = sessions(manager);
+    let several = sessions.len() > 1;
     let candidates: Vec<Candidate> = sessions
         .iter()
         .map(|s| {
             let aumid = session_aumid(s);
             let is_current = current.as_deref() == Some(aumid.as_str());
-            Candidate { status: session_status(s), is_current, aumid }
+            // Liner's title goes empty during crossfades and has its own fallback; a lone player has no rival.
+            let titled = !several || liner::is_liner_aumid(&aumid) || session_title(s).is_ok_and(|t| !t.trim().is_empty());
+            Candidate { status: session_status(s), is_current, titled, aumid }
         })
         .collect();
     let index = pick_session(&candidates)?;
@@ -595,6 +630,10 @@ fn run(app: Sink, rx: Receiver<Request>) {
     let mut last_sent: Option<MediaState> = None;
     let mut poller = Poller::default();
     loop {
+        // Windows' media service restarted: the old manager only answers with errors.
+        if manager.as_ref().is_some_and(|m| m.GetSessions().is_err()) {
+            manager = None;
+        }
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
         }
@@ -672,7 +711,7 @@ mod tests {
     }
 
     fn cand(aumid: &str, status: Status, is_current: bool) -> Candidate {
-        Candidate { aumid: aumid.into(), status, is_current }
+        Candidate { aumid: aumid.into(), status, is_current, titled: true }
     }
 
     #[test]
@@ -715,6 +754,23 @@ mod tests {
     fn winrt_time_converts_to_unix_ms() {
         // 2026-01-01T00:00:00Z
         assert_eq!(unix_ms(134_116_992_000_000_000), 1_767_225_600_000);
+    }
+
+    #[test]
+    fn a_player_without_a_title_never_hides_one_with_a_title() {
+        let blank = Candidate { titled: false, ..cand("game.exe", Status::Playing, true) };
+        assert_eq!(pick_session(&[blank.clone(), cand("soundcloud-desktop.exe", Status::Playing, false)]), Some(1));
+        assert_eq!(pick_session(&[blank.clone(), cand("soundcloud-desktop.exe", Status::Paused, false)]), Some(1));
+        assert_eq!(pick_session(&[blank]), Some(0));
+    }
+
+    /// `cargo test -p lucent-core live_players -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_players() {
+        let list = players();
+        println!("{list}");
+        assert!(list.is_array());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Lucent's Alt+Tab: a glass card in the middle of the active window's screen, one cell per open window (icon, title,
+//! Lucent's Alt+Tab: a glass card in the middle of the main screen, one cell per open window (icon, title,
 //! live DWM preview), most recently used first. `win_key` takes the keys and calls in here; nothing is ever activated
 //! before the switch itself, so the window in front keeps the keyboard and Escape leaves everything as it was.
 
@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
 use lucent_core::win32::win_key::{self, AltKey};
-use lucent_core::win32::{apps_enum, genie, window_previews};
+use lucent_core::win32::{admin_keys, apps_enum, genie, window_previews};
 use lucent_render::{Gpu, Quad};
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetLastActivePopup, IsIconic};
@@ -200,7 +200,8 @@ impl Switcher {
 
     pub fn open(&mut self, mut wins: Vec<Win>, back: bool) {
         self.close();
-        let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+        // Always the main screen: following the active window made the card jump from screen to screen.
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
         let Some((work, _)) = overlay::areas(monitor).filter(|_| !wins.is_empty()) else { return };
         let (mut dpi, mut y) = (96u32, 96u32);
         let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) };
@@ -251,7 +252,8 @@ impl Switcher {
             return false;
         }
         self.due = Some(now + Duration::from_millis(100));
-        let held = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 != 0;
+        // Over an administrator app the key state reads 0, and that helper misses no release.
+        let held = admin_keys::active() || unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 != 0;
         if !held && std::mem::replace(&mut self.released, true) {
             self.close();
             return false;
@@ -271,7 +273,7 @@ impl Switcher {
     }
 
     /// Pointer input; the window a click picked.
-    pub fn window_event(&mut self, event: WindowEvent) -> Option<i64> {
+    pub fn window_event(&mut self, event: WindowEvent, hover: bool) -> Option<i64> {
         if let WindowEvent::ScaleFactorChanged { .. } = event {
             // Already sized for its monitor (`open`); Windows' suggested size loses to a second placement.
             self.panel.place(self.panel.pos);
@@ -285,7 +287,7 @@ impl Switcher {
         let hit = (0..n).find(|&i| inside(self.grid.cell_rect(card, i, n, self.rtl), self.panel.input.cursor));
         match event {
             WindowEvent::CursorMoved { .. } => {
-                if let Some(i) = hit.filter(|i| overlay::cursor() != self.cursor && *i != self.sel) {
+                if let Some(i) = hit.filter(|i| hover && overlay::cursor() != self.cursor && *i != self.sel) {
                     self.sel = i;
                     self.panel.redraw();
                 }
@@ -294,7 +296,8 @@ impl Switcher {
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 let i = hit?;
                 // The cross closes that window; the card stays open on the others.
-                if inside(cross_box(self.grid.cell_rect(card, i, n, self.rtl), self.rtl), self.panel.input.cursor) {
+                // Only the selected cell shows one.
+                if i == self.sel && inside(cross_box(self.grid.cell_rect(card, i, n, self.rtl), self.rtl), self.panel.input.cursor) {
                     self.close_at(i);
                     return None;
                 }

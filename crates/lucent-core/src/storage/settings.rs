@@ -269,6 +269,8 @@ pub struct Settings {
     /// « Afficher les paroles »: the dock and floating player show the current line of the synced lyrics. Off by
     /// default: it sends the playing track to lrclib.net.
     pub show_lyrics: bool,
+    /// Where the dock shows lyrics: underneath the song title or in a separate caption.
+    pub lyrics_placement: String,
     pub lyrics_outline: bool,
     pub lyrics_outline_thickness: f64,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
@@ -291,6 +293,12 @@ pub struct Settings {
     pub win_key_menu: bool,
     /// Alt+Tab opens Lucent's window switcher instead of Windows' (on by default).
     pub alt_tab: bool,
+    /// Moving the mouse over the switcher selects the window under it (a click always works).
+    pub alt_tab_hover: bool,
+    /// Alt+Tab and the Windows key also work over administrator apps (`win32::admin_keys`, asks for rights once).
+    pub admin_keys: bool,
+    /// Hidden icons kept on the bar: exe names without `.exe`, lower case.
+    pub tray_pinned: Vec<String>,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
@@ -317,6 +325,8 @@ pub struct Settings {
     pub start_button_windows_logo: bool,
     /// Start button width in square tiles (1 .. 4), set by dragging its edge.
     pub start_button_width: f64,
+    /// Fully round ends: a circle one tile wide, an oval when wider. Off = the app-icon square.
+    pub start_button_round: bool,
     /// Where the Start button sits: the number of bar entries (apps group, widgets) before it; 0 = first.
     pub start_slot: u32,
     /// Each screen's bar has its own look (Settings › Appearance, « Bar on screen N »); off = one look everywhere.
@@ -389,6 +399,7 @@ impl Default for Settings {
             music_bulge: 1.0,
             music_ambiance: false,
             show_lyrics: false,
+            lyrics_placement: "outside".into(),
             lyrics_outline: true,
             lyrics_outline_thickness: 1.0,
             glass_bulge: true,
@@ -400,6 +411,9 @@ impl Default for Settings {
             app_volume_step: 5,
             win_key_search: false,
             alt_tab: true,
+            alt_tab_hover: true,
+            admin_keys: false,
+            tray_pinned: Vec::new(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
             window_overlap: "float".into(),
@@ -412,6 +426,7 @@ impl Default for Settings {
             start_button_image_path: None,
             start_button_windows_logo: false,
             start_button_width: 1.0,
+            start_button_round: false,
             start_slot: 0,
             bars_per_screen: false,
             custom_css: String::new(),
@@ -519,6 +534,9 @@ impl Settings {
             settings.auto_hide_style = "slide".into();
         }
         settings.lyrics_outline_thickness = settings.lyrics_outline_thickness.clamp(MIN_LYRICS_OUTLINE, MAX_LYRICS_OUTLINE);
+        if settings.lyrics_placement != "dock" {
+            settings.lyrics_placement = "outside".into();
+        }
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
         }

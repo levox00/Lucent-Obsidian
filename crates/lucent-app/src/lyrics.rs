@@ -92,6 +92,15 @@ pub struct Lyrics {
 }
 
 impl Lyrics {
+    pub fn inline_line(&self) -> Option<(&str, f32)> {
+        let alpha = self.playback_opacity.unwrap_or(1.0) * smoothstep(0.0, 0.6, self.transition);
+        self.current.as_deref().filter(|_| alpha > 0.0).map(|line| (line, alpha))
+    }
+
+    pub fn inline_moving(&self) -> bool {
+        self.current.is_some() && self.transition < 1.0
+    }
+
     /// Fetch once per track and request the next lyric's timestamp even when the rest of the dock is idle.
     pub fn step(&mut self, data: &Data, now: i64, dt: f32, acts: &mut Vec<Act>) -> Option<f32> {
         let media = data.get("media:state");

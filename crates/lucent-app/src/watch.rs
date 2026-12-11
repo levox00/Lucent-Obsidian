@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{
-    AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, ForegroundInfo, SHELL_CLASSES, at_reveal_edge,
-    d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
+    AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, ForegroundInfo, SHELL_CLASSES, StaleHold, at_reveal_edge,
+    FullscreenMode, foreground_info, fullscreen_mode, in_edge_gap, near_any, should_hide_for,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
@@ -31,8 +31,10 @@ const NEAR_PX: i32 = 240;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// Dock `index` is hidden for an app on its monitor, or can show again.
-    Fullscreen(usize, bool),
+    Fullscreen(usize, Fullscreen),
     AutoHide(usize, AutoHideEffect),
+    /// Whatever keeps dock `index` open was left behind (`StaleHold`): close it.
+    ReleaseHolds(usize),
     /// Monitors were added, removed or moved.
     Monitors,
     /// Every 500 ms (taskbar re-hide).
@@ -41,6 +43,15 @@ pub enum Event {
     Maximized(usize, bool),
     /// « Mode jeu »: a game is in front (every dock steps back, Lucent goes quiet) or not any more.
     Game(bool),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Fullscreen {
+    #[default]
+    Clear,
+    Hidden,
+    Peek,
+    Rehide,
 }
 
 /// What the watcher knows of one dock (screen physical px), kept current by the event loop.
@@ -53,6 +64,8 @@ pub struct Dock {
     pub scale: f64,
     /// Something open keeps it on screen.
     pub hold: bool,
+    /// The event loop showed it itself (Win key): the watcher's auto-hide starts again from « shown ».
+    pub revealed: bool,
     /// The dock window (kept above Windows' auto-hide taskbar).
     pub hwnd: isize,
     /// Its own edge when it differs per screen; `None` = the shared one.
@@ -134,14 +147,16 @@ pub fn start<E: From<Event> + Send + 'static + std::fmt::Debug>(proxy: EventLoop
 #[derive(Default)]
 struct PerDock {
     hwnd: isize,
-    full: bool,
+    fullscreen: Fullscreen,
     /// The window that covers this screen (`keep_others`), 0 when none.
     cover: isize,
+    cover_blocks_reveal: bool,
     maximized: bool,
     auto: AutoHide,
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
     dwell: EdgeDwell,
+    stale: StaleHold,
 }
 
 fn reconcile_docks(per: &mut Vec<PerDock>, docks: &[Dock]) {
@@ -180,6 +195,15 @@ fn still_covers(hwnd: isize, monitor: RECT, hide_apps: bool, game_mode: bool) ->
     })
 }
 
+fn blocks_edge_reveal(fg: &ForegroundInfo, mode: FullscreenMode) -> bool {
+    // The D3D signal is session-wide, so a maximized, captioned window on another screen can
+    // still be a regular app.
+    let m = fg.monitor;
+    let r = fg.rect;
+    let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+    fg.game || (mode == FullscreenMode::Exclusive && covers && !(fg.zoomed && fg.has_caption))
+}
+
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
     let send = |e: Event| proxy.send_event(e.into()).is_ok();
     let (mut generation, mut per): (u64, Vec<PerDock>) = (u64::MAX, Vec::new());
@@ -188,18 +212,24 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
     let mut was_gaming = false;
     loop {
         let (docks, auto_hide, hide_full, edge, desktop_only, reveal, game_mode, keep_others) = {
-            let s = state.lock();
+            let mut s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
                 reconcile_docks(&mut per, &s.docks);
+            }
+            for (d, st) in s.docks.iter_mut().zip(per.iter_mut()) {
+                if std::mem::take(&mut d.revealed) {
+                    st.auto = AutoHide::default();
+                }
             }
             (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others)
         };
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
         let fg = foreground_info(front);
-        // SHQueryUserNotificationState only when a fullscreen hide is possible at all.
-        let d3d = hide_full && fg.as_ref().is_some_and(|f| !f.zoomed) && d3d_fullscreen();
+        let mode = if hide_full && fg.is_some() { fullscreen_mode() } else { FullscreenMode::Normal };
+        let d3d = mode != FullscreenMode::Normal;
+        let front_blocks_reveal = fg.as_ref().is_some_and(|f| blocks_edge_reveal(f, mode));
         let cursor = crate::overlay::cursor().map(|(x, y)| POINT { x, y });
         // An app window in front: a desktop-only dock slides away (the edge still brings it back).
         let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
@@ -218,11 +248,14 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let edge = d.edge.unwrap_or(edge);
             let mut full = hide_full && should_hide_for(fg.as_ref(), d.monitor, d3d);
             full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            let mut blocks_reveal = front_blocks_reveal && full;
             if keep_others && docks.len() > 1 {
                 if full {
                     st.cover = front.0 as isize;
+                    st.cover_blocks_reveal = blocks_reveal;
                 } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor, hide_full, game_mode) {
                     full = true;
+                    blocks_reveal = st.cover_blocks_reveal;
                 } else {
                     st.cover = 0;
                 }
@@ -231,7 +264,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
             // leaves it, then it hides again.
-            if full && reveal {
+            let was_peeking = st.peek;
+            if full && reveal && !blocks_reveal {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -241,6 +275,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                         st.peek = st.dwell.step(at_edge, buttons_down(), c, now);
                     }
                     fast |= at_edge || st.peek;
+                } else {
+                    st.peek = false;
+                    st.dwell.reset();
                 }
                 full = !st.peek;
             } else {
@@ -258,8 +295,17 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     return;
                 }
             }
-            if full != st.full {
-                st.full = full;
+            let fullscreen = if st.peek {
+                Fullscreen::Peek
+            } else if !full {
+                Fullscreen::Clear
+            } else if !blocks_reveal && (was_peeking || st.fullscreen == Fullscreen::Rehide) {
+                Fullscreen::Rehide
+            } else {
+                Fullscreen::Hidden
+            };
+            if fullscreen != st.fullscreen {
+                st.fullscreen = fullscreen;
                 if full && st.auto.is_leaving() {
                     st.auto.settle();
                     // Finish the interrupted slide in the UI too, so both sides agree when the app leaves.
@@ -267,12 +313,18 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                         return;
                     }
                 }
-                if !send(Event::Fullscreen(i, full)) {
+                if !send(Event::Fullscreen(i, fullscreen)) {
                     return;
                 }
             }
             // Edge hover never reveals over a fullscreen app (aim flicks).
             let hides = auto_hide || app_in_front;
+            // A menu, card or drag left open with the pointer away, no button down and another app in front.
+            let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
+            let left_open = (hides || full) && d.hold && !genie && !buttons_down() && fg.as_ref().is_none_or(|f| !f.own_process) && cursor.is_some_and(|c| !near_any(c, &d.rects, margin));
+            if st.stale.step(left_open, now) && !send(Event::ReleaseHolds(i)) {
+                return;
+            }
             if full || !hides {
                 if !hides && st.auto.is_hidden() {
                     st.auto = AutoHide::default();
@@ -283,7 +335,6 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 continue;
             }
             let Some(c) = cursor else { continue };
-            let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
             let sample = AutoHideSample {
                 away: !d.rects.is_empty() && !near_any(c, &d.rects, margin) && !in_edge_gap(c, &d.rects, d.monitor, edge),
                 at_edge: d.touches_reveal_edge(c, edge),
@@ -345,6 +396,18 @@ mod tests {
     }
 
     #[test]
+    fn games_and_exclusive_apps_block_peeking_while_regular_apps_allow_it() {
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let editor = fg("ApplicationFrame", monitor, true);
+        assert!(!blocks_edge_reveal(&editor, FullscreenMode::Exclusive));
+        let borderless = ForegroundInfo { has_caption: false, zoomed: false, ..editor };
+        assert!(!blocks_edge_reveal(&borderless, FullscreenMode::Presentation));
+        assert!(blocks_edge_reveal(&borderless, FullscreenMode::Exclusive));
+        let game = ForegroundInfo { game: true, ..borderless };
+        assert!(blocks_edge_reveal(&game, FullscreenMode::Normal));
+    }
+
+    #[test]
     fn desktop_only_and_the_adaptive_bar_read_the_foreground() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let small = RECT { left: 100, top: 100, right: 900, bottom: 700 };
@@ -390,10 +453,10 @@ mod tests {
 
     #[test]
     fn changing_visibility_rules_keeps_the_last_state_of_live_docks() {
-        let mut per = vec![PerDock { hwnd: 1, full: true, maximized: true, ..PerDock::default() }, PerDock { hwnd: 2, ..PerDock::default() }];
+        let mut per = vec![PerDock { hwnd: 1, fullscreen: Fullscreen::Hidden, maximized: true, ..PerDock::default() }, PerDock { hwnd: 2, ..PerDock::default() }];
         let docks = [Dock { hwnd: 3, ..Dock::default() }, Dock { hwnd: 1, ..Dock::default() }];
         reconcile_docks(&mut per, &docks);
-        assert_eq!(per.iter().map(|state| (state.hwnd, state.full, state.maximized)).collect::<Vec<_>>(), [(3, false, false), (1, true, true)]);
+        assert_eq!(per.iter().map(|state| (state.hwnd, state.fullscreen, state.maximized)).collect::<Vec<_>>(), [(3, Fullscreen::Clear, false), (1, Fullscreen::Hidden, true)]);
     }
 }
 
