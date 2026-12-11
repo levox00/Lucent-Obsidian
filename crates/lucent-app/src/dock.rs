@@ -1661,7 +1661,6 @@ impl Dock {
         self.paint_icon_volume(&mut p, m, &slots);
         // From here on, a layer of its own: these cards hide the texts of an open flyout under them.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
-        self.paint_label(&mut p, m, &slots);
         self.paint_preview(&mut p, m);
         self.paint_menu(&mut p, m);
         self.paint_pull(&mut p, &tiles);
@@ -1706,25 +1705,17 @@ impl Dock {
             backdrop.rect = self.to_window(backdrop.rect)?;
             Some(backdrop)
         });
-        let tooltip = if self.menu.is_none() {
-            tooltip.zip(flyout_backdrop).and_then(|((anchor, name), tray)| {
-                const PAD_X: f32 = 10.0;
-                const GAP: f32 = 6.0;
-                let edge = widgets::EDGE;
-                let mut overlay = Painter::new(s, self.screen);
-                let font = self.size.small.max(11.0);
-                let h = font + 10.0;
-                let w = (overlay.measure(m, &name, font, 550, false) + 2.0 * PAD_X).min(self.screen.0 - 2.0 * edge);
-                if w <= 2.0 * PAD_X || self.screen.1 < h + 2.0 * edge {
-                    return None;
-                }
-                let x = (tray.rect[0] + anchor - w / 2.0).clamp(edge, self.screen.0 - w - edge);
-                // At the top edge of the display the tooltip can overlap the tray. Its top layer stays unclipped.
-                let y = (tray.rect[1] - h - GAP).clamp(edge, self.screen.1 - h - edge);
-                overlay.label(m, &name, font, 550, x + PAD_X, w - 2.0 * PAD_X, y + h / 2.0, Align::Center, with_alpha(self.theme.text, tray.alpha));
-                texts.append(&mut overlay.texts);
-                Some(widgets::Backdrop { rect: [x, y, w, h], alpha: tray.alpha, style: widgets::BackdropStyle::Tooltip })
-            })
+        let tooltip = if self.menu.is_none() && self.preview.is_none() {
+            let mut overlay = Painter::new(s, self.screen);
+            let top = if let Some(((anchor, name), tray)) = tooltip.zip(flyout_backdrop) {
+                self.paint_tooltip(&mut overlay, m, &name, (tray.rect[0] + anchor, tray.rect[1] - 6.0), true, tray.alpha)
+            } else if self.widgets.flyout.is_none() {
+                self.paint_app_tooltip(&mut overlay, m, &slots)
+            } else {
+                None
+            };
+            texts.append(&mut overlay.texts);
+            top
         } else {
             None
         };
@@ -1912,7 +1903,7 @@ impl Dock {
         }
     }
 
-    /// Right after a wheel notch on an app icon: its volume on the icon, a dark disc with the number.
+    /// Right after a wheel notch on an app icon: its volume overlaid on the icon.
     fn paint_icon_volume(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
         let Some((_, v, at, id)) = &self.app_vol else { return };
         let left = VOL_SHOWN - at.elapsed().as_secs_f32();
@@ -1926,36 +1917,42 @@ impl Dock {
         let a = (left / 0.25).min(1.0);
         let side = self.size.icon.min(r[3]);
         let (cx, cy) = (r[0] + shift + w / 2.0, r[1] + r[3] / 2.0);
-        p.quad(Quad::new(cx - side / 2.0, cy - side / 2.0, side, side, [0.0, 0.0, 0.0, 0.62]).radius(side * 0.28).opacity(a));
+        p.quad(Quad::new(cx - side / 2.0, cy - side / 2.0, side, side, self.theme.menu).radius(side * 0.28).border(1.0, self.theme.border).opacity(a));
         let label = format!("{}", v.round());
         let size = (side * 0.42).max(10.0);
         let tw = m.measure(&label, TextStyle { size: size * p.s, weight: 700, icons: false })[0] / p.s;
-        p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, [1.0, 1.0, 1.0, a]);
+        p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, with_alpha(self.theme.text, a));
     }
 
-    fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
+    fn paint_app_tooltip(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) -> Option<widgets::Backdrop> {
         if self.label < 0.003 {
-            return;
+            return None;
         }
-        let Some(id) = &self.label_app else { return };
-        let Some(si) = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id)) else { return };
+        let id = self.label_app.as_ref()?;
+        let si = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id))?;
         let (i, _, w) = slots[si];
         let app = &self.apps[i];
-        let t = &self.theme;
-        let name = app.name.clone();
-        let style = TextStyle { size: self.size.small * p.s, weight: 600, icons: false };
-        let [tw, th] = m.measure(&name, style);
-        let (lw, lh) = (tw / p.s + 18.0, th / p.s + 6.0);
         let shift = self.motion.get(si).map_or(0.0, |mo| mo.shift);
         let r = self.rect_of(&Key::App(app.id.clone()), w);
         let cx = r[0] + shift + w / 2.0;
-        let x = (cx - lw / 2.0).clamp(4.0, self.window.0 - lw - 4.0);
         let pill = self.pill();
-        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP - lh };
-        let a = self.label;
-        p.quad(Quad::new(x, y + 6.0, lw, lh, [0.0, 0.0, 0.0, 0.28]).radius(lh / 2.0).soft(9.0).opacity(a));
-        p.quad(Quad::new(x, y, lw, lh, t.menu).radius(lh / 2.0).border(1.0, t.border).opacity(a));
-        p.text(m, &name, self.size.small, 600, false, x + 9.0, y + lh / 2.0, false, with_alpha(t.text, a));
+        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP };
+        self.paint_tooltip(p, m, &app.name, (cx, y), !self.top(), self.label)
+    }
+
+    fn paint_tooltip(&self, p: &mut Painter, m: &mut dyn Measure, name: &str, anchor: (f32, f32), above: bool, alpha: f32) -> Option<widgets::Backdrop> {
+        const PAD_X: f32 = 10.0;
+        let edge = widgets::EDGE;
+        let font = self.size.small.max(11.0);
+        let h = font + 10.0;
+        let w = (p.measure(m, name, font, 550, false) + 2.0 * PAD_X).min(self.screen.0 - 2.0 * edge);
+        if w <= 2.0 * PAD_X || self.screen.1 < h + 2.0 * edge {
+            return None;
+        }
+        let x = (anchor.0 - w / 2.0).clamp(edge, self.screen.0 - w - edge);
+        let y = (if above { anchor.1 - h } else { anchor.1 }).clamp(edge, self.screen.1 - h - edge);
+        p.label(m, name, font, 550, x + PAD_X, w - 2.0 * PAD_X, y + h / 2.0, Align::Center, with_alpha(self.theme.text, alpha));
+        Some(widgets::Backdrop { rect: [x, y, w, h], alpha, style: widgets::BackdropStyle::Tooltip })
     }
 
     fn paint_preview(&self, p: &mut Painter, m: &mut dyn Measure) {
@@ -3348,8 +3345,7 @@ mod tests {
         }
         let frame = d.frame(1.0, &mut Fixed, 1.0);
         let card = frame.flyout_backdrop.unwrap().rect;
-        let expected_height = 2.0 * widgets::FLYOUT_PAD + d.size.icon * 0.73 + 6.0;
-        assert!((card[3] - expected_height).abs() < 0.01);
+        assert_eq!([card[2], card[3]], [236.0, 52.0]);
         assert!(frame.tooltip.is_none());
         let glyph = widgets::ui::glyph::LAYERS.to_string();
         let icon = frame.texts.iter().find(|t| t.text == glyph).unwrap();
@@ -3365,6 +3361,30 @@ mod tests {
         assert!(index >= hovered.over.1);
         assert_eq!(label.color, d.theme.text);
         assert!(label.clip[1] <= tooltip.rect[1] && label.y < card[1]);
+
+        let icons = (0..6).map(|id| serde_json::json!({"id": id.to_string(), "name": format!("Service {id}")})).collect();
+        d.widgets.data.apply("tray", serde_json::Value::Array(icons));
+        for _ in 0..4 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let [_, _, w, h] = d.frame(1.0, &mut Fixed, 1.0).flyout_backdrop.unwrap().rect;
+        assert_eq!([w, h], [236.0, 90.0]);
+    }
+
+    #[test]
+    fn an_app_name_uses_the_same_themed_tooltip_layer() {
+        let mut d = dock(Lang::En);
+        let name = d.apps[0].name.clone();
+        d.pointer_move(centre(&d, "a"));
+        for _ in 0..5 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let tooltip = frame.tooltip.expect("app name hover surface");
+        assert_eq!(tooltip.style, widgets::BackdropStyle::Tooltip);
+        assert!(tooltip.rect[1] + tooltip.rect[3] < frame.pill[1]);
+        let label = frame.texts[frame.over.1..].iter().find(|t| t.text == name).unwrap();
+        assert_eq!(label.color, d.theme.text);
     }
 
     #[test]

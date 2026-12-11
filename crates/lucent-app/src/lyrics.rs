@@ -24,6 +24,44 @@ const WEIGHT: u16 = 600;
 const LINE_HEIGHT: f32 = 19.0;
 const TRANSITION: f32 = 0.32;
 const SHORT_GAP_MS: i64 = 500;
+const PAUSE_DELAY_MS: i64 = 500;
+
+/// A separate opacity for playback. Pausing leaves the current line in place before fading it.
+#[derive(Clone, Copy, Default)]
+pub enum PauseFade {
+    #[default]
+    Playing,
+    Paused { since: i64, from: f32 },
+    Resuming { since: i64, from: f32 },
+}
+
+impl PauseFade {
+    /// Opacity and seconds until the next sample. A brief pause can end before any fade starts.
+    pub fn sample(&mut self, paused: bool, now: i64, reduced_motion: bool) -> (f32, Option<f32>) {
+        if paused != matches!(self, Self::Paused { .. }) {
+            let (from, _) = self.value(now, reduced_motion);
+            *self = if paused { Self::Paused { since: now, from } } else { Self::Resuming { since: now, from } };
+        }
+        self.value(now, reduced_motion)
+    }
+
+    fn value(self, now: i64, reduced_motion: bool) -> (f32, Option<f32>) {
+        let (from, to, elapsed) = match self {
+            Self::Playing => return (1.0, None),
+            Self::Paused { since, from } => {
+                let elapsed = now.saturating_sub(since).max(0);
+                if elapsed < PAUSE_DELAY_MS {
+                    return (from, (from > 0.0).then_some((PAUSE_DELAY_MS - elapsed) as f32 / 1000.0));
+                }
+                (from, 0.0, elapsed - PAUSE_DELAY_MS)
+            }
+            Self::Resuming { since, from } => (from, 1.0, now.saturating_sub(since).max(0)),
+        };
+        let progress = if reduced_motion { 1.0 } else { smoothstep(0.0, TRANSITION, elapsed as f32 / 1000.0) };
+        let opacity = from + (to - from) * progress;
+        (opacity, (progress < 1.0 && from != to).then_some(1.0 / 60.0))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Geometry {
@@ -49,6 +87,8 @@ pub struct Lyrics {
     keep_gap: bool,
     from: Option<Geometry>,
     painted: Option<Geometry>,
+    pause: PauseFade,
+    playback_opacity: Option<f32>,
 }
 
 impl Lyrics {
@@ -86,7 +126,10 @@ impl Lyrics {
         if self.current.as_deref() != line || self.keep_gap != keep_gap {
             self.change_line(line.map(str::to_owned), keep_gap);
         }
-        if crate::motion::reduced() {
+        let reduced_motion = crate::motion::reduced();
+        let (opacity, pause_wake) = self.pause.sample(status == "Paused", now, reduced_motion);
+        self.playback_opacity = Some(opacity);
+        if reduced_motion {
             self.transition = 1.0;
         } else {
             self.transition = (self.transition + dt / TRANSITION).min(1.0);
@@ -95,9 +138,9 @@ impl Lyrics {
             self.previous = None;
         }
         if status != "Playing" {
-            return None;
+            return pause_wake;
         }
-        next.map(|at| (at - position).max(16) as f32 / 1000.0)
+        next.map(|at| (at - position).max(16) as f32 / 1000.0).into_iter().chain(pause_wake).reduce(f32::min)
     }
 
     fn change_line(&mut self, line: Option<String>, keep_gap: bool) {
@@ -108,6 +151,10 @@ impl Lyrics {
     }
 
     pub fn paint(&mut self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], outline: Option<f32>) -> Option<Caption> {
+        let playback_opacity = self.playback_opacity.unwrap_or(1.0);
+        if playback_opacity <= 0.0 {
+            return None;
+        }
         let [x, y, w, h] = area;
         let max_text = w - 2.0 * PADDING;
         let visible = self.current.is_some() || self.keep_gap;
@@ -169,19 +216,19 @@ impl Lyrics {
                     area,
                     mask,
                     grows,
-                    (1.0 - outgoing) * from.opacity,
+                    (1.0 - outgoing) * from.opacity * playback_opacity,
                     outline,
                 );
             }
             if let Some((rows, widths)) = current {
                 let mask = smoothstep(0.16, 1.0, t);
-                paint_lines(p, m, theme, rows, widths, area, mask, false, smoothstep(0.12, 0.68, t), outline);
+                paint_lines(p, m, theme, rows, widths, area, mask, false, smoothstep(0.12, 0.68, t) * playback_opacity, outline);
             }
         });
         Some(Caption {
             backdrop: Backdrop {
                 rect,
-                alpha: opacity,
+                alpha: opacity * playback_opacity,
                 style: BackdropStyle::Dock,
             },
             capture,
@@ -319,6 +366,52 @@ mod tests {
         fn has_icons(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn pause_holds_the_caption_for_half_a_second_then_fades_text_and_backdrop() {
+        let theme = crate::ui::theme::theme("liquid-glass", "");
+        let area = [0.0, 0.0, 180.0, HEIGHT];
+        let mut lyrics = Lyrics::default();
+        lyrics.change_line(Some("A lyric".into()), false);
+        lyrics.transition = 1.0;
+        let mut pause = PauseFade::default();
+        assert_eq!(pause.sample(true, 1_000, false), (1.0, Some(0.5)));
+        assert_eq!(pause.sample(true, 1_499, false), (1.0, Some(0.001)));
+        assert_eq!(pause.sample(true, 1_500, false).0, 1.0);
+
+        let (half, wake) = pause.sample(true, 1_660, false);
+        assert!(wake.is_some());
+        lyrics.playback_opacity = Some(half);
+        let mut painter = Painter::new(1.0, (180.0, HEIGHT));
+        let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        assert_eq!(caption.backdrop.alpha, 0.5);
+        assert!(painter.texts.iter().any(|text| text.color[3] == theme.text[3] * 0.5));
+
+        let (hidden, wake) = pause.sample(true, 1_820, false);
+        assert_eq!((hidden, wake), (0.0, None));
+        lyrics.playback_opacity = Some(hidden);
+        let mut painter = Painter::new(1.0, (180.0, HEIGHT));
+        assert!(lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).is_none());
+        assert!(painter.texts.is_empty());
+    }
+
+    #[test]
+    fn resuming_preserves_opacity_and_respects_reduced_motion() {
+        let mut pause = PauseFade::default();
+        pause.sample(true, 1_000, false);
+        assert_eq!(pause.sample(false, 1_499, false), (1.0, None));
+
+        pause.sample(true, 2_000, false);
+        let halfway = pause.sample(true, 2_660, false).0;
+        assert_eq!(pause.sample(false, 2_660, false).0, halfway);
+        assert!(pause.sample(false, 2_820, false).0 > halfway);
+        assert_eq!(pause.sample(false, 2_980, false), (1.0, None));
+
+        pause.sample(true, 3_000, true);
+        assert_eq!(pause.sample(true, 3_499, true).0, 1.0);
+        assert_eq!(pause.sample(true, 3_500, true), (0.0, None));
+        assert_eq!(pause.sample(false, 3_600, true), (1.0, None));
     }
 
     #[test]

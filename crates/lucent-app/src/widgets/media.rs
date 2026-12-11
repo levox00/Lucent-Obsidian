@@ -180,8 +180,9 @@ impl Media {
         let label = format!("{name} {}%", p.value.round());
         let w = ui.measure(&label, small, 600) + 14.0;
         let b = [r[0] + (r[2] - w) / 2.0, r[1] + 3.0, w, small + 8.0];
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], [0.0, 0.0, 0.0, 0.72]).radius(b[3] / 2.0));
-        ui.label_ltr(&label, small, 600, b[0], b[2], b[1] + b[3] / 2.0, Align::Center, [1.0; 4]);
+        let theme = ui.cx.theme;
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], theme.menu).radius(b[3] / 2.0).border(1.0, theme.border));
+        ui.label_ltr(&label, small, 600, b[0], b[2], b[1] + b[3] / 2.0, Align::Center, theme.text);
     }
 
     /// Prev / play / next, left to right whatever the language, the group at the reading end. True: one was hit.
