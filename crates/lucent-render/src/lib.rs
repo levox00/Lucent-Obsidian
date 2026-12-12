@@ -21,6 +21,17 @@ const SLOT: u64 = 256;
 /// 6 levels down + 5 up + 2 Gaussian passes.
 const MAX_PASSES: u64 = 13;
 
+/// A caption can either have a separate reflective surface or share the dock's contour.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LyricGlass {
+    #[default]
+    None,
+    /// Bounds relative to the dock centre in CSS px (y down). Both styles leave room for the text.
+    Dock { center: [f32; 2], half: [f32; 2], alpha: f32, bridge: bool, side: bool },
+    /// On the caption pass only. The level lights its rim without moving its outline.
+    Reflection { level: f32, side: bool },
+}
+
 /// The glass hover state (port of `GlassHover` in src/lib/magnify.ts), all in CSS px.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hover {
@@ -38,6 +49,7 @@ pub struct Hover {
     pub wave: f32,
     /// Where those bulges are, radians (advances with the music).
     pub phase: f32,
+    pub lyrics: LyricGlass,
 }
 
 /// Everything the composite pass needs besides the hover.
@@ -70,8 +82,8 @@ pub struct Look {
     pub blob: [f32; 4],
     /// Extra half-width of the drop (CSS px): 0 = round, else a capsule as wide as the pulled widget.
     pub blob_ext: f32,
-    /// Extra room above and below the capsule in `viewport` (CSS px), for the drop.
-    pub reach: f32,
+    /// Extra room on either side of the capsule along each axis (CSS px).
+    pub reach: [f32; 2],
 }
 
 /// Where the glass goes this frame.
@@ -111,7 +123,11 @@ struct CompU {
     geo: [f32; 4],
     blob: [f32; 4],
     fx: [f32; 4],
+    caption: [f32; 4],
+    lyric_fx: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<CompU>() as u64 <= SLOT);
 
 struct Target {
     tex: wgpu::Texture,
@@ -522,6 +538,14 @@ impl GlassRenderer {
         let dpr = look.dpr;
         let f = &look.frost;
         let a = look.ambient;
+        let (caption, lyric_fx) = match hover.lyrics {
+            LyricGlass::None => ([0.0; 4], [0.0; 4]),
+            LyricGlass::Dock { center, half, alpha, bridge, side } => (
+                [center[0] * dpr, -center[1] * dpr, half[0] * dpr, half[1] * dpr],
+                [alpha, f32::from(bridge), f32::from(side), 0.0],
+            ),
+            LyricGlass::Reflection { level, side } => ([0.0; 4], [0.0, 0.0, f32::from(side), 1.0 + level]),
+        };
         let u = CompU {
             size: [w, h],
             pad: [look.pad * dpr, look.pad * dpr],
@@ -535,14 +559,16 @@ impl GlassRenderer {
             p2: [(hover.x + look.pad) * dpr, hover.y, hover.vel, hover.radius * dpr],
             p3: [look.edge_dir, look.ambient_mix, look.tint_fill, hover.wave * look.bulge],
             geo: [
-                vw0 / 2.0 - look.pad * dpr,
-                vh0 / 2.0 - (look.pad + look.reach) * dpr,
+                vw0 / 2.0 - (look.pad + look.reach[0]) * dpr,
+                vh0 / 2.0 - (look.pad + look.reach[1]) * dpr,
                 (vx0 + vw0 / 2.0) - (vx + w / 2.0),
                 (vy + h / 2.0) - (vy0 + vh0 / 2.0),
             ],
             // y down (CSS) -> y up (GL).
             blob: [look.blob[0] * dpr, -look.blob[1] * dpr, look.blob[2] * dpr, look.blob[3] * dpr],
             fx: [look.opacity.clamp(0.0, 1.0), if look.hollow { 1.0 } else { 0.0 }, look.blob_ext * dpr, hover.phase],
+            caption,
+            lyric_fx,
         };
         ([vx, vy, w, h], u)
     }

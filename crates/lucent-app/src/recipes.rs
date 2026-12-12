@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lucent_core::i18n::{Lang, ui};
 use lucent_core::storage::settings::{
-    MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_DRAG_OFFSET, MAX_LYRICS_OUTLINE, MAX_START_WIDTH, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings,
+    LYRICS_STYLES, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_DRAG_OFFSET, MAX_LYRICS_OUTLINE, MAX_START_WIDTH, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -96,6 +96,7 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
             "autoHideStyle" => matches!(text, "slide" | "fade" | "scale"),
             "windowAnimationSpeed" => matches!(text, "fast" | "normal" | "smooth"),
             "lyricsPlacement" => matches!(text, "dock" | "outside"),
+            "lyricsStyle" => LYRICS_STYLES.contains(&text),
             "appsScope" => matches!(text, "all" | "monitor"),
             "windowOverlap" => matches!(text, "float" | "reserve"),
             "timeFormat" => matches!(text, "auto" | "12h" | "24h"),
@@ -403,6 +404,7 @@ mod tests {
             hide_on_fullscreen: false,
             show_lyrics: true,
             lyrics_placement: "dock".into(),
+            lyrics_style: "bridge".into(),
             window_animation_speed: "smooth".into(),
             lyrics_outline: false,
             lyrics_outline_thickness: 2.5,
@@ -437,6 +439,7 @@ mod tests {
         assert!(!current.hide_on_fullscreen);
         assert!(current.show_lyrics);
         assert_eq!(current.lyrics_placement, "dock");
+        assert_eq!(current.lyrics_style, "bridge");
         assert_eq!(current.window_animation_speed, "smooth");
         assert!(!current.lyrics_outline);
         assert_eq!(current.lyrics_outline_thickness, 2.5);
@@ -450,7 +453,7 @@ mod tests {
     fn legacy_recipes_ignore_unrecognised_fields_and_widgets() {
         let old = br#"{
             "format":"winglass-recipe", "version":1, "name":"  Example\n  ",
-            "settings":{"theme":"white", "glassFrostLevel":9, "clearMode":true,
+            "settings":{"theme":"white", "glassFrostLevel":9, "clearMode":true, "lyricsStyle":"unknown",
                         "taskbarMode":"native", "captureVisible":true, "startButtonImagePath":"C:\\private.png"},
             "layout":[{"widgetId":"apps","span":"3x1"}, {"widgetId":"apps"},
                       {"widgetId":"unknown"}, {"widgetId":"clock","span":"invalid"}]
@@ -462,6 +465,7 @@ mod tests {
             capture_visible: false,
             app_preview_controls: false,
             fullscreen_dwell_reveal: true,
+            lyrics_style: "reflection".into(),
             lyrics_outline_thickness: 2.5,
             ..Default::default()
         };
@@ -474,6 +478,7 @@ mod tests {
         assert!(!current.capture_visible);
         assert!(!current.app_preview_controls);
         assert!(current.fullscreen_dwell_reveal);
+        assert_eq!(current.lyrics_style, "reflection");
         assert_eq!(current.lyrics_outline_thickness, 2.5);
         assert!(current.start_button_image_path.is_none());
         let items = recipe.items();

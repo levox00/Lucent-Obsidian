@@ -476,7 +476,7 @@ impl Panel {
             hollow: self.dock_material && t.id == "transparent",
             blob: [0.0; 4],
             blob_ext: 0.0,
-            reach: 0.0,
+            reach: [0.0; 2],
         }
     }
 }

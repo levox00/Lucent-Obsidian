@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_LYRICS_OUTLINE, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings, WorldClock};
+use lucent_core::storage::settings::{LYRICS_STYLES, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_LYRICS_OUTLINE, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -945,6 +945,12 @@ fn build() -> Table {
         }),
     )
     .show = |s| s.show_lyrics;
+    b.row(
+        K("settings.lyricsStyle"),
+        None,
+        seg(&LYRICS_STYLES, |s| s.lyrics_style.clone(), |s, v| s.lyrics_style = v.into(), |l, v| dk(l, &format!("settings.lyricsStyle.{v}"), v)),
+    )
+    .show = |s| s.show_lyrics && s.lyrics_placement == "outside";
     b.row(K("settings.lyricsOutline"), None, toggle!(lyrics_outline)).show = |s| s.show_lyrics;
     b.row(
         K("settings.lyricsOutlineThickness"),
@@ -2829,6 +2835,26 @@ mod tests {
             assert_eq!(selected(&settings), preset);
             assert_eq!(settings.dock_extra_height(), 12.0);
         }
+    }
+
+    #[test]
+    fn lyrics_style_is_only_offered_for_the_pop_out() {
+        let row = table().rows.iter().find(|r| matches!(r.label, Label::Key("settings.lyricsStyle"))).unwrap();
+        let Ctl::Seg { values, get, set, name, .. } = row.ctl else { panic!("lyrics style selector missing") };
+        let mut s = Settings::default();
+        assert!(!(row.show)(&s));
+        s.show_lyrics = true;
+        assert!((row.show)(&s));
+        assert_eq!(get(&s), "standard");
+        assert_eq!(values, &["standard", "reflection", "bridge"]);
+        for (&value, label) in values.iter().zip(["Standard", "Lichtreflex", "Glasbrücke"]) {
+            assert_eq!(name(Lang::De, value), label);
+            set(&mut s, value);
+            assert_eq!(get(&s), value);
+        }
+        s.lyrics_placement = "dock".into();
+        assert!(!(row.show)(&s));
+        assert_eq!(get(&s), "bridge");
     }
 
     #[test]

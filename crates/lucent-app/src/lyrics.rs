@@ -3,8 +3,10 @@
 use std::f32::consts::TAU;
 
 use lucent_core::providers::lyrics;
+use lucent_core::storage::settings::Settings;
 use lucent_core::win32::dock::DockEdge;
 use lucent_render::text::HorizontalFade;
+use lucent_render::{GlassDraw, LyricGlass};
 
 use crate::dock::Measure;
 use crate::smoothstep;
@@ -75,6 +77,39 @@ pub struct Caption {
     /// Bounds of both endpoints, so the glass capture stays put during the animation.
     pub capture: [f32; 4],
     pub moving: bool,
+}
+
+/// Style only the visible pop-out. The original, inline and hidden cases leave both draws alone.
+pub fn apply_glass(settings: &Settings, pill: [f32; 4], caption: Backdrop, wave: (f32, f32), dock: &mut GlassDraw, popup: &mut Option<GlassDraw>) {
+    let Some(surface) = popup.as_mut() else { return };
+    // Clear mode has no common dock surface to join. Keep the caption on its own glass.
+    let bridge = match settings.lyrics_style.as_str() {
+        "reflection" => false,
+        "bridge" => !settings.clear_mode,
+        _ => return,
+    };
+    let [x, y, w, h] = caption.rect;
+    let half = [w * 0.5, h * 0.5];
+    let center = [x + half[0] - pill[0] - pill[2] * 0.5, y + half[1] - pill[1] - pill[3] * 0.5];
+    let side = settings.side();
+    dock.hover.lyrics = LyricGlass::Dock { center, half, alpha: caption.alpha, bridge, side };
+    if bridge {
+        // Draw the two shapes and their neck once, with one continuous refracting rim.
+        // Symmetric viewport padding leaves the pill's centre and desktop sampling coordinates intact.
+        for axis in 0..2 {
+            let reach = &mut dock.look.reach[axis];
+            let extra = (center[axis].abs() + half[axis] - pill[axis + 2] * 0.5 - *reach).max(0.0);
+            *reach += extra;
+            dock.viewport[axis] -= extra * dock.look.dpr;
+            dock.viewport[axis + 2] += 2.0 * extra * dock.look.dpr;
+        }
+        *popup = None;
+    } else {
+        let (level, phase) = wave;
+        let reactive = settings.sound_wave && dock.look.bulge > 0.0;
+        surface.hover.phase = if reactive { phase } else { 0.0 };
+        surface.hover.lyrics = LyricGlass::Reflection { level: if reactive { level } else { 0.0 }, side };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +206,7 @@ impl Lyrics {
         self.transition = 0.0;
     }
 
-    pub fn paint(&mut self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], outline: Option<f32>) -> Option<Caption> {
+    pub fn paint(&mut self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], outline: Option<f32>, anchor: Option<DockEdge>) -> Option<Caption> {
         let playback_opacity = self.playback_opacity.unwrap_or(1.0);
         if playback_opacity <= 0.0 {
             return None;
@@ -212,12 +247,19 @@ impl Lyrics {
         let target_opacity = if visible { 1.0 } else { 0.0 };
         let opacity = from.opacity + (target_opacity - from.opacity) * ease;
         self.painted = Some(Geometry { size, opacity });
-        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        // A side dock's available caption area can be very wide. Keep the new surfaces
+        // next to the dock as the line changes, including during a resize.
         let rect_at = |[width, height]: [f32; 2]| {
             let (width, height) = (width.min(w), height.min(h));
-            [cx - width / 2.0, cy - height / 2.0, width, height]
+            let left = match anchor {
+                Some(DockEdge::Left) => x,
+                Some(DockEdge::Right) => x + w - width,
+                _ => x + w / 2.0 - width / 2.0,
+            };
+            [left, y + h / 2.0 - height / 2.0, width, height]
         };
         let rect = rect_at(size);
+        let area = if anchor.is_some() { [rect[0] + (rect[2] - w) * 0.5, y, w, h] } else { area };
         let capture = if t < 1.0 {
             rect_at(std::array::from_fn(|i| from.size[i].max(target[i])))
         } else {
@@ -399,6 +441,92 @@ mod tests {
         }
     }
 
+    fn glass(pill: [f32; 4]) -> GlassDraw {
+        let [x, y, w, h] = pill;
+        GlassDraw {
+            look: lucent_render::Look {
+                frost: lucent_render::frost_preset("liquid-glass", 0.5),
+                radius: 24.0, pad: 20.0, dpr: 1.5, lum: 0.5, body: [0.0; 3], bulge: 1.0, edge_dir: 1.0,
+                ambient: [[1.0; 3]; 3], ambient_mix: 0.0, tint_fill: 0.0, opacity: 1.0, hollow: false,
+                blob: [0.0; 4], blob_ext: 0.0, reach: [0.0; 2],
+            },
+            hover: Default::default(),
+            viewport: [x - 20.0, y - 20.0, w + 40.0, h + 40.0].map(|v| v * 1.5),
+            inner: pill.map(|v| v * 1.5),
+        }
+    }
+
+    #[test]
+    fn only_the_reflective_caption_takes_the_music_phase_and_its_text_stays_still() {
+        let pill = [100.0, 200.0, 600.0, 48.0];
+        let caption = Backdrop { rect: [300.0, 142.0, 200.0, 32.0], alpha: 0.7, style: BackdropStyle::Dock };
+        let mut settings = Settings { sound_wave: true, ..Settings::default() };
+        let mut dock = glass(pill);
+        let mut popup = Some(glass(caption.rect));
+        apply_glass(&settings, pill, caption, (2.5, 0.9), &mut dock, &mut popup);
+        assert!(matches!(dock.hover.lyrics, LyricGlass::None));
+        assert!(matches!(popup.unwrap().hover.lyrics, LyricGlass::None));
+
+        settings.lyrics_style = "reflection".into();
+        apply_glass(&settings, pill, caption, (2.5, 0.9), &mut dock, &mut popup);
+        assert!(matches!(dock.hover.lyrics, LyricGlass::Dock { bridge: false, alpha: 0.7, .. }));
+        let reflected = popup.unwrap();
+        assert!(matches!(reflected.hover.lyrics, LyricGlass::Reflection { level: 2.5, .. }));
+        assert_eq!((reflected.hover.phase, reflected.hover.wave), (0.9, 0.0));
+        assert_eq!(reflected.viewport, glass(caption.rect).viewport);
+        assert_eq!(dock.viewport, glass(pill).viewport);
+
+        // Clear mode hides the shared dock body. No orphaned neck or animated rim with motion off.
+        settings.lyrics_style = "bridge".into();
+        settings.clear_mode = true;
+        dock.look.bulge = 0.0;
+        apply_glass(&settings, pill, caption, (3.0, 1.7), &mut dock, &mut popup);
+        assert!(matches!(popup.unwrap().hover.lyrics, LyricGlass::Reflection { level: 0.0, .. }));
+        assert_eq!(popup.unwrap().hover.phase, 0.0);
+    }
+
+    #[test]
+    fn the_bridge_joins_the_near_edge_and_preserves_the_pill_at_fractional_scale() {
+        let screen = (960.0, 800.0);
+        let theme = crate::ui::theme::theme("liquid-glass", "");
+        for (edge, pill) in [
+            (DockEdge::Bottom, [140.0, 720.0, 680.0, 48.0]),
+            (DockEdge::Top, [140.0, 32.0, 680.0, 48.0]),
+            (DockEdge::Left, [32.0, 100.0, 48.0, 600.0]),
+            (DockEdge::Right, [880.0, 100.0, 48.0, 600.0]),
+        ] {
+            let settings = Settings { position: edge.as_str().into(), lyrics_style: "bridge".into(), clear_mode: false, ..Default::default() };
+            let mut lyrics = Lyrics::default();
+            lyrics.change_line(Some("On the rim".into()), false);
+            lyrics.transition = 1.0;
+            let mut painter = Painter::new(1.0, screen);
+            let anchor = edge.vertical().then_some(edge);
+            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area(pill, screen, edge).unwrap(), None, anchor).unwrap().backdrop;
+            let [x, y, w, h] = caption.rect;
+            assert_eq!(painter.texts[0].x, x + PADDING);
+            let gap = match edge {
+                DockEdge::Bottom => pill[1] - y - h,
+                DockEdge::Top => y - pill[1] - pill[3],
+                DockEdge::Left => x - pill[0] - pill[2],
+                DockEdge::Right => pill[0] - x - w,
+            };
+            assert_eq!(gap, if edge.vertical() { GAP } else { GAP + (HEIGHT - h) / 2.0 });
+            let mut dock = glass(pill);
+            let mut popup = Some(glass(caption.rect));
+            apply_glass(&settings, pill, caption, (0.0, 0.0), &mut dock, &mut popup);
+            assert!(popup.is_none());
+            assert!(matches!(dock.hover.lyrics, LyricGlass::Dock { bridge: true, side, .. } if side == edge.vertical()));
+            for axis in 0..2 {
+                let center = dock.viewport[axis] + dock.viewport[axis + 2] * 0.5;
+                let extent = dock.viewport[axis + 2] / dock.look.dpr - 2.0 * (dock.look.pad + dock.look.reach[axis]);
+                assert_eq!(center, (pill[axis] + pill[axis + 2] * 0.5) * dock.look.dpr);
+                assert_eq!(extent, pill[axis + 2]);
+                assert!(dock.viewport[axis] <= caption.rect[axis] * dock.look.dpr);
+                assert!(dock.viewport[axis] + dock.viewport[axis + 2] >= (caption.rect[axis] + caption.rect[axis + 2]) * dock.look.dpr);
+            }
+        }
+    }
+
     #[test]
     fn pause_holds_the_caption_for_half_a_second_then_fades_text_and_backdrop() {
         let theme = crate::ui::theme::theme("liquid-glass", "");
@@ -415,7 +543,7 @@ mod tests {
         assert!(wake.is_some());
         lyrics.playback_opacity = Some(half);
         let mut painter = Painter::new(1.0, (180.0, HEIGHT));
-        let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
         assert_eq!(caption.backdrop.alpha, 0.5);
         assert!(painter.texts.iter().any(|text| text.color[3] == theme.text[3] * 0.5));
 
@@ -423,7 +551,7 @@ mod tests {
         assert_eq!((hidden, wake), (0.0, None));
         lyrics.playback_opacity = Some(hidden);
         let mut painter = Painter::new(1.0, (180.0, HEIGHT));
-        assert!(lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).is_none());
+        assert!(lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, None).is_none());
         assert!(painter.texts.is_empty());
     }
 
@@ -453,7 +581,7 @@ mod tests {
         let draw = |lyrics: &mut Lyrics, t| {
             lyrics.transition = t;
             let mut painter = Painter::new(1.0, (180.0, HEIGHT));
-            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
             (caption, painter.texts)
         };
         let check_reveal = |line: &lucent_render::TextDraw, progress: f32, from_edges: bool| {
@@ -522,21 +650,21 @@ mod tests {
         let mut caption = Lyrics::default();
         caption.change_line(Some("First".into()), false);
         caption.transition = 1.0;
-        let old = caption.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        let old = caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
         caption.change_line(None, true);
         caption.transition = 1.0;
         painter.texts.clear();
-        let gap = caption.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        let gap = caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
         assert_eq!(gap.backdrop.rect, old.backdrop.rect);
         assert_eq!(gap.backdrop.alpha, 1.0);
         assert!(painter.texts.is_empty());
 
         caption.change_line(None, false);
         caption.transition = 0.5;
-        let exit = caption.paint(&mut painter, &mut Fixed, &theme, area, None).unwrap();
+        let exit = caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
         assert_eq!(exit.backdrop.alpha, 0.5);
         caption.transition = 1.0;
-        assert!(caption.paint(&mut painter, &mut Fixed, &theme, area, None).is_none());
+        assert!(caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).is_none());
     }
 
     #[test]

@@ -97,6 +97,8 @@ struct CompU {
     geo: vec4f,   // pill half extents (device px), pill centre minus the clipped viewport's centre (GL px)
     blob: vec4f,  // metaball centre from the pill centre (GL px), radius, smooth-union width; r = 0: none
     fx: vec4f,    // opacity, hollow (1 = hairline only, « Transparent »), drop half-width, music wave phase
+    caption: vec4f, // caption centre relative to the dock (GL px), half extents
+    lyric_fx: vec4f, // caption opacity on dock, bridge, side dock, independent reflection (1 + level, 0 off)
 }
 
 @group(0) @binding(0) var t_blur: texture_2d<f32>;  // frosted desktop
@@ -163,12 +165,8 @@ fn dropletPx(x: f32) -> f32 {
     return u_hoverActive() * u_dpr() * (13.71 * exp(-0.5 * u2) - 5.21 * exp(-0.125 * u2));
 }
 
-// The music wave along the whole capsule. Faded over the rounded ends.
-fn wavePx(x: f32, hp: vec2f) -> f32 {
-    let amp = cu.p3.w;
-    if (amp <= 0.0) {
-        return 0.0;
-    }
+// Shared by the dock silhouette and the light reflected on the facing caption rim.
+fn musicCrest(x: f32) -> f32 {
     let dpr = u_dpr();
     let ph = cu.fx.w;
     // Mirrored from the centre like an audio waveform: tallest in the middle, spiky crests falling off to the ends.
@@ -177,15 +175,40 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     // Wide, soft crests (smooth sines, no cusps): a relaxed swell rather than a tight comb.
     let w1 = 0.5 + 0.5 * sin(ax / 30.0 - 2.3 * ph);
     let w2 = 0.5 + 0.5 * sin(ax / 62.0 + 1.1 * ph);
-    let spikes = 0.6 * w1 * w1 + 0.4 * w2;
+    return 0.6 * w1 * w1 + 0.4 * w2;
+}
+
+// The music wave along the whole capsule. Faded over the rounded ends.
+fn wavePx(x: f32, hp: vec2f) -> f32 {
+    let amp = cu.p3.w;
+    if (amp <= 0.0) {
+        return 0.0;
+    }
+    let dpr = u_dpr();
+    let spikes = musicCrest(x);
     let env = 0.15 + 0.85 * exp(-pow(abs(x) / (0.38 * hp.x), 2.0));
     let ends = smoothstep(hp.x, hp.x - 1.5 * hp.y, abs(x));
     return amp * dpr * 30.0 * spikes * env * ends;
 }
 
+// Keep both the cursor and strong beats away from visible text. Release the
+// wave only at the transparent end of a fade, when the lettering is gone.
+fn leaveCaptionRoom(x: f32, hp: vec2f, swell: f32) -> f32 {
+    if (cu.lyric_fx.x <= 0.0 || cu.lyric_fx.z > 0.5) {
+        return swell;
+    }
+    let dpr = u_dpr();
+    let gap = abs(cu.caption.y) - cu.caption.w - hp.y;
+    let limit = max(gap - 8.0 * dpr, dpr);
+    let span = abs(x - cu.caption.x) - cu.caption.z;
+    let mask = 1.0 - smoothstep(0.0, 40.0 * dpr, span);
+    let capped = limit * tanh(clamp(swell / limit, -12.0, 12.0));
+    return mix(swell, capped, mask * smoothstep(0.0, 0.08, cu.lyric_fx.x));
+}
+
 // The capsule deformed by the droplet and the music wave. hp = resting half extents.
 fn sdPill(p: vec2f, hp: vec2f, r: f32) -> f32 {
-    let b = dropletPx(p.x) + wavePx(p.x, hp);
+    let b = leaveCaptionRoom(p.x, hp, dropletPx(p.x) + wavePx(p.x, hp));
     let riding = smoothstep(0.1, 0.9, -u_hoverY());
     let bc = b * (1.0 - 0.25 * riding);
     let be = b * 0.32 * riding;
@@ -206,9 +229,32 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
     return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-// The capsule, plus the widget drop while one is added or removed.
+// Unit vector from the dock towards the screen interior, in the shader's y-up coordinates.
+fn captionDirection() -> vec2f {
+    return select(vec2f(0.0, u_edgeDir()), vec2f(-u_edgeDir(), 0.0), cu.lyric_fx.z > 0.5);
+}
+
 fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
-    let d = sdPill(p, hp, r);
+    var d = sdPill(p, hp, r);
+    if (cu.lyric_fx.y > 0.5 && cu.lyric_fx.x > 0.0) {
+        let dir = captionDirection();
+        let tangent = abs(dir.yx);
+        let local = p - cu.caption.xy;
+        let half = cu.caption.zw;
+        let cap = sdRoundedBox(local, half, min(u_radius(), min(half.x, half.y)));
+        let base = dot(hp, abs(dir));
+        let gap = max(dot(cu.caption.xy, dir) - dot(half, abs(dir)) - base, u_dpr());
+        // Union with a short rounded neck. The outer contour supplies the normal for
+        // refraction, shadow and the transparent theme's continuous hairline.
+        let neck = min(19.0 * u_dpr(), 0.54 * dot(half, tangent));
+        let k = min(12.0 * u_dpr(), gap * 0.55);
+        let q = vec2f(dot(local, tangent), dot(p, dir) - base - gap * 0.5);
+        // Bury the ends inside both capsules so their internal normals cannot light
+        // up as a second bevel through the middle of the bridge.
+        let overlap = min(16.0 * u_dpr(), min(base, dot(half, abs(dir))));
+        let link = sdRoundedBox(q, vec2f(neck, gap * 0.5 + overlap), min(k * 0.45, neck));
+        d = smin(smin(d, link, k), cap, k);
+    }
     if (cu.blob.z <= 0.0) {
         return d;
     }
@@ -224,6 +270,14 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let hp = cu.geo.xy;
     let pill_size = hp * 2.0;
     let p = uv_gl * cu.size - half_size - cu.geo.zw;
+    // Beside a tall dock a long line can widen the viewport considerably. Skip
+    // empty corners beyond both shadows, leaving headroom for widget drops.
+    if (cu.lyric_fx.y > 0.5 && cu.lyric_fx.z > 0.5 && cu.blob.z <= 0.0) {
+        let margin = 24.0 * dpr;
+        if (abs(p.x) > hp.x + margin && abs(p.y - cu.caption.y) > cu.caption.w + margin) {
+            return vec4f(0.0);
+        }
+    }
     let r = min(u_radius(), min(hp.x, hp.y));
     let d = sdShape(p, hp, r);
     // Near a widget drop the glass turns thick crystal, like the reference: deep lens, wide prism, bright rim.
@@ -242,7 +296,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // Curved meniscus: glass height rises from 0 at the rim to 1 on the flat, 26px in.
     let s = clamp(-d / (26.0 * dpr * (1.0 + 0.5 * dropW)), 0.0, 1.0);
     let h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
-    let rimF = 1.0 - h;
+    // At a joined surface the distance gradient can flip inside the neck.
+    // Let the bevel settle before reaching that medial axis.
+    let rimF = (1.0 - h) * select(1.0, smoothstep(-13.0 * dpr, -5.0 * dpr, d), cu.lyric_fx.y > 0.5);
     let bend = pw(rimF, 1.85);
 
     // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
@@ -315,11 +371,26 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     col = mix(col, cu.body.rgb, cu.body.w);
     let alpha = 1.0 - smoothstep(-1.0 * dpr, 1.0 * dpr, d);
-    let op = cu.fx.x;
+    var op = cu.fx.x;
+    if (cu.lyric_fx.y > 0.5 && cu.lyric_fx.x < 1.0 && cu.lyric_fx.x > 0.0) {
+        // Fade the extended surface with the words, leaving the original dock intact.
+        op *= mix(1.0, cu.lyric_fx.x, smoothstep(0.0, 5.0 * dpr, sdPill(p, hp, r)));
+    }
+    var reflection = 0.0;
+    if (cu.lyric_fx.w >= 1.0) {
+        let dir = captionDirection();
+        let facing = smoothstep(0.25, 0.95, -dot(n, dir));
+        let level = cu.lyric_fx.w - 1.0;
+        let crest = musicCrest(dot(p, abs(dir.yx)));
+        let light = 0.18 + 0.8 * level / (level + 1.5) * crest;
+        reflection = light * facing * smoothstep(-3.2 * dpr, -0.5 * dpr, d);
+        let bright = mix(vec3f(1.0), sweep, 0.5 * u_ambientMix());
+        col = mix(col, bright, reflection);
+    }
     if (cu.fx.y > 0.5) {
         // « Transparent »: no fill, a 1 px white hairline (brighter on the top lip) and the droplet still bends it.
         let line = smoothstep(-1.25 * dpr, -0.25 * dpr, d) * (1.0 - smoothstep(0.0, 0.75 * dpr, d));
-        let a = line * (0.18 + 0.12 * top) * op;
+        let a = line * min(1.0, 0.18 + 0.12 * top + reflection) * op;
         return vec4f(vec3f(a), a);
     }
     // Two-layer drop shadow from the same deformed capsule (light from above), premultiplied black.

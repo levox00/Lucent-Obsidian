@@ -1405,10 +1405,16 @@ impl Dock {
         Some(if v < 0.003 && self.beat < 0.003 { 0.25 } else { 1.0 / 60.0 })
     }
 
+    /// Amplitude and phase shared by the dock and the pop-out caption.
+    pub fn music_wave(&self) -> (f32, f32) {
+        // The slider's 100 % is a 5x swell (200 % = 1000 %): its old range read too faint.
+        (self.beat * self.settings.music_bulge.clamp(0.0, 2.0) as f32 * 5.0, self.beat_phase)
+    }
+
     /// The glass droplet under the cursor, and the music's bulges all along the capsule.
     fn hover(&self) -> Hover {
-        // The slider's 100 % is a 5x swell (200 % = 1000 %): its old range read too faint.
-        Hover { wave: self.beat * self.settings.music_bulge.clamp(0.0, 2.0) as f32 * 5.0, phase: self.beat_phase, ..self.droplet.hover() }
+        let (wave, phase) = self.music_wave();
+        Hover { wave, phase, ..self.droplet.hover() }
     }
 
     /// Â« Mode Clear Â»: the bar's own capsule is gone (main.rs draws it at opacity 0); the Start button, the open-apps
@@ -1766,7 +1772,8 @@ impl Dock {
                 if let Some(area) = crate::lyrics::area(self.screen_pill(), self.screen, edge) {
                     let mut caption = Painter::new(s, self.screen);
                     let outline = self.settings.lyrics_outline.then_some(self.settings.lyrics_outline_thickness as f32);
-                    if let Some(mut painted) = self.lyrics.paint(&mut caption, m, &self.theme, area, outline) {
+                    let anchor = (edge.vertical() && self.settings.lyrics_style != "standard").then_some(edge);
+                    if let Some(mut painted) = self.lyrics.paint(&mut caption, m, &self.theme, area, outline, anchor) {
                         moving |= painted.moving;
                         if self.settings.auto_hide_style == "slide" {
                             painted.backdrop.alpha *= 1.0 - self.slide;

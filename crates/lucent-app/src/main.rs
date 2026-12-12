@@ -619,7 +619,7 @@ fn backdrop_look(mut look: Look, opacity: f32, theme: &ui::theme::Theme, backdro
     look.bulge = 0.0;
     look.blob = [0.0; 4];
     look.blob_ext = 0.0;
-    look.reach = 0.0;
+    look.reach = [0.0; 2];
     look
 }
 
@@ -813,7 +813,7 @@ impl Bar {
             hollow: t.id == "transparent",
             blob: d.melt_shape(),
             blob_ext: d.melt_ext(),
-            reach: if d.dropping() { MELT_REACH } else if d.beat > 0.0 { WAVE_REACH } else { 0.0 },
+            reach: [0.0, if d.dropping() { MELT_REACH } else if d.beat > 0.0 { WAVE_REACH } else { 0.0 }],
         }
     }
 
@@ -882,11 +882,12 @@ impl Bar {
         } else {
             [0.0, 0.0, self.frame_size.0 as f32, self.frame_size.1 as f32]
         };
-        let glass = GlassDraw {
-            look: self.look(),
+        let look = self.look();
+        let mut glass = GlassDraw {
+            look,
             hover: frame.hover,
             viewport: {
-                let reach = if self.dock.dropping() { MELT_REACH } else if self.dock.beat > 0.0 { WAVE_REACH } else { 0.0 };
+                let reach = look.reach[1];
                 [(pill[0] - PAD) * s, (pill[1] - PAD - reach) * s, (pill[2] + 2.0 * PAD) * s, (pill[3] + 2.0 * (PAD + reach)) * s]
             },
             inner,
@@ -911,10 +912,13 @@ impl Bar {
             GlassDraw { look, hover: Default::default(), viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s], inner }
         };
         // The caption yields to flyouts, so both can use the same backdrop layer.
-        let popup = frame.flyout_backdrop.or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
+        let mut popup = frame.flyout_backdrop.or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
         let menu = frame.context_menu.map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu });
         let top = menu.or(frame.preview_backdrop).or(frame.tooltip)
             .map(|top| backdrop(top, menu.is_some() && self.dock.widgets.flyout.is_some()));
+        if let Some(caption) = frame.lyrics {
+            lyrics::apply_glass(&self.dock.settings, pill, caption.backdrop, self.dock.music_wave(), &mut glass, &mut popup);
+        }
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
         let scene = scene_hash(&glass, popup.as_ref(), top.as_ref(), &frame.quads, &frame.texts);
         if self.dirty || scene != self.last_scene {

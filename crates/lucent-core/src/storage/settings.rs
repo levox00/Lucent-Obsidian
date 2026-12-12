@@ -188,6 +188,8 @@ pub const MAX_BAR_EXTRA: f64 = 48.0;
 /// Stroke thickness of dock lyrics, in logical px.
 pub const MIN_LYRICS_OUTLINE: f64 = 0.5;
 pub const MAX_LYRICS_OUTLINE: f64 = 3.0;
+/// Available styles for lyrics displayed outside the dock.
+pub const LYRICS_STYLES: [&str; 3] = ["standard", "reflection", "bridge"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -271,6 +273,7 @@ pub struct Settings {
     pub show_lyrics: bool,
     /// Where the dock shows lyrics: underneath the song title or in a separate caption.
     pub lyrics_placement: String,
+    pub lyrics_style: String,
     pub lyrics_outline: bool,
     pub lyrics_outline_thickness: f64,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
@@ -400,6 +403,7 @@ impl Default for Settings {
             music_ambiance: false,
             show_lyrics: false,
             lyrics_placement: "outside".into(),
+            lyrics_style: "standard".into(),
             lyrics_outline: true,
             lyrics_outline_thickness: 1.0,
             glass_bulge: true,
@@ -536,6 +540,9 @@ impl Settings {
         settings.lyrics_outline_thickness = settings.lyrics_outline_thickness.clamp(MIN_LYRICS_OUTLINE, MAX_LYRICS_OUTLINE);
         if settings.lyrics_placement != "dock" {
             settings.lyrics_placement = "outside".into();
+        }
+        if !LYRICS_STYLES.contains(&settings.lyrics_style.as_str()) {
+            settings.lyrics_style = "standard".into();
         }
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
@@ -678,6 +685,19 @@ mod tests {
         assert_eq!(legacy.lyrics_outline_thickness, 2.5);
         let stored = serde_json::to_value(legacy).unwrap();
         assert!(stored.get("lyricsWidth").is_none());
+    }
+
+    #[test]
+    fn pop_out_lyrics_keep_the_original_style_until_another_is_selected() {
+        assert_eq!(Settings::default().lyrics_style, "standard");
+        assert_eq!(Settings::parse(r#"{"showLyrics":true,"lyricsPlacement":"outside"}"#).0.lyrics_style, "standard");
+        assert_eq!(Settings::parse(r#"{"lyricsStyle":"unknown"}"#).0.lyrics_style, "standard");
+        for style in ["reflection", "bridge"] {
+            let settings = Settings { lyrics_style: style.into(), lyrics_placement: "dock".into(), ..Settings::default() };
+            let saved = serde_json::to_value(settings).unwrap();
+            assert_eq!(saved["lyricsStyle"], style);
+            assert_eq!(Settings::parse(&saved.to_string()).0.lyrics_style, style);
+        }
     }
 
     #[test]
