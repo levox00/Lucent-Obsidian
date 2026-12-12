@@ -41,6 +41,9 @@ use windows::core::{BOOL, PCWSTR};
 use super::{from_wide, last_external_foreground, wide};
 use crate::lru::LruCache;
 
+mod groups;
+pub use groups::{detach_pin, group_pins, pin_for_app, rename_group, ungroup_pins};
+
 /// Launch target / icon key prefix of packaged apps: `shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude`.
 pub const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
 
@@ -56,17 +59,29 @@ pub fn shell_display_name(item: &windows::Win32::UI::Shell::IShellItem, kind: wi
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
-    /// Stable id: pinned shortcut path, or lowercase exe path for unpinned running apps.
+    /// Stable id: a pin's target, the group's id or an unpinned running app's lowercase path.
     pub id: String,
     pub name: String,
     pub exe_path: Option<String>,
     pub icon_key: String,
     pub pinned_path: Option<String>,
+    /// True for a direct directory pin, including a member of an app group.
+    pub is_folder: bool,
     /// What Open / New window / Pin launch: the pin, the exe, or `shell:AppsFolder\<AUMID>` for a web app. None when
     /// nothing can start it again (a web app with no Start entry).
     pub launch_path: Option<String>,
     pub windows: Vec<AppWindow>,
     pub is_active: bool,
+    /// Groups keep their windows on the individual entries so only the chosen app is activated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<AppEntry>,
+}
+
+impl AppEntry {
+    /// Use the saved kind here: hover and click handlers must never stat a network path.
+    pub fn folder_path(&self) -> Option<&str> {
+        self.pinned_path.as_deref().filter(|path| self.is_folder && !self.is_group() && Path::new(path).is_absolute())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,15 +104,21 @@ pub struct RawWindow {
 }
 
 /// One Lucent pin, in dock order. Persisted as JSON in `kv.pinned_apps`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pin {
-    /// Launch target (.lnk / .exe / `shell:AppsFolder\<AUMID>`); also the dock id.
+    /// Launch target (shortcut, executable, folder or `shell:AppsFolder\<AUMID>`) or a stable group id.
     pub target: String,
     pub name: String,
     pub icon_key: String,
-    /// Executable matched against open windows. None for packaged AUMIDs: their windows stay unpinned entries.
+    /// Executable matched against open windows. Packaged apps may match by AUMID instead.
     pub exe: Option<String>,
+    /// A directory dragged directly from Explorer. A shortcut to one is still a shortcut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
+    /// Original pins in display order. Omitted on ordinary pins to preserve their stored format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Pin>,
 }
 
 /// None until loaded from SQLite or seeded once from the Windows taskbar pins.
@@ -109,20 +130,57 @@ pub fn set_pins(pins: Vec<Pin>) {
     *PINS.lock() = Some(pins);
 }
 
-/// `pins` plus `target` at the end (dock order = list order); unchanged if that target or its executable is already
-/// pinned. `exe`: `target_exe(target)`, looked up by the caller (it may resolve a shortcut).
-pub fn with_pin(mut pins: Vec<Pin>, target: String, name: String, icon_key: String, exe: Option<String>) -> Vec<Pin> {
-    let same = |p: &Pin| p.target.eq_ignore_ascii_case(&target) || matches!((&p.exe, &exe), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
-    if !pins.iter().any(same) {
-        pins.push(Pin { target, name, icon_key, exe });
+/// Pin from the Start menu or a running app. Call on the same worker as `target_exe`.
+pub fn with_pin(pins: Vec<Pin>, target: String, name: String, icon_key: String, exe: Option<String>) -> Vec<Pin> {
+    let path = Path::new(&target);
+    let folder = path.is_absolute() && path.is_dir();
+    let exe = if folder { None } else { exe };
+    with_resolved_pin(pins, Pin { target, name, icon_key, exe, folder, children: Vec::new() })
+}
+
+/// Keep the drop worker's original pin kind. No filesystem access when inserting a pin on the UI thread.
+pub fn with_resolved_pin(mut pins: Vec<Pin>, pin: Pin) -> Vec<Pin> {
+    if !pin.is_group() && !pins.iter().any(|p| p.matches(&pin) || p.children.iter().any(|child| child.matches(&pin))) {
+        pins.push(pin);
     }
     pins
 }
 
-/// `pins` without `target`.
+/// Removing a group returns its children to the dock.
 pub fn without_pin(mut pins: Vec<Pin>, target: &str) -> Vec<Pin> {
-    pins.retain(|p| p.target != target);
+    if !ungroup_pins(&mut pins, target) {
+        pins.retain(|p| p.target != target);
+    }
     pins
+}
+
+/// Desktop shortcuts (including Steam .url files), programs and folders can be pinned from Explorer.
+/// A folder keeps its full name even when it contains a dot.
+fn drop_info(path: &Path) -> Option<(&str, bool)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = path.metadata().ok()?;
+    if meta.is_dir() {
+        return Some((path.file_name().unwrap_or(path.as_os_str()).to_str()?, true));
+    }
+    let ext = path.extension()?;
+    if meta.is_file() && ["lnk", "exe", "url"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return Some((path.file_stem()?.to_str()?, false));
+    }
+    None
+}
+
+pub fn drop_name(path: &Path) -> Option<&str> {
+    drop_info(path).map(|(name, _)| name)
+}
+
+/// Resolve only for window matching. Launch the original shortcut, preserving its arguments and icon.
+pub fn dropped_pin(target: String) -> Option<Pin> {
+    let (name, folder) = drop_info(Path::new(&target))?;
+    let name = name.to_owned();
+    let exe = if folder { None } else { target_exe(&target) };
+    Some(Pin { icon_key: target.clone(), target, name, exe, folder, children: Vec::new() })
 }
 
 /// Persist the pin list (`kv.pinned_apps`) and make it the live one.
@@ -135,8 +193,38 @@ pub fn save_pins(db: &crate::storage::db::Db, pins: Vec<Pin>) -> Result<(), Stri
 
 /// The saved pin list, if any (else `pins()` seeds from the Windows taskbar on first use).
 pub fn load_pins(db: &crate::storage::db::Db) {
-    if let Some(pins) = db.kv_get("pinned_apps").and_then(|j| serde_json::from_str(&j).ok()) {
-        set_pins(pins);
+    let Some(mut pins) = db.kv_get("pinned_apps").and_then(|j| serde_json::from_str::<Vec<Pin>>(&j).ok()) else { return };
+    let check: Vec<_> = legacy_folder_candidates(&mut pins).map(|p| p.target.clone()).collect();
+    set_pins(pins);
+    if !check.is_empty() {
+        // Check old pins once, off the UI thread and outside the lock. A profile switch or a
+        // concurrent edit must not be overwritten. The next normal pin save persists the flag.
+        let _ = std::thread::Builder::new().name("lucent-folder-pins".into()).spawn(move || {
+            for path in check {
+                if Path::new(&path).is_dir() {
+                    if let Some(current) = PINS.lock().as_mut() {
+                        mark_legacy_folder(current, &path);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Before the folder flag existed, only Explorer directory drops used the entire file name
+/// (including its extension) as the label. Regular launchers used the file stem.
+fn legacy_folder_candidates(pins: &mut [Pin]) -> impl Iterator<Item = &mut Pin> {
+    pins.iter_mut().flat_map(|p| if p.is_group() { p.children.as_mut_slice() } else { std::slice::from_mut(p) })
+        .filter(|p| {
+            let path = Path::new(&p.target);
+            !p.folder && p.icon_key == p.target && path.is_absolute() && path.file_name().and_then(|s| s.to_str()) == Some(p.name.as_str())
+        })
+}
+
+fn mark_legacy_folder(pins: &mut [Pin], path: &str) {
+    if let Some(pin) = legacy_folder_candidates(pins).find(|p| p.target == path) {
+        pin.folder = true;
+        pin.exe = None;
     }
 }
 
@@ -146,7 +234,7 @@ pub fn pins() -> Vec<Pin> {
     }
     let seed: Vec<Pin> = pinned_shortcuts()
         .into_iter()
-        .map(|s| Pin { target: s.path.clone(), name: s.name, icon_key: s.path, exe: s.target })
+        .map(|s| Pin { target: s.path.clone(), name: s.name, icon_key: s.path, exe: s.target, folder: false, children: Vec::new() })
         .collect();
     PINS.lock().get_or_insert(seed).clone()
 }
@@ -572,6 +660,35 @@ mod order_tests {
     }
 }
 
+/// Match each window exactly once, including windows owned by grouped shortcuts.
+fn pinned_app(pin: Pin, raw: &[RawWindow], used: &mut [bool], to_window: &impl Fn(&RawWindow) -> AppWindow) -> AppEntry {
+    let mut windows = Vec::new();
+    let group = pin.is_group();
+    if !group && !pin.folder {
+        let exe = pin_exe(&pin);
+        let aumid = pin.target.strip_prefix(APPS_FOLDER_PREFIX);
+        for (i, w) in raw.iter().enumerate() {
+            if !used[i] && pin_claims(exe.as_deref(), aumid, w) {
+                used[i] = true;
+                windows.push(to_window(w));
+            }
+        }
+    }
+    let children: Vec<_> = pin.children.into_iter().map(|p| pinned_app(p, raw, used, to_window)).collect();
+    AppEntry {
+        id: pin.target.clone(),
+        name: pin.name,
+        exe_path: pin.exe,
+        icon_key: pin.icon_key,
+        is_folder: pin.folder && !group,
+        launch_path: (!group).then(|| pin.target.clone()),
+        pinned_path: Some(pin.target),
+        is_active: windows.iter().any(|w| w.is_active) || children.iter().any(|a| a.is_active),
+        windows,
+        children,
+    }
+}
+
 pub fn list_apps() -> Vec<AppEntry> {
     let raw = enumerate_windows();
     let tracked = last_external_foreground();
@@ -586,29 +703,7 @@ pub fn list_apps() -> Vec<AppEntry> {
     };
 
     let mut used = vec![false; raw.len()];
-    let mut out = Vec::new();
-
-    for pin in pins() {
-        let pin_aumid = pin.target.strip_prefix(APPS_FOLDER_PREFIX);
-        let mut windows = Vec::new();
-        for (i, w) in raw.iter().enumerate() {
-            if !used[i] && pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) {
-                used[i] = true;
-                windows.push(to_window(w));
-            }
-        }
-        let is_active = windows.iter().any(|w| w.is_active);
-        out.push(AppEntry {
-            id: pin.target.clone(),
-            name: pin.name,
-            exe_path: pin.exe,
-            icon_key: pin.icon_key,
-            launch_path: Some(pin.target.clone()),
-            pinned_path: Some(pin.target),
-            windows,
-            is_active,
-        });
-    }
+    let mut out: Vec<_> = pins().into_iter().map(|p| pinned_app(p, &raw, &mut used, &to_window)).collect();
 
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, w) in raw.iter().enumerate() {
@@ -650,7 +745,7 @@ pub fn list_apps() -> Vec<AppEntry> {
                 exe_path.clone(),
             ),
         };
-        out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active });
+        out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, is_folder: false, launch_path, windows, is_active, children: Vec::new() });
     }
     out
 }
@@ -933,17 +1028,27 @@ fn window_icon(hwnd: HWND) -> Option<HICON> {
     }
 }
 
-/// 64x64 PNG of a shell item (`shell:AppsFolder\<AUMID>`, an `.exe`) via IShellItemImageFactory:
-/// packaged apps' real tile artwork instead of SHGetFileInfo's 32 px icon. Must run on the STA thread.
-fn shell_image_png(parsing_name: &str) -> Option<Vec<u8>> {
+/// A preview for a visible file. Keep these out of the launcher's persistent icon cache.
+/// The caller owns a dedicated COM apartment so a slow thumbnail provider cannot block app launches.
+pub fn file_preview_png(path: &str, thumbnail: bool) -> Option<Vec<u8>> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()? };
+    let result = shell_image_png(path, thumbnail);
+    unsafe { CoUninitialize() };
+    result
+}
+
+/// Shell artwork on the STA thread. For media the shell falls back to the file icon.
+fn shell_image_png(parsing_name: &str, thumbnail: bool) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::GetDIBits;
     use windows::Win32::System::Com::IBindCtx;
-    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY};
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
     let wname = wide(parsing_name);
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wname.as_ptr()), None::<&IBindCtx>).ok()?;
-        let bmp = factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY).ok()?;
+        let edge = if thumbnail { 128 } else { 64 };
+        let flags = if thumbnail { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY };
+        let bmp = factory.GetImage(SIZE { cx: edge, cy: edge }, flags).ok()?;
         let mut bm = BITMAP::default();
         let got = GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
         let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
@@ -971,8 +1076,11 @@ fn shell_image_png(parsing_name: &str) -> Option<Vec<u8>> {
         if lines == 0 {
             return None;
         }
+        // Some video providers return RGB bitmaps with an unused, all-zero alpha channel.
+        let opaque = thumbnail && px.chunks_exact(4).all(|p| p[3] == 0);
         // Premultiplied BGRA -> straight RGBA.
         for p in px.chunks_exact_mut(4) {
+            if opaque { p[3] = 255; }
             let a = p[3] as u32;
             let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
             let (b, g, r) = (un(p[0]), un(p[1]), un(p[2]));
@@ -1052,7 +1160,7 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
         let png = with_com(move || {
             let packaged = path.starts_with(APPS_FOLDER_PREFIX);
             if packaged || path.to_ascii_lowercase().ends_with(".exe") {
-                if let Some(png) = shell_image_png(&path) {
+                if let Some(png) = shell_image_png(&path, false) {
                     return Some(png);
                 }
             }
@@ -1157,7 +1265,7 @@ pub fn restore_window(hwnd: HWND) {
 
 /// Only windows the dock lists as app windows can be focused / closed from the dock.
 pub fn listed(hwnd: i64) -> bool {
-    list_apps().iter().any(|a| a.windows.iter().any(|w| w.hwnd == hwnd))
+    list_apps().iter().flat_map(AppEntry::members).any(|a| a.windows.iter().any(|w| w.hwnd == hwnd))
 }
 
 /// Ask the window to close (the app may still prompt to save, or hide to the tray).
@@ -1774,8 +1882,67 @@ mod tests {
     }
 
     #[test]
+    fn explorer_pins_accept_only_launchers_and_folders() {
+        let dir = std::env::temp_dir().join(format!("lucent.pins.{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(drop_name(&dir), dir.file_name().unwrap().to_str());
+        for (file, name) in [("My App.LNK", Some("My App")), ("Game.url", Some("Game")), ("app.ExE", Some("app")), ("pic.png", None), ("note.txt", None)] {
+            let path = dir.join(file);
+            std::fs::write(&path, []).unwrap();
+            assert_eq!(drop_name(&path), name);
+            std::fs::remove_file(&path).unwrap();
+            assert!(drop_name(&path).is_none());
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_pin_keeps_its_kind_when_offline_grouped_or_given_a_custom_icon() {
+        let dir = std::env::temp_dir().join(format!("lucent.pins.{}.exe", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        let folder = dropped_pin(path.into()).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(folder.folder && folder.exe.is_none());
+        assert_eq!(folder.name, dir.file_name().unwrap().to_str().unwrap());
+        let mut pins = with_resolved_pin(Vec::new(), folder.clone());
+        let other = Pin { target: "Tools.exe".into(), name: "Tools".into(), icon_key: "Tools.exe".into(),
+            exe: Some("Tools.exe".into()), folder: false, children: Vec::new() };
+        let group = group_pins(&mut pins, folder.clone(), vec![other], "Work").unwrap();
+        let json = serde_json::to_string(&pins).unwrap();
+        let mut restored: Vec<Pin> = serde_json::from_str(&json).unwrap();
+        let entry = pinned_app(restored[0].clone(), &[], &mut [], &|_| unreachable!());
+        assert_eq!(entry.folder_path(), None);
+        assert_eq!(entry.members()[1].folder_path(), None);
+        assert_eq!(pin_for_app(&entry), Some(restored[0].clone()));
+        let mut member = entry.into_members().next().unwrap();
+        member.icon_key = "media:my-icon.png".into();
+        assert_eq!(member.folder_path(), Some(path));
+        assert_eq!(member.launch_path.as_deref(), Some(path));
+        assert!(ungroup_pins(&mut restored, &group));
+        assert_eq!(restored[0], folder);
+    }
+
+    #[test]
+    fn legacy_folder_detection_handles_group_members_and_skips_regular_shortcuts() {
+        let old = |target: &str, name: &str| serde_json::json!({
+            "target": target, "name": name, "iconKey": target, "exe": null
+        });
+        let dir = r"C:\Work\Photos.2025";
+        let mut pins: Vec<Pin> = serde_json::from_value(serde_json::json!([{
+            "target": "lucent:group:1", "name": "Work", "iconKey": "group", "exe": null,
+            "children": [old(dir, "Photos.2025"), old(r"C:\Work\Photos.lnk", "Photos")]
+        }, old(r"C:\Work\Home.url", "Home")])).unwrap();
+        assert_eq!(legacy_folder_candidates(&mut pins).map(|p| p.target.clone()).collect::<Vec<_>>(), [dir]);
+        mark_legacy_folder(&mut pins, dir);
+        assert!(legacy_folder_candidates(&mut pins).next().is_none());
+        assert!(pins[0].children[0].folder);
+        assert!(!pins[0].children[1].folder && !pins[1].folder);
+    }
+
+    #[test]
     fn a_pin_is_added_once_and_removed_by_target() {
-        let pin = |t: &str, exe: Option<&str>| Pin { target: t.into(), name: t.into(), icon_key: t.into(), exe: exe.map(str::to_string) };
+        let pin = |t: &str, exe: Option<&str>| Pin { target: t.into(), name: t.into(), icon_key: t.into(), exe: exe.map(str::to_string), folder: false, children: Vec::new() };
         let pins = vec![pin(r"C:\a\Code.lnk", Some(r"C:\a\Code.exe"))];
         // Same target (any case) or same executable: already pinned.
         assert_eq!(with_pin(pins.clone(), r"c:\A\code.lnk".into(), "x".into(), "x".into(), None).len(), 1);

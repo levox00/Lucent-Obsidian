@@ -21,7 +21,7 @@ const SLOT: u64 = 256;
 /// 6 levels down + 5 up + 2 Gaussian passes.
 const MAX_PASSES: u64 = 13;
 
-/// A caption can either have a separate reflective surface or share the dock's contour.
+/// A caption or an expanded app group can share the dock's contour.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum LyricGlass {
     #[default]
@@ -30,6 +30,8 @@ pub enum LyricGlass {
     Dock { center: [f32; 2], half: [f32; 2], alpha: f32, bridge: bool, side: bool },
     /// On the caption pass only. The level lights its rim without moving its outline.
     Reflection { level: f32, side: bool },
+    /// Full-width extension touching the dock's inner edge. Same coordinates as `Dock`.
+    AppGroup { center: [f32; 2], half: [f32; 2], side: bool },
 }
 
 /// The glass hover state (port of `GlassHover` in src/lib/magnify.ts), all in CSS px.
@@ -545,6 +547,10 @@ impl GlassRenderer {
                 [alpha, f32::from(bridge), f32::from(side), 0.0],
             ),
             LyricGlass::Reflection { level, side } => ([0.0; 4], [0.0, 0.0, f32::from(side), 1.0 + level]),
+            LyricGlass::AppGroup { center, half, side } => (
+                [center[0] * dpr, -center[1] * dpr, half[0] * dpr, half[1] * dpr],
+                [0.0, 2.0, f32::from(side), 0.0],
+            ),
         };
         let u = CompU {
             size: [w, h],

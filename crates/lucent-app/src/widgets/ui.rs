@@ -164,6 +164,16 @@ pub struct Input {
 }
 
 impl Input {
+    /// A native drag loop may consume the release. Clear only the pointer gesture,
+    /// leaving scroll offsets and the rest of the UI intact.
+    pub fn cancel_press(&mut self) {
+        self.down = false;
+        self.press_at = None;
+        self.press = None;
+        self.release = None;
+        self.active = None;
+    }
+
     pub fn pointer_down(&mut self, b: Button, p: (f32, f32)) {
         self.cursor = p;
         self.press = Some((p.0, p.1, b));

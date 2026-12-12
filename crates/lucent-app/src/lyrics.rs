@@ -95,14 +95,7 @@ pub fn apply_glass(settings: &Settings, pill: [f32; 4], caption: Backdrop, wave:
     dock.hover.lyrics = LyricGlass::Dock { center, half, alpha: caption.alpha, bridge, side };
     if bridge {
         // Draw the two shapes and their neck once, with one continuous refracting rim.
-        // Symmetric viewport padding leaves the pill's centre and desktop sampling coordinates intact.
-        for axis in 0..2 {
-            let reach = &mut dock.look.reach[axis];
-            let extra = (center[axis].abs() + half[axis] - pill[axis + 2] * 0.5 - *reach).max(0.0);
-            *reach += extra;
-            dock.viewport[axis] -= extra * dock.look.dpr;
-            dock.viewport[axis + 2] += 2.0 * extra * dock.look.dpr;
-        }
+        crate::extend_glass(dock, pill, center, half);
         *popup = None;
     } else {
         let (level, phase) = wave;

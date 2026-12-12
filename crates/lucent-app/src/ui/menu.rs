@@ -12,6 +12,14 @@ pub enum Action {
     EndTask,
     Pin,
     Unpin,
+    /// Choose a second launcher on the dock to start a group.
+    CreateGroup,
+    RenameGroup,
+    FloatGroup,
+    PickFolder,
+    Ungroup,
+    /// Return a group member to the dock as an individual pin.
+    RemoveFromGroup,
     /// The widget picker.
     AddWidgets,
     Settings,
@@ -74,6 +82,8 @@ pub struct Entry {
 pub enum Target {
     /// An app, by dock id.
     App(String),
+    Group(String),
+    Member { group: String, app: String },
     /// A widget tile, by its index on this dock.
     Widget(usize),
     /// The Start button.
@@ -108,6 +118,12 @@ impl Action {
             Action::EndTask => "power",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
+            Action::CreateGroup => "layers",
+            Action::RenameGroup => return None,
+            Action::FloatGroup => "picture-in-picture-2",
+            Action::PickFolder => return None,
+            Action::Ungroup => "layout-grid",
+            Action::RemoveFromGroup => "external-link",
             Action::AddWidgets => "layout-grid",
             Action::Settings => "settings",
             Action::Quit => "power",
@@ -165,9 +181,22 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
         None => {}
     }
     if can_launch {
+        e.push(entry(Action::CreateGroup, i18n::ui(lang, "groups.createAppGroup"), '\u{E81E}', true, false));
         e.push(entry(Action::Uninstall, i18n::ui(lang, "apps.uninstall"), '', true, true));
     }
     e
+}
+
+pub fn group_entries(lang: Lang) -> Vec<Entry> {
+    vec![
+        entry(Action::RenameGroup, i18n::ui(lang, "groups.rename"), '\u{E70F}', true, false),
+        entry(Action::FloatGroup, i18n::ui(lang, "groups.float"), '\u{E8A7}', true, false),
+        entry(Action::Ungroup, i18n::ui(lang, "groups.ungroup"), '\u{E81E}', true, false),
+    ]
+}
+
+pub fn member_entries(lang: Lang) -> Vec<Entry> {
+    vec![entry(Action::RemoveFromGroup, i18n::ui(lang, "groups.remove"), '\u{E8A7}', true, false)]
 }
 
 /// On a widget (Lucent's « Retirer Cadre image » menu): remove it, then the bar's own entries.
@@ -216,6 +245,7 @@ pub fn dock_entries(lang: Lang) -> Vec<Entry> {
     vec![
         entry(Action::Undo, i18n::bi(lang, "Annuler la dernière action", "Undo last change"), '\u{E7A7}', true, false),
         entry(Action::AddWidgets, i18n::ui(lang, "menu.addWidgets"), '\u{E710}', true, false),
+        entry(Action::PickFolder, i18n::ui(lang, "liveFolder.pin"), '\u{E8B7}', true, false),
         entry(Action::TaskManager, i18n::ui(lang, "winx.taskmgr"), '\u{E9D9}', true, false),
         entry(Action::Settings, i18n::dock(lang, Dock::Settings), '\u{E713}', true, false), entry(Action::Quit, i18n::dock(lang, Dock::RestoreQuit), '\u{E7E8}', true, true)]
 }
@@ -308,15 +338,47 @@ mod tests {
     #[test]
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
-        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::Pin, Action::CreateGroup, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::EndTask, Action::Unpin, Action::CreateGroup, Action::Uninstall]);
         assert_eq!(app_entries(Lang::En, 2, true, true)[1].label, "Close all windows");
         let german = app_entries(Lang::De, 1, false, false);
         assert_eq!((german[2].label, german[2].enabled), ("Task beenden", true));
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));
-        assert_eq!(dock_entries(Lang::Ar)[4].label, "استعادة شريط المهام والخروج");
+        assert_eq!(dock_entries(Lang::Ar).last().unwrap().label, "استعادة شريط المهام والخروج");
+        assert_eq!(dock_entries(Lang::De)[2].label, "Ordner anheften…");
+    }
+
+    #[test]
+    fn groups_and_members_offer_distinct_management_actions() {
+        let group = group_entries(Lang::De);
+        assert_eq!((group[0].action, group[0].label), (Action::RenameGroup, "Gruppe umbenennen"));
+        assert_eq!((group[1].action, group[1].label), (Action::FloatGroup, "Als Fenster öffnen"));
+        assert_eq!((group[2].action, group[2].label), (Action::Ungroup, "Gruppe auflösen"));
+        let member = member_entries(Lang::De);
+        assert_eq!((member[0].action, member[0].label), (Action::RemoveFromGroup, "Aus Gruppe entfernen"));
+        assert!(app_entries(Lang::De, 1, false, false).iter().all(|e| e.action != Action::CreateGroup));
+    }
+
+    #[test]
+    fn create_group_is_reachable_in_a_full_app_menu_on_either_edge() {
+        for below in [true, false] {
+            let mut entries = app_entries_with(Lang::De, 2, true, false, Some(false));
+            // Dock::open_menu inserts both icon actions when a custom icon is set.
+            let at = entries.iter().position(|e| e.action == Action::Uninstall).unwrap();
+            entries.splice(at..at, [
+                entry(Action::AppIcon, "Change icon…", '\u{EB9F}', true, true),
+                entry(Action::AppIconReset, "Original icon", '\u{E7A7}', true, false),
+            ]);
+            let anchor = (210.0, if below { 40.0 } else { 230.0 });
+            let m = Menu::placed(Target::App("test".into()), entries, 270.0, anchor, (420.0, 270.0), false, below);
+            assert!(m.rect[1] >= EDGE && m.rect[1] + m.rect[3] <= 270.0 - EDGE);
+            let i = m.entries.iter().position(|e| e.action == Action::CreateGroup).unwrap();
+            assert_eq!(m.entries[i].label, "App-Gruppe erstellen");
+            let [x, y, w, h] = m.rows[i];
+            assert_eq!(m.row_at((x + w / 2.0, y + h / 2.0)), Some(i));
+        }
     }
 
     #[test]
@@ -324,11 +386,11 @@ mod tests {
         // A 150 px label fits the menu's minimum width.
         let m = Menu::new(Target::Dock, dock_entries(Lang::En), 150.0, (100.0, 260.0), (1920.0, 311.0), false);
         assert_eq!(m.rect[2], MIN_W);
-        assert_eq!(m.rect[3], 2.0 * PAD_Y + 5.0 * ROW_H + SEP_H);
+        assert_eq!(m.rect[3], 2.0 * PAD_Y + 6.0 * ROW_H + SEP_H);
         assert_eq!(m.rect[1] + m.rect[3], 260.0 - CURSOR_GAP);
         assert_eq!(m.rect[0], 100.0);
-        assert_eq!(m.rows[4][1], m.rect[1] + PAD_Y + 4.0 * ROW_H + SEP_H);
-        assert_eq!(m.row_at((150.0, m.rows[4][1] + 3.0)), Some(4));
+        assert_eq!(m.rows[5][1], m.rect[1] + PAD_Y + 5.0 * ROW_H + SEP_H);
+        assert_eq!(m.row_at((150.0, m.rows[5][1] + 3.0)), Some(5));
         assert!(m.row_at((150.0, m.seps[0][1])).is_none(), "separators are not rows");
         // Right to left: opens toward the left; near the edge it is pushed back inside.
         let rtl = Menu::new(Target::Dock, dock_entries(Lang::Ar), 150.0, (1000.0, 260.0), (1920.0, 311.0), true);

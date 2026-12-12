@@ -14,9 +14,15 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 
 ## What it does
 
-- **Music on the bar.** The bar takes the colours of the cover and moves with the sound. Pull the player off the bar to place it anywhere, stretch it, and show the synced lyrics.
+- **Music on the bar.** The bar takes the colours of the cover and moves with the sound. Turn on **Settings → Music → Floating player** to show the player when a track is available, even without a media widget. You can also pull the widget off the bar. Right-click the player to close it and return any detached widget to the bar.
 - **Volume by scrolling.** Turn the wheel over an app's icon or over the music to change that app's volume only.
-- **File Shelf.** Drop files on the bar to keep them one click away.
+- **Pin by dragging.** Drag shortcuts (`.lnk` or `.url`), programs (`.exe`) or folders from the desktop or Explorer onto the bar. Release at the insertion marker to pin them. Keep the originals in place so the pins can open them.
+- **Live folders.** Drag a folder from Explorer or right-click the bar and choose “Pin folder…”. Click its icon to browse the latest files and subfolders, sorted by modification time. Scroll for older items, click a file to open it or drag it to another app to copy it. “Open in Explorer” opens the current directory. Folder shortcuts still open in Explorer.
+- **Desktop folders.** Pull a pinned directory away from the bar to place a glass tile on your desktop. Click the tile to expand it in place, browse subfolders and open files or apps. Images and videos show thumbnails when Windows provides them. Click ×, press Esc or click outside to fold it back up. Drag the closed tile to move it. Right-click it or drag it back to the bar to remove the tile. The original folder and its Windows icon stay where they are.
+- **App groups.** Drag a dock app or an Explorer shortcut onto the center of another icon. Release when the highlight says “Create group” or “Add to group”. The line between icons means the app will stay separate. You can also right-click an app, choose “Create app group” and click a second app. Click the group to open it, then click an app to launch or activate it. Right-click a member to return it to the bar, or right-click the group to rename or ungroup it.
+- **Move a grouped app.** Open its group and drag the icon to a new position inside the group, to an insertion line on the bar, or onto another app or group. When one app remains, it takes the group's place as a normal pin. Press Esc to cancel.
+- **Floating groups.** Drag a group icon away from the bar toward the desktop, or right-click it and choose “Open as floating window”. The group stays pinned and the window remembers its position. Drag the window back to the bar, right-click it or use × to close it.
+- **File Shelf.** Drop files directly on the shelf to keep them one click away.
 - **Games.** The bar hides in front of a game and gives its memory back while you play.
 - **Your look.** Thirteen themes in glass, stone and plain colours, your own picture or GIF as the Start button or as an app's icon, a bar on any edge and on every screen.
 - **Recipes.** In Settings → Modules & Recipes, save your current dock under **My recipes**. Apply or export a saved recipe, or import and apply a `.lucent-recipe.json` file.

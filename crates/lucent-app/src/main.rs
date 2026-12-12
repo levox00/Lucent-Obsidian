@@ -31,9 +31,11 @@ mod a11y;
 mod hover;
 mod island;
 mod lyrics;
+mod group_pins;
+mod floating_groups;
 mod pinned;
 
-/// `kv` key of the media widget floating as the LiveIsland (its layout item; empty = closed).
+/// The floating player's source, independent of whether a track is available.
 const KV_ISLAND: &str = "island_widget";
 mod overlay;
 mod panel;
@@ -139,7 +141,9 @@ enum UserEvent {
     /// Files dropped from Explorer on a dock window: HWND, client point (physical px), paths.
     Drop(isize, i32, i32, Dropped),
     /// A drag over a dock window (client physical px), None once it left.
-    DragHover(isize, Option<(i32, i32)>),
+    DragHover(isize, Option<(i32, i32)>, bool),
+    /// Explorer items resolved off the UI thread, in drop order.
+    PinsDropped(usize, Option<String>, Vec<apps_enum::Pin>),
     /// A lone Windows key press the helper process took (its number, answered through `win_key::answered`).
     WinKey(u64),
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
@@ -335,9 +339,14 @@ fn start_cursor_thread(index: usize, id: WindowId, proxy: EventLoopProxy<UserEve
     });
 }
 
+enum AppRefresh {
+    WindowAction,
+    PinsChanged,
+}
+
 /// The app list (`apps_enum::list_apps`, the same as the Tauri dock's), sent only when it changed. Also records the
 /// last foreground window outside Lucent for the dock's active indicator.
-fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
+fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<AppRefresh>) {
     let _ = std::thread::Builder::new().name("lucent-apps".into()).spawn(move || {
         let own = unsafe { GetCurrentProcessId() };
         let mut last = String::new();
@@ -353,9 +362,9 @@ fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
             }
             match wake.recv_timeout(APPS_POLL) {
                 Err(RecvTimeoutError::Disconnected) => return,
-                // Woken by an action: give the window a moment to change state.
-                Ok(()) => std::thread::sleep(Duration::from_millis(150)),
-                Err(RecvTimeoutError::Timeout) => {}
+                // Windows need time to change state. Pin edits are already committed on release.
+                Ok(AppRefresh::WindowAction) => std::thread::sleep(Duration::from_millis(150)),
+                Ok(AppRefresh::PinsChanged) | Err(RecvTimeoutError::Timeout) => {}
             }
         }
     });
@@ -456,7 +465,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 /// Side effects off the UI thread (launching waits on the shell, closing posts, pins hit SQLite). `icon`: the dock
 /// icon's screen rect for an activation, which then runs the genie (None: Windows' own animation).
-fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>, dock: HWND) {
+fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<AppRefresh>, dock: HWND) {
     // Begin the focus request in the mouse event. Verifying the target must not block drawing.
     let (activation, focus) = match cmd {
         Command::Activate(raw) => {
@@ -473,7 +482,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>, dock: HWND) {
             if let Err(e) = focus.finish() {
                 lucent_core::win32::exit_log(&format!("lucent-obsidian: dock focus: {e}"));
             }
-            let _ = wake.send(());
+            let _ = wake.send(AppRefresh::WindowAction);
             return;
         }
         let result = match &cmd {
@@ -505,7 +514,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>, dock: HWND) {
             }),
             Command::ShowDesktop => apps_enum::toggle_desktop(),
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
-            Command::Start(_) => Ok(()),
+            Command::Start(_) | Command::Group(_) | Command::FloatGroup(..) | Command::PickFolder => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
             Command::Apply(_) | Command::RemoveWidget(_) | Command::FloatWidget(..) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
             Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
@@ -515,7 +524,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>, dock: HWND) {
         if let Err(e) = result {
             eprintln!("lucent-obsidian: {cmd:?} failed: {e}");
         }
-        let _ = wake.send(());
+        let _ = wake.send(AppRefresh::WindowAction);
     });
 }
 
@@ -545,7 +554,7 @@ struct Bar {
     origin: [i32; 2],
     frame_size: (u32, u32),
     capture_rect: Option<RECT>,
-    lyrics_capture: Option<[f32; 4]>,
+    extension_capture: Option<[f32; 4]>,
     tooltip_capture: Option<[f32; 4]>,
     lum: f32,
     lum_target: f32,
@@ -662,7 +671,7 @@ impl Bar {
         self.renderer.resize(w, h);
         self.dock.set_window(w as f32 / self.scale as f32, h as f32 / self.scale as f32);
         self.capture_rect = None;
-        self.lyrics_capture = None;
+        self.extension_capture = None;
         self.tooltip_capture = None;
         self.sync_capture();
         self.force();
@@ -687,7 +696,7 @@ impl Bar {
     fn sync_hit(&mut self, index: usize, watch: &watch::Watch) {
         let (pill, radius, popups, card) = self.dock.shape();
         let s = self.scale as f32;
-        self.shared.menu_open.store(!popups.is_empty(), Ordering::Relaxed);
+        self.shared.menu_open.store(!popups.is_empty() || self.dock.can_cancel_app_gesture(), Ordering::Relaxed);
         let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card).map(|r| Self::rect_of(self.to_screen(r))).collect();
         *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect() };
         let hold = self.dock.holds();
@@ -824,7 +833,7 @@ impl Bar {
             return;
         }
         let mut target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
-        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.dock.screen_preview_rect()).chain(self.lyrics_capture).chain(self.tooltip_capture) {
+        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.dock.screen_preview_rect()).chain(self.extension_capture).chain(self.tooltip_capture) {
             let popup = Self::rect_of(self.to_screen(popup));
             target = RECT {
                 left: target.left.min(popup.left),
@@ -872,7 +881,7 @@ impl Bar {
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004;
 
-        self.lyrics_capture = frame.lyrics.map(|caption| caption.capture);
+        self.extension_capture = frame.lyrics.map(|caption| caption.capture).or(self.dock.group_capture());
         self.tooltip_capture = frame.tooltip.map(|tooltip| tooltip.rect);
         self.sync_capture();
         let pill = frame.pill;
@@ -911,12 +920,19 @@ impl Bar {
             };
             GlassDraw { look, hover: Default::default(), viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s], inner }
         };
-        // The caption yields to flyouts, so both can use the same backdrop layer.
-        let mut popup = frame.flyout_backdrop.or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
+        // Clear mode has no shared glass surface. Give the open group its own backdrop there.
+        let group = frame.group.filter(|_| self.dock.settings.clear_mode)
+            .map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu });
+        let mut popup = frame.flyout_backdrop.or(group).or(frame.lyrics.map(|caption| caption.backdrop)).map(|popup| backdrop(popup, false));
         let menu = frame.context_menu.map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu });
         let top = menu.or(frame.preview_backdrop).or(frame.tooltip)
             .map(|top| backdrop(top, menu.is_some() && self.dock.widgets.flyout.is_some()));
-        if let Some(caption) = frame.lyrics {
+        if let Some([x, y, w, h]) = frame.group.filter(|_| !self.dock.settings.clear_mode) {
+            let half = [w * 0.5, h * 0.5];
+            let center = [x + half[0] - pill[0] - pill[2] * 0.5, y + half[1] - pill[1] - pill[3] * 0.5];
+            glass.hover.lyrics = lucent_render::LyricGlass::AppGroup { center, half, side: self.dock.side() };
+            extend_glass(&mut glass, pill, center, half);
+        } else if let Some(caption) = frame.lyrics {
             lyrics::apply_glass(&self.dock.settings, pill, caption.backdrop, self.dock.music_wave(), &mut glass, &mut popup);
         }
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
@@ -932,7 +948,7 @@ impl Bar {
         acts.extend(frame.acts);
         load_icons.extend(frame.load_icons);
         load_pictures.extend(frame.load_pictures);
-        // Every dock takes drags: hovering an app icon brings that app forward; drops only land with a shelf.
+        // The app strip accepts Explorer pins even on a dock without a shelf.
         if !self.accepts_files {
             self.accepts_files = true;
             // winit's own drop target stays off (`with_drag_and_drop(false)`): it panics once COM runs in another
@@ -1015,7 +1031,7 @@ struct App {
     /// Decoded widget pictures (the latest few), uploaded to every dock.
     picture_cache: HashMap<String, (Vec<Vec<u8>>, [f32; 4])>,
     pictures: Sender<(String, String)>,
-    wake: Sender<()>,
+    wake: Sender<AppRefresh>,
     watch: watch::Watch,
     taskbar: Option<shell::TaskbarGuard>,
     capture_started: bool,
@@ -1078,8 +1094,8 @@ struct App {
     drag_hover: Option<(i64, Instant, bool)>,
     pinned: Vec<pinned::Pinned>,
     pinned_pending: Vec<pinned::Saved>,
-    /// The media widget pulled off the bar: it floats as the LiveIsland. None = no island at all.
-    island_item: Option<widgets::Item>,
+    floating_groups: floating_groups::Groups,
+    island_source: Option<island::Source>,
     float_pending: Vec<floating::Saved>,
     /// The cover whose palette tints the glass (`ambient:<hash>`), empty while none does.
     ambient_key: String,
@@ -1161,7 +1177,75 @@ struct Snapshot {
     pins: Vec<apps_enum::Pin>,
 }
 
+/// Extend the viewport symmetrically to keep the pill's centre and desktop sampling coordinates intact.
+fn extend_glass(dock: &mut GlassDraw, pill: [f32; 4], center: [f32; 2], half: [f32; 2]) {
+    for axis in 0..2 {
+        let reach = &mut dock.look.reach[axis];
+        let extra = (center[axis].abs() + half[axis] - pill[axis + 2] * 0.5 - *reach).max(0.0);
+        *reach += extra;
+        dock.viewport[axis] -= extra * dock.look.dpr;
+        dock.viewport[axis + 2] += 2.0 * extra * dock.look.dpr;
+    }
+}
+
+/// Insert just the new pins into the displayed order. Keep saved positions of currently closed apps.
+fn insert_pins(mut pins: Vec<apps_enum::Pin>, incoming: Vec<apps_enum::Pin>, saved: &[String], apps: &[AppEntry], slot: usize)
+    -> Option<(Vec<apps_enum::Pin>, Vec<String>)>
+{
+    let start = pins.len();
+    for pin in incoming {
+        pins = apps_enum::with_resolved_pin(pins, pin);
+    }
+    let added = &pins[start..];
+    if added.is_empty() {
+        return None;
+    }
+    let mut order = saved.to_vec();
+    // Unranked apps follow the saved order. Only rank those preceding the new pins.
+    for app in apps.iter().take(slot) {
+        if !order.contains(&app.id) {
+            order.push(app.id.clone());
+        }
+    }
+    let at = apps.get(slot).and_then(|next| order.iter().position(|id| id == &next.id)).unwrap_or(order.len());
+    // A previous unpin can leave the same id in app_order.
+    let mut tail = order.split_off(at);
+    let keep = |id: &String| !added.iter().any(|pin| pin.target.eq_ignore_ascii_case(id));
+    order.retain(keep);
+    tail.retain(keep);
+    order.extend(added.iter().map(|pin| pin.target.clone()));
+    order.append(&mut tail);
+    Some((pins, order))
+}
+
 impl App {
+    fn pin_dropped(&mut self, slot: usize, incoming: Vec<apps_enum::Pin>) -> Result<(), String> {
+        let visible = ui::drag::order_by(self.apps.clone(), |a| &a.id, &self.settings.app_order, 0);
+        let Some((pins, order)) = insert_pins(apps_enum::pins(), incoming, &self.settings.app_order, &visible, slot) else {
+            return Ok(());
+        };
+        self.persist_pins(pins, order)
+    }
+
+    fn persist_pins(&mut self, pins: Vec<apps_enum::Pin>, order: Vec<String>) -> Result<(), String> {
+        let mut settings = self.settings_for_storage(&self.settings);
+        settings.app_order = order.clone();
+        // One undo step and one transaction, even for a multi-selection.
+        self.host.db().kv_set_many(&[
+            ("pinned_apps", serde_json::to_string(&pins).map_err(|e| e.to_string())?),
+            ("settings", serde_json::to_string(&settings).map_err(|e| e.to_string())?),
+        ]).map_err(|e| e.to_string())?;
+        self.remember();
+        apps_enum::set_pins(pins);
+        self.settings.app_order = order.clone();
+        self.host.set_settings(self.settings.clone());
+        for bar in &mut self.bars {
+            bar.dock.settings.app_order = order.clone();
+        }
+        let _ = self.wake.send(AppRefresh::PinsChanged);
+        Ok(())
+    }
+
     /// Record the bar as it is now, before a change.
     fn remember(&mut self) {
         if self.undoing {
@@ -1234,7 +1318,7 @@ impl App {
         // The LiveIsland follows the media session whatever the dock shows; pinned widgets read what they read on the bar.
         // The wheel over app icons sets their volume: the mixer is always read.
         needs.push(Need::Mixer);
-        if self.island_item.is_some() {
+        if self.island_source.is_some() {
             needs.push(Need::Media);
         }
         needs.extend(self.pinned.iter().flat_map(|p| p.needs()));
@@ -1507,7 +1591,7 @@ impl App {
             origin: [0; 2],
             frame_size: (0, 0),
             capture_rect: None,
-            lyrics_capture: None,
+            extension_capture: None,
             tooltip_capture: None,
             lum: -1.0,
             lum_target: 0.0,
@@ -1775,6 +1859,7 @@ impl App {
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
+        self.close_floating_groups();
         self.toasts = toast::Toasts::default();
         self.picker = None;
         self.settings_panel = None;
@@ -1820,6 +1905,12 @@ impl App {
         // A bar's own widget edits stay on that bar when each screen has its own.
         self.edit_bar = if self.settings.bars_per_screen && self.bars.len() > 1 { i + 1 } else { 0 };
         let Some(cmd) = cmd else { return };
+        if let Command::Group(edit) = cmd {
+            if let Err(e) = self.edit_group(edit) {
+                eprintln!("lucent-obsidian: app group: {e}");
+            }
+            return;
+        }
         if matches!(cmd, Command::Pin { .. } | Command::Unpin(_) | Command::SaveOrder(_) | Command::PinStart { .. } | Command::UnpinStart(_) | Command::ResetAppIcon(_)) {
             self.remember();
         }
@@ -1830,6 +1921,29 @@ impl App {
                 return self.quit(event_loop, concat!("main.rs:", line!()));
             }
             Command::AddWidgets => return self.open_picker(event_loop),
+            Command::PickFolder => {
+                let owner = self.bars[i].hwnd.0 as isize;
+                let title = i18n::ui(self.lang, "liveFolder.pin");
+                let proxy = self.proxy.clone();
+                let max = self.settings.apps_max as usize;
+                let slot = if max > 0 { self.apps.len().min(max - 1) } else { self.apps.len() };
+                let _ = std::thread::Builder::new().name("lucent-pin-folder".into()).spawn(move || {
+                    match overlay::pick_folder(owner, title) {
+                        Ok(Some(path)) => {
+                            if let Some(pin) = path.to_str().and_then(|path| apps_enum::dropped_pin(path.to_owned())) {
+                                let _ = proxy.send_event(UserEvent::PinsDropped(slot, None, vec![pin]));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("lucent-obsidian: folder picker: {e}"),
+                    }
+                });
+                return;
+            }
+            Command::FloatGroup(id, at) => {
+                let r = self.bars[i].to_screen([at.0, at.1, 0.0, 0.0]);
+                return self.float_group(event_loop, id.clone(), (r[0].round() as i32, r[1].round() as i32));
+            }
             Command::Settings => {
                 // With a look per screen, a bar's Settings open on its own look.
                 if self.settings.bars_per_screen && self.bars.len() > 1 {
@@ -1927,6 +2041,7 @@ impl App {
             Command::SaveOrder(order) => {
                 // Every dock shows the new order at once.
                 self.settings.app_order = order.clone();
+                self.host.set_settings(self.settings.clone());
                 for (k, bar) in self.bars.iter_mut().enumerate() {
                     if k != i {
                         bar.dock.settings.app_order = order.clone();
@@ -2075,10 +2190,37 @@ impl App {
         }
     }
 
+    fn open_player(&mut self, event_loop: &ActiveEventLoop, source: island::Source) {
+        let _ = self.host.db().kv_set(KV_ISLAND, &source.saved());
+        self.island_source = Some(source);
+        self.island = None;
+        self.island_wake = None;
+        self.sync_demand();
+        // A running session may not send another event until the next track.
+        let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
+        self.island_data(event_loop, "media:state", state);
+        self.sync_ambient();
+        if let Some(p) = &self.settings_panel { p.panel.redraw(); }
+    }
+
+    fn close_player(&mut self) {
+        self.island = None;
+        self.island_wake = None;
+        let _ = self.host.db().kv_set(KV_ISLAND, "");
+        if let Some(island::Source::Detached(item)) = self.island_source.take() {
+            self.dock_widget_back(item);
+        } else {
+            self.update_lures();
+            self.sync_demand();
+        }
+        self.sync_ambient();
+        if let Some(p) = &self.settings_panel { p.panel.redraw(); }
+    }
+
     /// A media event for the LiveIsland, made the first time a track shows up.
     fn island_data(&mut self, event_loop: &ActiveEventLoop, topic: &str, v: serde_json::Value) {
         let has_track = v.get("available").and_then(serde_json::Value::as_bool) == Some(true) && v.get("title").and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty());
-        if self.island.is_none() && has_track && self.island_item.is_some() {
+        if self.island.is_none() && has_track && self.island_source.is_some() {
             // The first media state can come before the docks exist: placed from the primary monitor, not a dock.
             let Some(monitor) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) else { return };
             let Some((work, _)) = overlay::areas(hmonitor(&monitor)) else { return };
@@ -2123,12 +2265,7 @@ impl App {
         let Some(is) = self.island.as_mut() else { return };
         if !matches!(event, WindowEvent::RedrawRequested) {
             if is.window_event(&event) {
-                // Right-click: the media widget goes back on the dock.
-                self.island = None;
-                let _ = self.host.db().kv_set(KV_ISLAND, "");
-                if let Some(item) = self.island_item.take() {
-                    self.dock_widget_back(item);
-                }
+                self.close_player();
             }
             if matches!(event, WindowEvent::Moved(_)) {
                 self.update_lures();
@@ -2253,6 +2390,7 @@ impl App {
             is.apply("ambient:palette", serde_json::json!(cover.map(|cover| cover.palette)));
         }
         if dock_changed {
+            self.floating_groups.redraw();
             for p in &self.pinned {
                 p.panel.redraw();
             }
@@ -2267,18 +2405,13 @@ impl App {
         let items: Vec<widgets::Item> = self.edit_layout().into_iter().filter(|it| it.instance != item.instance).collect();
         self.apply_layout(&items);
         if item.widget == "media" {
-            let db = self.host.db();
-            let _ = db.kv_set(KV_ISLAND, &widgets::layout_json(std::slice::from_ref(&item)));
-            let _ = db.kv_set(island::KV_POS, &serde_json::json!({ "x": pos.0, "y": pos.1 }).to_string());
-            self.island_item = Some(item);
-            self.island = None;
-            let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
-            self.island_data(event_loop, "media:state", state);
+            let _ = self.host.db().kv_set(island::KV_POS, &serde_json::json!({ "x": pos.0, "y": pos.1 }).to_string());
+            self.open_player(event_loop, island::Source::Detached(item));
         } else {
             self.open_pinned(event_loop, &pinned::Saved { item, pos });
             self.save_pinned();
+            self.sync_demand();
         }
-        self.sync_demand();
     }
 
     /// A floating widget closed: it goes back to the end of the bar (its drop falls in).
@@ -2302,7 +2435,7 @@ impl App {
         for bar in &mut self.bars {
             let s = bar.scale as f32;
             let (l, t) = (bar.window_rect.left as f32, bar.window_rect.top as f32);
-            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
+            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.floating_groups.panels()).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
                 let ps = p.scale as f32;
                 [(p.pos.0 as f32 - l) / s, (p.pos.1 as f32 - t) / s, p.card.0 * ps / s, p.card.1 * ps / s]
             }).find(|r| {
@@ -2322,9 +2455,10 @@ impl App {
         let s = p.scale as f32;
         let c = (p.pos.0 as f32 + p.card.0 * s / 2.0, p.pos.1 as f32 + p.card.1 * s / 2.0);
         self.bars.iter().filter(|b| b.visible()).any(|b| {
-            let r = b.to_screen(b.dock.pill());
+            let r = b.to_screen(b.dock.screen_pill());
             let pad = 24.0 * b.scale as f32;
-            c.0 >= r[0] && c.0 <= r[0] + r[2] && c.1 >= r[1] - pad && c.1 <= r[1] + r[3] + pad
+            let (dx, dy) = if b.dock.side() { (pad, 0.0) } else { (0.0, pad) };
+            c.0 >= r[0] - dx && c.0 <= r[0] + r[2] + dx && c.1 >= r[1] - dy && c.1 <= r[1] + r[3] + dy
         })
     }
 
@@ -2560,7 +2694,7 @@ impl App {
             }
         };
         let style = panel::Style { settings: &edited, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
-        let out = p.draw(&style, &bar.dock.widgets.data);
+        let out = p.draw(&style, &bar.dock.widgets.data, self.island_source.is_some());
         // Its Lucide icons: rasterized once by the icon thread, shared through the cache.
         for key in &out.frame.icons {
             match self.icon_cache.get(key) {
@@ -2588,6 +2722,13 @@ impl App {
 
     fn settings_do(&mut self, event_loop: &ActiveEventLoop, cmd: settings::Do) {
         match cmd {
+            settings::Do::FloatingPlayer(on) => {
+                if on && self.island_source.is_none() {
+                    self.open_player(event_loop, island::Source::Settings);
+                } else if !on && self.island_source.is_some() {
+                    self.close_player();
+                }
+            }
             settings::Do::Target(n) => {
                 self.settings_target = n;
                 if let Some(p) = &mut self.settings_panel {
@@ -2767,6 +2908,7 @@ impl App {
             for p in &mut self.pinned {
                 p.panel.set_locale(lang);
             }
+            self.floating_groups.restyle(lang);
             if let Some(w) = &mut self.switcher {
                 w.panel.set_locale(lang);
             }
@@ -2918,6 +3060,7 @@ impl App {
         for pin in &self.pinned {
             pin.panel.redraw();
         }
+        self.floating_groups.redraw();
         if let Some(island) = &self.island {
             island.panel.redraw();
         }
@@ -3299,6 +3442,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Frame(label) => {
+                if self.floating_groups.on_frame(&label) {
+                    return;
+                }
                 if let Some(p) = self.pinned.iter_mut().find(|p| p.panel.live.as_deref() == Some(label.as_str())) {
                     p.panel.on_frame();
                     return;
@@ -3362,6 +3508,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Apps(list) => {
                 self.apps = list;
+                self.sync_floating_groups(event_loop);
                 for bar in &mut self.bars {
                     for key in bar.dock.set_apps(self.apps.clone()) {
                         match self.icon_cache.get(&key) {
@@ -3384,6 +3531,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Icon(key, mips) => {
                 self.requested.remove(&key);
                 if let Some(mips) = mips {
+                    self.floating_groups.icon(&key, &mips);
                     for bar in &mut self.bars {
                         let layer = bar.dock.icons.assign(&key);
                         bar.renderer.set_icon(layer, &mips);
@@ -3454,6 +3602,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Shell(shell::Event::Foreground) => {
                 switcher::note_foreground();
+                self.floating_groups.foreground_changed();
                 self.watch.poke();
             }
             UserEvent::Watch(e) => self.on_watch(e, event_loop),
@@ -3600,9 +3749,15 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::WinKey(press) => self.on_win_key(press),
             UserEvent::AltTab(key, wins, at) => self.on_alt_tab(event_loop, key, wins, at),
-            UserEvent::DragHover(hwnd, at) => {
-                let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
-                let window = at.and_then(|(x, y)| bar.dock.drag_hover_window((x as f32 / bar.scale as f32, y as f32 / bar.scale as f32)));
+            UserEvent::DragHover(hwnd, at, pinnable) => {
+                let Some(bar) = self.bars.iter_mut().find(|b| b.hwnd.0 as isize == hwnd) else { return };
+                let p = at.map(|(x, y)| (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32));
+                let slot = p.filter(|_| pinnable).and_then(|p| bar.dock.pin_destination(p));
+                let anchor = p.filter(|_| slot.is_some()).and_then(|p| bar.dock.group_destination(p, None));
+                if bar.dock.preview_drop(slot, anchor) {
+                    bar.redraw();
+                }
+                let window = p.filter(|_| slot.is_none()).and_then(|p| bar.dock.drag_hover_window(p));
                 match (window, &mut self.drag_hover) {
                     (None, _) => self.drag_hover = None,
                     (Some(w), Some((h, since, done))) if *h == w => {
@@ -3619,26 +3774,39 @@ impl ApplicationHandler<UserEvent> for App {
                     (Some(w), _) => self.drag_hover = Some((w, Instant::now(), false)),
                 }
             }
+            UserEvent::PinsDropped(slot, anchor, pins) => {
+                let result = match anchor {
+                    Some(anchor) => self.edit_group(group_pins::Edit::Drop { anchor, incoming: pins }),
+                    None => self.pin_dropped(slot, pins),
+                };
+                if let Err(e) = result {
+                    eprintln!("lucent-obsidian: pin drop: {e}");
+                }
+            }
             UserEvent::Drop(hwnd, x, y, what) => {
                 let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
-                if !bar.dock.widgets.items.iter().any(|it| it.widget == "shelf") {
+                let p = (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32);
+                let shelf = bar.dock.widgets.items.iter().any(|it| it.widget == "shelf");
+                if shelf && (matches!(what, Dropped::Text(_)) || bar.dock.on_shelf(p)) {
+                    self.runner.send(Act::ShelfAdd(what));
                     return;
                 }
-                let p = (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32);
-                let w = &bar.dock.widgets;
-                let open = w.open_index().filter(|&i| w.items[i].widget == "shelf").and(w.flyout_rect());
-                let on_shelf = open.is_some_and(|r| widgets::ui::inside(r, p)) || w.items.iter().zip(&w.tiles).any(|(it, r)| it.widget == "shelf" && widgets::ui::inside(*r, p));
-                // A text has nowhere else to go: the whole dock takes it for the shelf.
-                if let Dropped::Files(paths) = what.clone()
-                    && !on_shelf
-                {
-                    // Pictures and GIFs dropped anywhere else on the dock float over every window.
-                    let pics: Vec<String> = paths.into_iter().filter(|p| p.rsplit('.').next().is_some_and(|e| media::content_type(&e.to_ascii_lowercase()).is_some())).collect();
+                let Dropped::Files(paths) = what else { return };
+                if shelf {
+                    let pics: Vec<_> = paths.iter().filter(|p| p.rsplit('.').next().is_some_and(|e| media::content_type(&e.to_ascii_lowercase()).is_some())).cloned().collect();
                     if !pics.is_empty() {
                         self.runner.send(Act::FloatFiles(pics));
                     }
-                } else {
-                    self.runner.send(Act::ShelfAdd(what));
+                }
+                if let Some(slot) = bar.dock.pin_destination(p) {
+                    let anchor = bar.dock.group_destination(p, None);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("lucent-pin-drop".into()).spawn(move || {
+                        let pins: Vec<_> = paths.into_iter().filter_map(apps_enum::dropped_pin).collect();
+                        if !pins.is_empty() {
+                            let _ = proxy.send_event(UserEvent::PinsDropped(slot, anchor, pins));
+                        }
+                    });
                 }
             }
         }
@@ -3659,6 +3827,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if let Some(k) = self.floaters.iter().position(|f| f.panel.window.id() == id) {
             return self.floater_event(k, event);
+        }
+        if self.floating_group_event(event_loop, id, &event) {
+            return;
         }
         if let Some(k) = self.pinned.iter().position(|p| p.panel.window.id() == id) {
             return self.pinned_event(k, event);
@@ -3767,8 +3938,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let key = key_in(&event, self.mods);
                 if let Some(k) = key {
                     let bar = &mut self.bars[i];
-                    bar.dock.key_input(k);
+                    let cmd = bar.dock.key_input(k);
                     bar.redraw();
+                    self.command(i, cmd, event_loop);
                 }
             }
             WindowEvent::Focused(false) => {
@@ -3855,6 +4027,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.tick_floating_groups(now);
         if self.ambient_cover_due.is_some_and(|due| now >= due) {
             self.ambient_cover_due = None;
             self.ambiance = Default::default();
@@ -3937,11 +4110,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         if self.island.as_ref().is_some_and(|is| is.save_at.is_some_and(|t| now >= t) && self.over_dock(&is.panel)) {
-            self.island = None;
-            let _ = self.host.db().kv_set(KV_ISLAND, "");
-            if let Some(item) = self.island_item.take() {
-                self.dock_widget_back(item);
-            }
+            self.close_player();
         }
         if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
             is.save_at = None;
@@ -3986,7 +4155,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.floating_groups.next()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -4223,8 +4392,8 @@ fn main() {
         let _ = drops.lock().send_event(UserEvent::Drop(hwnd, x, y, what));
     }));
     let hovers = Mutex::new(proxy.clone());
-    file_drag::on_hover(Box::new(move |hwnd, at| {
-        let _ = hovers.lock().send_event(UserEvent::DragHover(hwnd, at));
+    file_drag::on_hover(Box::new(move |hwnd, at, pinnable| {
+        let _ = hovers.lock().send_event(UserEvent::DragHover(hwnd, at, pinnable));
     }));
     let keys = Mutex::new(proxy.clone());
     win_key::set_handler(move |press| {
@@ -4248,7 +4417,7 @@ fn main() {
     let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
     let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
     // Empty = closed (an unreadable layout would read as the default one, which has a media widget).
-    let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
+    let db_island = host.db().kv_get(KV_ISLAND).as_deref().and_then(island::Source::restore);
     let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
     let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
     let mut app = App {
@@ -4294,7 +4463,7 @@ fn main() {
         mods: ModifiersState::default(),
         island: None,
         island_wake: None,
-        island_item: db_island,
+        island_source: db_island,
         toasts: toast::Toasts::default(),
         toast_due: None,
         switcher: None,
@@ -4313,6 +4482,7 @@ fn main() {
         drag_hover: None,
         pinned: Vec::new(),
         pinned_pending: db_pinned,
+        floating_groups: floating_groups::Groups::default(),
         float_pending: db_floats,
         ambient_key: String::new(),
         ambiance: Default::default(),
@@ -4343,6 +4513,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_pins_keep_drop_order_and_skip_duplicates() {
+        let pin = |id: &str| apps_enum::Pin { target: id.into(), name: id.into(), icon_key: id.into(), exe: None, folder: false, children: vec![] };
+        let apps = ["c", "a", "b"].map(|id| AppEntry {
+            is_folder: false,
+            id: id.into(), name: id.into(), exe_path: None, icon_key: id.into(),
+            pinned_path: Some(id.into()), launch_path: Some(id.into()), windows: vec![], is_active: false, children: vec![],
+        });
+        let saved = ["closed", "c", "x"].map(String::from);
+        let incoming = ["x", "X", "A", "y"].map(pin).to_vec();
+        let (pins, order) = insert_pins(vec![pin("a"), pin("b"), pin("c")], incoming, &saved, &apps, 2).unwrap();
+        assert_eq!(pins.len(), 5);
+        assert_eq!(order, ["closed", "c", "a", "x", "y"]);
+        assert!(insert_pins(pins, vec![pin("x")], &order, &apps, 0).is_none());
+        let folder = apps_enum::Pin { folder: true, ..pin("z") };
+        let (pins, order) = insert_pins(vec![], vec![folder], &[], &apps, 1).unwrap();
+        assert!(pins[0].folder);
+        assert_eq!(order, ["c", "z"]);
+    }
 
     #[test]
     fn all_bars_changes_reach_a_screen_with_its_own_look() {

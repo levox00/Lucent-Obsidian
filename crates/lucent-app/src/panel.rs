@@ -70,7 +70,7 @@ pub struct Panel {
     pub alpha: f32,
     last_scene: u64,
     dirty: bool,
-    region: (i32, i32, i32),
+    region: (i32, i32, i32, i32, i32),
     /// Replaces the theme surface (the live island tinted by the cover); None = the theme's.
     pub body: Option<[f32; 3]>,
     /// Cover colours for the rim glow around the card (the island), and how opaque its glass is (1 = solid).
@@ -141,7 +141,7 @@ impl Panel {
             alpha: 1.0,
             last_scene: 0,
             dirty: true,
-            region: (0, 0, 0),
+            region: (0, 0, 0, 0, 0),
             body: None,
             ambient: None,
             opacity: 1.0,
@@ -256,20 +256,24 @@ impl Panel {
 
     /// Clicks beside the card go through: the window's region is the card's rounded rect.
     fn sync_region(&mut self) {
+        self.region_for(self.card_rect());
+    }
+
+    fn region_for(&mut self, [x, y, w, h]: [f32; 4]) {
         use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
         let s = self.scale;
-        let pad = (PAD as f64 * s).round() as i32;
-        let (w, h) = ((self.card.0 as f64 * s).round() as i32, (self.card.1 as f64 * s).round() as i32);
+        let px = |n: f32| (n as f64 * s).round() as i32;
+        let (x, y, w, h) = (px(x), px(y), px(w), px(h));
         let d = (2.0 * self.radius as f64 * s).round() as i32;
-        if self.region == (w, h, d) {
+        if self.region == (x, y, w, h, d) {
             return;
         }
-        self.region = (w, h, d);
+        self.region = (x, y, w, h, d);
         unsafe {
             // A GDI region is aliased and its round corners are coarse: grow it 6 px so it never cuts the shader's
             // anti-aliased rim (2 px left pixel steps on the corners).
             let g = (6.0 * s).ceil() as i32;
-            let rgn = CreateRoundRectRgn(pad - g, pad - g, pad + w + 1 + g, pad + h + 1 + g, d + 2 * g, d + 2 * g);
+            let rgn = CreateRoundRectRgn(x - g, y - g, x + w + 1 + g, y + h + 1 + g, d + 2 * g, d + 2 * g);
             // The window owns the region from here on.
             let _ = SetWindowRgn(self.hwnd, Some(rgn), true);
         }
@@ -382,10 +386,17 @@ impl Panel {
 
     /// Paint the content with `f` (it gets the card rect) and present it when anything changed.
     pub fn draw(&mut self, style: &Style, data: &Data, f: impl FnOnce(&mut Ui, [f32; 4])) -> Frame {
+        self.draw_in(style, data, None, f)
+    }
+
+    /// Animate inside a single allocation. Keep the glass, pointer region and refraction
+    /// aligned to the same part of the full backdrop as the surface grows from a corner.
+    pub fn draw_in(&mut self, style: &Style, data: &Data, shape: Option<[f32; 4]>, f: impl FnOnce(&mut Ui, [f32; 4])) -> Frame {
         let s = self.scale as f32;
         let win = (self.card.0 + 2.0 * PAD, self.card.1 + 2.0 * PAD);
         let mut p = Painter::new(s, win);
-        let card = self.card_rect();
+        let card = shape.unwrap_or_else(|| self.card_rect());
+        self.region_for(card);
         // Controls inside the card are concentric with it (`concentric(radius, padding)`).
         let parts = CxParts {
             settings: style.settings,
@@ -422,7 +433,14 @@ impl Panel {
         look.radius *= self.zoom;
         let (vw, vh) = (win.0 * s * self.zoom, win.1 * s * self.zoom);
         let viewport = [(win.0 * s - vw) / 2.0, (win.1 * s - vh) / 2.0, vw, vh];
-        let glass = GlassDraw { look, hover: Hover::default(), viewport, inner: self.inner };
+        let (viewport, inner) = if let Some([x, y, w, h]) = shape {
+            let (dx, dy) = (x - PAD, y - PAD);
+            let [ix, iy, iw, ih] = self.inner;
+            let (sx, sy) = (iw / self.card.0, ih / self.card.1);
+            ([dx * s, dy * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s],
+             [ix + dx * sx, iy + dy * sy, w * sx, h * sy])
+        } else { (viewport, self.inner) };
+        let glass = GlassDraw { look, hover: Hover::default(), viewport, inner };
         let scene = crate::scene_hash(&glass, None, None, &p.quads, &p.texts);
         if self.shown && (self.dirty || scene != self.last_scene) {
             self.dirty = false;

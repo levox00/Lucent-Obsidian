@@ -75,6 +75,28 @@ fn set_z_order(hwnd: HWND, order: HWND) {
     }
 }
 
+/// Keep an independent tile immediately above Explorer's icon host. Sending it
+/// all the way to the bottom can put it *behind* the wallpaper after Win+D.
+pub fn above_desktop(hwnd: HWND) {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindow, GW_HWNDPREV, HWND_BOTTOM};
+    for class in [w!("Progman"), w!("WorkerW")] {
+        let mut after = None;
+        while let Ok(host) = unsafe { FindWindowExW(None, after, class, None) } {
+            if host.is_invalid() || Some(host) == after { break }
+            after = Some(host);
+            if unsafe { FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) }.is_err() { continue }
+            let prev = unsafe { GetWindow(host, GW_HWNDPREV) }.unwrap_or(HWND_TOP);
+            if prev != hwnd {
+                let top = prev.is_invalid() || unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
+                set_z_order(hwnd, if top { HWND_TOP } else { prev });
+            }
+            return;
+        }
+    }
+    set_z_order(hwnd, HWND_BOTTOM);
+}
+
 /// Windows' own taskbar on Windows auto-hide (`--hide-taskbar` off) raises itself to the top of the topmost band
 /// as it slides in, then stays over the dock. When a visible `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` overlapping
 /// `dock_rect` sits above the dock, the dock goes back right above it (still under a Lucent panel or toast above the
@@ -379,30 +401,39 @@ pub fn clipboard_text() -> Option<String> {
 /// Windows' own Open dialog for a GIF / PNG / JPG / WebP, owned by `owner` (it stays above that topmost window).
 /// Blocks: call it on a thread of its own (it runs its own modal loop in a fresh STA). None when cancelled.
 pub fn pick_image(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
-    pick_file(owner, title, "GIF, PNG, JPG, WebP", "*.gif;*.png;*.jpg;*.jpeg;*.webp")
+    pick_path(owner, title, Some(("GIF, PNG, JPG, WebP", "*.gif;*.png;*.jpg;*.jpeg;*.webp")))
 }
 
 /// The same dialog for a program or a shortcut (the shortcut itself, not what it points to: it keeps its arguments).
 pub fn pick_program(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
-    pick_file(owner, title, "EXE, LNK, URL", "*.exe;*.lnk;*.url")
+    pick_path(owner, title, Some(("EXE, LNK, URL", "*.exe;*.lnk;*.url")))
 }
 
 pub fn pick_recipe(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
-    pick_file(owner, title, "JSON", "*.json")
+    pick_path(owner, title, Some(("JSON", "*.json")))
 }
 
-fn pick_file(owner: isize, title: &str, kinds: &str, spec: &str) -> Result<Option<std::path::PathBuf>, String> {
+pub fn pick_folder(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
+    pick_path(owner, title, None)
+}
+
+fn pick_path(owner: isize, title: &str, filter: Option<(&str, &str)>) -> Result<Option<std::path::PathBuf>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::core::{HSTRING, PCWSTR};
-    let (kinds, spec) = (HSTRING::from(kinds), HSTRING::from(spec));
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let picked = (|| -> windows::core::Result<Option<std::path::PathBuf>> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS)?;
+            let options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+            if let Some((kinds, spec)) = filter {
+                let (kinds, spec) = (HSTRING::from(kinds), HSTRING::from(spec));
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])?;
+                dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS)?;
+            } else {
+                dialog.SetOptions(options | FOS_PICKFOLDERS)?;
+            }
             dialog.SetTitle(&HSTRING::from(title))?;
             // Cancel answers ERROR_CANCELLED: not an error for the caller.
             if dialog.Show(Some(HWND(owner as *mut core::ffi::c_void))).is_err() {
