@@ -20,6 +20,7 @@
 //! settings in `%APPDATA%\lucent\lucent.db`.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ambiance;
 mod automations;
 mod diag;
 mod dock;
@@ -129,8 +130,8 @@ enum UserEvent {
     Picture(String, Option<(Vec<Vec<u8>>, [f32; 4])>),
     /// Every frame of an animated widget picture (GIF), with its display time.
     PictureFrames(String, Vec<(Vec<Vec<u8>>, Duration)>),
-    /// The playing cover's palette (`ambient:<hash>` key), for « Ambiance Musique ».
-    Ambient(String, Option<[[f32; 3]; 3]>),
+    /// The playing cover's colors (`ambient:<hash>` key), for « Ambiance Musique ».
+    Ambient(String, Option<ambiance::Cover>),
     Shell(shell::Event),
     Watch(watch::Event),
     /// A core event or a poll result for the widgets (`audio:state`, `telemetry:sample`, `usb`…).
@@ -410,8 +411,7 @@ fn start_picture_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<(String, Str
     let _ = std::thread::Builder::new().name("lucent-pictures".into()).spawn(move || {
         for (key, src) in rx {
             if key.starts_with("ambient:") {
-                let pal = ui::icons::picture_bytes(&src).and_then(|b| ui::icons::cover_palette(&b));
-                if proxy.send_event(UserEvent::Ambient(key, pal)).is_err() {
+                if proxy.send_event(UserEvent::Ambient(key, ambiance::Cover::decode(&src))).is_err() {
                     return;
                 }
                 continue;
@@ -434,20 +434,6 @@ fn start_picture_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<(String, Str
 /// Mean luminance (0..1, gamma-space Rec.709 weights like the WebGL readback) of the pill area of a BGRA frame,
 /// every 4th pixel each way. The WebGL version read the second blur level back from the GPU; the pixels are
 /// already in RAM here, so no readback.
-/// The playing cover as a small opaque BGRA frame for the glass to refract (shortcut: decoded on the UI thread at
-/// each track change, a few ms for a thumbnail; move it to the picture loader if covers grow large).
-fn cover_frame(src: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let bytes = ui::icons::picture_bytes(src)?;
-    let img = image::load_from_memory(&bytes).ok()?.resize_exact(128, 32, image::imageops::FilterType::Triangle).to_rgba8();
-    let (w, h) = img.dimensions();
-    let mut px = img.into_raw();
-    for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
-        p[3] = 255;
-    }
-    Some((w, h, px))
-}
-
 fn pill_luminance(bgra: &[u8], width: u32, inner: [u32; 4]) -> f32 {
     let [x0, y0, w, h] = inner;
     let (mut sum, mut n) = (0.0f32, 0u32);
@@ -539,6 +525,7 @@ struct Bar {
     label: String,
     monitor: MonitorHandle,
     dock: Dock,
+    ambient_backdrop: Option<Arc<[u8]>>,
     // Dropped before the window it presents to.
     renderer: GlassRenderer,
     window: Arc<Window>,
@@ -747,10 +734,10 @@ impl Bar {
     fn upload_flat(&mut self) {
         // Under the cover backdrop the frame is the cover itself, stretched over the capsule: the glass blurs and refracts
         // it, and the bulge past the capsule shows the cover's own edges.
-        if self.dock.ambient.is_some() && !self.test_pill {
-            if let Some((w, h, bgra)) = self.dock.backdrop_thumb().and_then(|t| cover_frame(&t)) {
-                self.renderer.upload(w, h, &bgra);
-                self.frame_size = (w, h);
+        if self.dock.has_music_backdrop() && !self.test_pill {
+            if let Some(bgra) = &self.ambient_backdrop {
+                self.renderer.upload(ambiance::WIDTH, ambiance::HEIGHT, bgra);
+                self.frame_size = (ambiance::WIDTH, ambiance::HEIGHT);
                 return;
             }
         }
@@ -802,13 +789,12 @@ impl Bar {
         }
         // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
         // bulge included, with no white veil / rim lifting it (Frost White's glass did).
-        if d.ambient.is_some() && d.backdrop_thumb().is_some() {
+        if d.has_music_backdrop() {
             frost.pure = 0.0;
             frost.tint = 0.0;
             frost.rim *= 0.3;
         }
         // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only.
-        // shortcut: the palette switches at once, the webview eased it over ~0.6 s.
         let tint = if self.live() { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
         Look {
             frost,
@@ -1093,8 +1079,9 @@ struct App {
     float_pending: Vec<floating::Saved>,
     /// The cover whose palette tints the glass (`ambient:<hash>`), empty while none does.
     ambient_key: String,
-    /// The palette last decoded for `ambient_key`, re-applied when playback starts on the same cover.
-    ambient_pal: Option<[[f32; 3]; 3]>,
+    ambiance: ambiance::Ambiance,
+    /// Keep the outgoing colors briefly while the media session publishes the next cover.
+    ambient_cover_due: Option<Instant>,
     /// Each screen's own bar look (`bars_per_screen`), by monitor name (`kv.screen_settings`).
     screen_settings: std::collections::BTreeMap<String, Settings>,
     /// The bar Settings › Appearance edits: 0 = all bars, n = the bar on screen n.
@@ -1498,6 +1485,7 @@ impl App {
             label,
             monitor,
             dock,
+            ambient_backdrop: None,
             renderer,
             window,
             hwnd,
@@ -1680,6 +1668,7 @@ impl App {
             bar.dock.widgets.data = d.clone();
             bar.redraw();
         }
+        self.apply_ambient();
     }
 
     /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens); a lone press never opens
@@ -2096,8 +2085,7 @@ impl App {
                     // Shown over fullscreen apps (always on top), not over a game in « Mode jeu ».
                     is.suppressed = self.gaming.is_some();
                     self.island = Some(is);
-                    self.ambient_key.clear();
-                    self.sync_ambient();
+                    self.apply_ambient();
                 }
                 Err(e) => eprintln!("lucent-obsidian: live island: {e}"),
             }
@@ -2196,54 +2184,74 @@ impl App {
         }
     }
 
-    /// « Ambiance Musique »: ask for the playing cover's palette, or drop it (paused, no cover, setting off).
+    fn dock_ambiance_enabled(&self, media: &serde_json::Value) -> bool {
+        self.settings.music_ambiance && matches!(widgets::data::text(media, "status"), "Playing" | "Changing")
+    }
+
+    /// Ask for the new cover and keep the old colors until the next decode.
     fn sync_ambient(&mut self) {
         let Some(bar) = self.bars.first() else { return };
         let m = bar.dock.widgets.data.get("media:state");
-        let thumb = m.get("thumbnail").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let playing = m.get("status").and_then(serde_json::Value::as_str) == Some("Playing");
+        let thumb = widgets::data::text(m, "thumbnail");
+        let dock_wanted = self.dock_ambiance_enabled(m);
         // The floating player always wants it (its glass takes the cover's colours), playing or paused.
-        let wanted = (self.settings.music_ambiance && playing) || self.island.is_some();
-        if !(wanted && !thumb.is_empty()) {
-            if !self.ambient_key.is_empty() {
-                self.ambient_key.clear();
-                self.set_ambient(None);
-            }
+        let changing = widgets::data::text(m, "status") == "Changing";
+        if !(dock_wanted || self.island.is_some()) || (!changing && widgets::data::text(m, "title").is_empty()) {
+            self.ambient_key.clear();
+            self.ambient_cover_due = None;
+            self.ambiance = Default::default();
+            self.apply_ambient();
             return;
         }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        thumb.hash(&mut h);
-        let key = format!("ambient:{:x}", h.finish());
-        if key != self.ambient_key {
-            self.ambient_key = key.clone();
-            self.ambient_pal = None;
-            let _ = self.pictures.send((key, thumb.to_string()));
-        } else if self.ambient_pal.is_some() && (self.settings.music_ambiance && playing) != bar.dock.ambient.is_some() {
-            // Same cover, but play / pause flipped: the docks' tint follows without a new decode.
-            self.set_ambient(self.ambient_pal);
+        if thumb.is_empty() {
+            self.ambient_key.clear();
+            if self.ambiance.current.is_some() {
+                self.ambient_cover_due.get_or_insert(Instant::now() + Duration::from_secs(2));
+            }
+        } else {
+            self.ambient_cover_due = None;
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            thumb.hash(&mut h);
+            let key = format!("ambient:{:x}", h.finish());
+            if key != self.ambient_key {
+                self.ambient_key = key.clone();
+                let _ = self.pictures.send((key, thumb.to_string()));
+            }
+        }
+        if (dock_wanted && self.ambiance.current.is_some()) != bar.dock.ambient.is_some() {
+            self.apply_ambient();
         }
     }
 
-    fn set_ambient(&mut self, pal: Option<[[f32; 3]; 3]>) {
-        let v = pal.map_or(serde_json::Value::Null, |p| serde_json::json!(p));
+    fn apply_ambient(&mut self) {
+        let cover = self.ambiance.current.as_ref();
         // The docks only while « Ambiance Musique » plays; the island whenever there is a cover.
-        let playing = self.bars.first().is_some_and(|b| b.dock.widgets.data.get("media:state").get("status").and_then(serde_json::Value::as_str) == Some("Playing"));
-        let dock_pal = pal.filter(|_| self.settings.music_ambiance && playing);
-        let dv = dock_pal.map_or(serde_json::Value::Null, |p| serde_json::json!(p));
+        let enabled = self.bars.first().is_some_and(|b| self.dock_ambiance_enabled(b.dock.widgets.data.get("media:state")));
+        let dock_cover = cover.filter(|_| enabled);
+        let dock_pal = dock_cover.map(|cover| cover.palette);
+        let dv = serde_json::json!(dock_pal);
+        let mut dock_changed = false;
         for bar in &mut self.bars {
+            if dock_cover.is_none() && bar.dock.ambient.is_none() {
+                continue;
+            }
             bar.dock.ambient = dock_pal;
-            if !bar.live() {
+            bar.ambient_backdrop = dock_cover.map(|cover| cover.backdrop.clone());
+            if !bar.live() && (bar.dock.has_music_backdrop() || dock_cover.is_none()) {
                 bar.upload_flat();
             }
             bar.dock.widgets.data.apply("ambient:palette", dv.clone());
             bar.force();
+            dock_changed = true;
         }
         if let Some(is) = &mut self.island {
-            is.apply("ambient:palette", v);
+            is.apply("ambient:palette", serde_json::json!(cover.map(|cover| cover.palette)));
         }
-        for p in &self.pinned {
-            p.panel.redraw();
+        if dock_changed {
+            for p in &self.pinned {
+                p.panel.redraw();
+            }
         }
     }
 
@@ -2715,8 +2723,6 @@ impl App {
             set_autostart(new.launch_at_login);
         }
         if new.music_ambiance != old.music_ambiance {
-            self.ambient_key.clear();
-            self.set_ambient(None);
             self.sync_ambient();
         }
         // The diagnostics trail: whitelisted values, other keys by name only.
@@ -3540,10 +3546,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.open_floater(event_loop, &floating::Saved { name: name.into(), pos, h: 240.0 });
                 self.save_floaters();
             }
-            UserEvent::Ambient(key, pal) => {
-                if key == self.ambient_key {
-                    self.ambient_pal = pal;
-                    self.set_ambient(pal);
+            UserEvent::Ambient(key, cover) => {
+                if key == self.ambient_key && self.ambiance.retarget(cover, Instant::now(), motion::reduced()) {
+                    self.apply_ambient();
                 }
             }
             UserEvent::Data(topic, v) => {
@@ -3846,6 +3851,13 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.ambient_cover_due.is_some_and(|due| now >= due) {
+            self.ambient_cover_due = None;
+            self.ambiance = Default::default();
+            self.apply_ambient();
+        } else if self.ambiance.tick(now) {
+            self.apply_ambient();
+        }
         for f in &mut self.floaters {
             f.tick(now);
         }
@@ -3971,6 +3983,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -4298,7 +4311,8 @@ fn main() {
         pinned_pending: db_pinned,
         float_pending: db_floats,
         ambient_key: String::new(),
-        ambient_pal: None,
+        ambiance: Default::default(),
+        ambient_cover_due: None,
     };
     let _ = event_loop.run_app(&mut app);
     // Every way out of the loop gives the taskbar back (TaskbarGuard's Drop; idempotent after `quit`).
