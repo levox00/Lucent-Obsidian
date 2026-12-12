@@ -4133,13 +4133,20 @@ mod tests {
 
     #[test]
     fn an_app_name_uses_the_same_themed_tooltip_layer() {
-        let mut d = dock(Lang::En);
+        // The app label follows the magnifier, which Windows runners can disable.
+        let hover = || {
+            let mut d = dock(Lang::En);
+            d.pointer_move(centre(&d, "a"));
+            for _ in 0..5 {
+                d.frame(1.0, &mut Fixed, 1.0);
+            }
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            (d, frame)
+        };
+        let (still, _) = crate::motion::with_reduced_motion(true, hover);
+        assert!(still.motion.iter().all(|slot| slot.scale == 1.0 && slot.lift == 0.0));
+        let (d, frame) = crate::motion::with_reduced_motion(false, hover);
         let name = d.apps[0].name.clone();
-        d.pointer_move(centre(&d, "a"));
-        for _ in 0..5 {
-            d.frame(1.0, &mut Fixed, 1.0);
-        }
-        let frame = d.frame(1.0, &mut Fixed, 1.0);
         let tooltip = frame.tooltip.expect("app name hover surface");
         assert_eq!(tooltip.style, widgets::BackdropStyle::Tooltip);
         assert!(tooltip.rect[1] + tooltip.rect[3] < frame.pill[1]);
