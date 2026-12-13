@@ -199,6 +199,11 @@ struct Options {
 /// Start, closing the running copy first (see `quit_running`).
 const RESTART_FLAG: &str = "--restart";
 
+/// One deadline for all monitors. Unrelated settings changes must not extend a recording.
+fn capture_deadline(current: Option<Instant>, visible: bool, now: Instant) -> Option<Instant> {
+    visible.then(|| current.unwrap_or_else(|| now + Duration::from_secs(5 * 60)))
+}
+
 fn parse_args() -> Result<Options, String> {
     // Lucent replaces the taskbar: it hides it unless told not to (live checks, benchmarks).
     let mut o = Options { hide_taskbar: true, ..Options::default() };
@@ -1266,6 +1271,7 @@ struct App {
     rebuild_at: Option<Instant>,
     /// A copy that takes over was started (GPU device lost).
     restarting: bool,
+    capture_off_at: Option<Instant>,
     /// The bar Settings › Appearance edits: 0 = all bars, n = the bar on screen n.
     settings_target: usize,
     /// The bar whose widget layout edits land on (0 = the shared layout, n = the bar on screen n's own).
@@ -3190,6 +3196,7 @@ impl App {
             self.remember();
         }
         let old = std::mem::replace(&mut self.settings, new.clone());
+        self.capture_off_at = capture_deadline(self.capture_off_at, new.capture_visible, Instant::now());
         if new.app_order != old.app_order {
             self.sync_tray_entries();
         }
@@ -4401,6 +4408,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.capture_off_at.is_some_and(|at| now >= at) {
+            let mut s = self.settings.clone();
+            s.capture_visible = false;
+            self.apply_settings(event_loop, s, true);
+        }
         self.tick_floating_groups(now);
         self.tick_player_drag(now);
         let mut resumed = false;
@@ -4571,7 +4583,7 @@ impl ApplicationHandler<UserEvent> for App {
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.floating_groups.next()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         // A hidden dock has no deadline until its next reveal. Slides already request redraws.
         let resume = self.bars.iter().filter_map(|bar| bar.resume_glass_at.filter(|at| *at > now));
-        let next = next.into_iter().chain(resume).chain(self.player_drag).chain(self.ambiance.due()).chain(self.dock_blend.due()).chain(self.ambient_cover_due).min();
+        let next = next.into_iter().chain(self.capture_off_at).chain(resume).chain(self.player_drag).chain(self.ambiance.due()).chain(self.dock_blend.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -4869,6 +4881,7 @@ fn main() {
         options,
         proxy,
         preview_actions,
+        capture_off_at: capture_deadline(None, settings.capture_visible, Instant::now()),
         settings,
         screen_settings: host.db().kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
         rebuild_at: None,
@@ -4986,6 +4999,19 @@ mod tests {
         let (pins, order) = insert_pins(vec![], vec![folder], &[], &apps, 1).unwrap();
         assert!(pins[0].folder);
         assert_eq!(order, ["c", "z"]);
+    }
+
+    #[test]
+    fn capture_visibility_only_restarts_after_switching_off_and_on() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(240);
+        assert_eq!(capture_deadline(None, false, start), None);
+        let deadline = capture_deadline(None, true, start);
+        assert_eq!(deadline, Some(start + Duration::from_secs(300)));
+        assert_eq!(capture_deadline(deadline, true, later), deadline);
+        let cancelled = capture_deadline(deadline, false, later);
+        assert_eq!(cancelled, None);
+        assert_eq!(capture_deadline(cancelled, true, later), Some(later + Duration::from_secs(300)));
     }
 
     #[test]
