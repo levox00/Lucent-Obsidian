@@ -807,7 +807,16 @@ impl Bar {
         if self.dock.has_music_backdrop() && !self.test_pill {
             if let Some(img) = &self.cover {
                 let t = if motion::reduced() { 0.0 } else { self.made.elapsed().as_secs_f32() };
-                let (w, h, bgra) = cover_frame(img, t);
+                let (w, h, mut bgra) = cover_frame(img, t);
+                let amount = self.dock.ambient_amount;
+                if amount < 1.0 {
+                    let base = self.surface_frame().0;
+                    for pixel in bgra.chunks_exact_mut(4) {
+                        for i in 0..3 {
+                            pixel[i] = (base[i] as f32 + (pixel[i] as f32 - base[i] as f32) * amount).round() as u8;
+                        }
+                    }
+                }
                 self.renderer.upload(w, h, &bgra);
                 self.frame_size = (w, h);
                 self.cover_at = Instant::now();
@@ -872,12 +881,25 @@ impl Bar {
         // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
         // bulge included, with no white veil / rim lifting it (Frost White's glass did).
         if d.has_music_backdrop() {
-            frost.pure = 0.0;
-            frost.tint = 0.0;
-            frost.rim *= 0.3;
+            let amount = d.ambient_amount;
+            frost.pure *= 1.0 - amount;
+            frost.tint *= 1.0 - amount;
+            frost.rim *= 1.0 - 0.7 * amount;
         }
-        // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only.
-        let tint = if material == Body::Live { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
+        // A glass theme can be rendering a snapshot while desktop capture is unavailable.
+        // Fade from its actual tint, or raise the strength from zero for clear glass.
+        let glass = material == Body::Live || (t.body == Body::Live && !d.settings.clear_mode && !test_pill);
+        let base = glass.then(|| ui::theme::tint_palette(&d.settings.glass_tint)).flatten();
+        let music = d.ambient.filter(|_| glass);
+        let (ambient, strength) = match (base, music) {
+            (Some(from), Some(to)) => {
+                let mixed = std::array::from_fn(|i| std::array::from_fn(|c| from[i][c] * (1.0 - d.ambient_amount) + to[i][c] * d.ambient_amount));
+                (mixed, 1.0)
+            }
+            (Some(tint), None) => (tint, 1.0),
+            (None, Some(palette)) => (palette, d.ambient_amount),
+            (None, None) => ([[1.0; 3]; 3], 0.0),
+        };
         Look {
             frost,
             radius: d.radius(),
@@ -888,9 +910,9 @@ impl Bar {
             // Lucent's own switch decides: Windows' « Animation effects » is off on many tuned PCs and silently killed it.
             bulge: if d.settings.glass_bulge { 1.0 } else { 0.0 },
             edge_dir: if d.top() { -1.0 } else { 1.0 },
-            ambient: tint.unwrap_or([[1.0; 3]; 3]),
-            ambient_mix: if tint.is_some() { 1.0 } else { 0.0 },
-            tint_fill: if tint.is_some() { 1.0 } else { 0.0 },
+            ambient,
+            ambient_mix: strength,
+            tint_fill: strength,
             // « Mode Clear »: no bar background, the items carry their own capsules (dock.rs).
             opacity: if d.settings.clear_mode { 0.0 } else { d.opacity() },
             hollow: t.id == "transparent",
@@ -1013,7 +1035,7 @@ impl Bar {
             glass.hover.lyrics = lucent_render::LyricGlass::AppGroup { center, half, side: self.dock.side() };
             extend_glass(&mut glass, pill, center, half);
         } else if let Some(caption) = frame.lyrics {
-            lyrics::apply_glass(&self.dock.settings, pill, caption.backdrop, self.dock.music_wave(), &mut glass, &mut popup);
+            lyrics::apply_glass(&self.dock.settings, pill, caption, &mut self.dock.lyrics_pulse, &mut glass, &mut popup);
         }
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
         let scene = scene_hash(&glass, popup.as_ref(), top.as_ref(), &frame.quads, &frame.texts);
@@ -1203,6 +1225,7 @@ struct App {
     /// The cover whose palette tints the glass (`ambient:<hash>`), empty while none does.
     ambient_key: String,
     ambiance: ambiance::Ambiance,
+    dock_blend: ambiance::DockBlend,
     /// Keep the outgoing colors briefly while the media session publishes the next cover.
     ambient_cover_due: Option<Instant>,
     /// Each screen's own bar look (`bars_per_screen`), by monitor name (`kv.screen_settings`).
@@ -2537,15 +2560,9 @@ impl App {
         let thumb = widgets::data::text(m, "thumbnail");
         let dock_wanted = self.dock_ambiance_enabled(m);
         // The floating player always wants it (its glass takes the cover's colours), playing or paused.
-        let changing = widgets::data::text(m, "status") == "Changing";
-        if !(dock_wanted || self.island.is_some()) || (!changing && widgets::data::text(m, "title").is_empty()) {
-            self.ambient_key.clear();
-            self.ambient_cover_due = None;
-            self.ambiance = Default::default();
-            self.apply_ambient();
-            return;
-        }
-        if thumb.is_empty() {
+        // Keep the last decoded cover through transient empty metadata. Discard
+        // stale decode results, but never wipe a visible palette in a single frame.
+        if !(dock_wanted || self.island.is_some()) || thumb.is_empty() || widgets::data::text(m, "title").is_empty() {
             self.ambient_key.clear();
             if self.ambiance.current.is_some() {
                 self.ambient_cover_due.get_or_insert(Instant::now() + Duration::from_secs(2));
@@ -2561,7 +2578,7 @@ impl App {
                 let _ = self.pictures.send((key, thumb.to_string()));
             }
         }
-        if (dock_wanted && self.ambiance.current.is_some()) != bar.dock.ambient.is_some() {
+        if (dock_wanted && self.ambiance.current.is_some()) != self.dock_blend.active {
             self.apply_ambient();
         }
     }
@@ -2571,19 +2588,27 @@ impl App {
         // The docks only while « Ambiance Musique » plays; the island whenever there is a cover.
         let enabled = self.bars.first().is_some_and(|b| self.dock_ambiance_enabled(b.dock.widgets.data.get("media:state")));
         let dock_cover = cover.filter(|_| enabled);
-        let dock_pal = dock_cover.map(|cover| cover.palette);
-        let dv = serde_json::json!(dock_pal);
+        self.dock_blend.set(dock_cover.is_some(), Instant::now(), motion::reduced());
+        let amount = self.dock_blend.amount;
         let mut dock_changed = false;
         for bar in &mut self.bars {
             if dock_cover.is_none() && bar.dock.ambient.is_none() {
                 continue;
             }
-            bar.dock.ambient = dock_pal;
-            bar.cover = dock_cover.map(|cover| cover.backdrop.clone());
-            if !bar.live() && (bar.dock.has_music_backdrop() || dock_cover.is_none()) {
+            // Keep the last *displayed* image during release, even after the
+            // provider or floating player has discarded its copy.
+            if let Some(cover) = dock_cover {
+                bar.dock.ambient = Some(cover.palette);
+                bar.cover = Some(cover.backdrop.clone());
+            } else if amount == 0.0 {
+                bar.dock.ambient = None;
+                bar.cover = None;
+            }
+            bar.dock.ambient_amount = amount;
+            if !bar.live() && (bar.dock.has_music_backdrop() || bar.cover.is_none()) {
                 bar.upload_flat();
             }
-            bar.dock.widgets.data.apply("ambient:palette", dv.clone());
+            bar.dock.widgets.data.apply("ambient:palette", serde_json::json!(bar.dock.ambient));
             bar.force();
             dock_changed = true;
         }
@@ -4328,11 +4353,12 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         self.tick_floating_groups(now);
         self.tick_player_drag(now);
+        let blend_changed = self.dock_blend.tick(now);
         if self.ambient_cover_due.is_some_and(|due| now >= due) {
             self.ambient_cover_due = None;
             self.ambiance = Default::default();
             self.apply_ambient();
-        } else if self.ambiance.tick(now) {
+        } else if self.ambiance.tick(now) || blend_changed {
             self.apply_ambient();
         }
         for f in &mut self.floaters {
@@ -4473,7 +4499,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.floating_groups.next()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
-        let next = next.into_iter().chain(self.player_drag).chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
+        let next = next.into_iter().chain(self.player_drag).chain(self.ambiance.due()).chain(self.dock_blend.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -4833,6 +4859,7 @@ fn main() {
         float_pending: db_floats,
         ambient_key: String::new(),
         ambiance: Default::default(),
+        dock_blend: Default::default(),
         ambient_cover_due: None,
     };
     let _ = event_loop.run_app(&mut app);
@@ -4893,6 +4920,27 @@ mod tests {
         assert!(settings.icon_magnify);
         copy_look(&mut settings, &screen);
         assert!(!settings.icon_magnify && !settings.desktop_folder_grid);
+    }
+
+    #[test]
+    fn first_cover_blends_from_clear_or_tinted_glass_even_without_capture() {
+        for material in [Body::Live, Body::Solid] {
+            for tint in ["clear", "mint"] {
+                let s = Settings { theme: "liquid-glass".into(), glass_tint: tint.into(), ..Default::default() };
+                let mut dock = Dock::new(s, Lang::En);
+                let look = |d: &Dock| Bar::dock_look(d, material, 1.0, 0.4, false);
+                let idle = look(&dock);
+                dock.ambient = Some([[0.8, 0.3, 0.6]; 3]);
+                dock.ambient_amount = 0.5;
+                let half = look(&dock);
+                if tint == "clear" {
+                    assert_eq!((half.ambient_mix, half.tint_fill), (0.5, 0.5));
+                } else {
+                    assert_eq!(half.ambient_mix, 1.0);
+                    assert_eq!(half.ambient[0][0], 0.5 * (idle.ambient[0][0] + 0.8));
+                }
+            }
+        }
     }
 
     #[test]

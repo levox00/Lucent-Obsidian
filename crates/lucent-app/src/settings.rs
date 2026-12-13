@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{LYRICS_STYLES, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_LYRICS_OUTLINE, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings, WorldClock};
+use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_LYRICS_OUTLINE, MIN_BAR_HEIGHT, MIN_LYRICS_OUTLINE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -262,6 +262,10 @@ fn discord_label(lang: Lang) -> &'static str {
     }
 }
 
+fn lyrics_effect_labels(lang: Lang) -> [&'static str; 2] {
+    [tr(lang, "settings.lyricsStyle.bridge"), tr(lang, "settings.lyricsBassLight")]
+}
+
 type GetB = fn(&Settings) -> bool;
 type SetB = fn(&mut Settings, bool);
 type GetS = fn(&Settings) -> String;
@@ -312,6 +316,7 @@ enum Custom {
 
 #[derive(Clone, Copy)]
 enum Ctl {
+    LyricsEffects,
     Toggle(GetB, SetB),
     FloatingPlayer,
     /// Segmented pills (wrapped onto lines when they do not fit): stored values, their names, an optional swatch.
@@ -1097,12 +1102,7 @@ fn build() -> Table {
         }),
     )
     .show = |s| s.show_lyrics;
-    b.row(
-        K("settings.lyricsStyle"),
-        None,
-        seg(&LYRICS_STYLES, |s| s.lyrics_style.clone(), |s, v| s.lyrics_style = v.into(), |l, v| dk(l, &format!("settings.lyricsStyle.{v}"), v)),
-    )
-    .show = |s| s.show_lyrics && s.lyrics_placement == "outside";
+    b.row(K("settings.lyricsStyle"), None, Ctl::LyricsEffects).show = |s| s.show_lyrics && s.lyrics_placement == "outside";
     b.row(K("settings.lyricsOutline"), None, toggle!(lyrics_outline)).show = |s| s.show_lyrics;
     b.row(
         K("settings.lyricsOutlineThickness"),
@@ -2174,6 +2174,10 @@ impl State {
     fn natural(&mut self, ui: &mut Ui, row: &Row, s: &Settings, c: &Ctx) -> (f32, f32) {
         let lang = c.lang;
         match row.ctl {
+            Ctl::LyricsEffects => {
+                let width = lyrics_effect_labels(lang).iter().map(|name| ui.measure(name, 12.5, 500) + 8.0 + 46.0).sum::<f32>();
+                (width + 20.0, 26.0)
+            }
             Ctl::Toggle(..) | Ctl::FloatingPlayer => (46.0, 26.0),
             Ctl::Rule(..) => (46.0 + 10.0 + pill_w(ui, tr(lang, "common.test"), false), PILL_H),
             // The accent hue keeps its rainbow track; every other slider is a dial on its own line.
@@ -2448,6 +2452,26 @@ impl State {
         let t = ui.t().clone();
         let cy = r[1] + r[3] / 2.0;
         match row.ctl {
+            Ctl::LyricsEffects => {
+                let labels = lyrics_effect_labels(lang);
+                let widths = labels.map(|name| ui.measure(name, 12.5, 500));
+                let available = (r[2] - 2.0 * (46.0 + 8.0) - 20.0).max(0.0);
+                let scale = (available / (widths[0] + widths[1]).max(1.0)).min(1.0);
+                let mut offset = 0.0;
+                let mut enabled = [s.lyrics_bridge(), s.lyrics_bass()];
+                for (j, label) in labels.into_iter().enumerate() {
+                    let width = widths[j] * scale;
+                    ui.label(label, 12.5, 500, ui.at(r, offset, width), width, cy, Align::Start, t.text);
+                    ui.name_control(label);
+                    offset += width + 8.0;
+                    if ui.toggle_large(ui.at(r, offset, 46.0), cy, enabled[j]) {
+                        enabled[j] = !enabled[j];
+                        s.set_lyrics_effects(enabled[0], enabled[1]);
+                        p.changed = true;
+                    }
+                    offset += 46.0 + 20.0;
+                }
+            }
             Ctl::FloatingPlayer => {
                 if ui.toggle_large(r[0], cy, self.floating_player) {
                     p.cmds.push(Do::FloatingPlayer(!self.floating_player));
@@ -3039,21 +3063,20 @@ mod tests {
     #[test]
     fn lyrics_style_is_only_offered_for_the_pop_out() {
         let row = table().rows.iter().find(|r| matches!(r.label, Label::Key("settings.lyricsStyle"))).unwrap();
-        let Ctl::Seg { values, get, set, name, .. } = row.ctl else { panic!("lyrics style selector missing") };
+        assert!(matches!(row.ctl, Ctl::LyricsEffects));
+        assert_eq!(lyrics_effect_labels(Lang::De), ["Glasbrücke", "Basslicht"]);
         let mut s = Settings::default();
         assert!(!(row.show)(&s));
         s.show_lyrics = true;
         assert!((row.show)(&s));
-        assert_eq!(get(&s), "standard");
-        assert_eq!(values, &["standard", "reflection", "bridge"]);
-        for (&value, label) in values.iter().zip(["Standard", "Lichtreflex", "Glasbrücke"]) {
-            assert_eq!(name(Lang::De, value), label);
-            set(&mut s, value);
-            assert_eq!(get(&s), value);
+        for (bridge, bass) in [(true, false), (true, true), (false, true), (false, false)] {
+            s.set_lyrics_effects(bridge, bass);
+            assert_eq!((s.lyrics_bridge(), s.lyrics_bass()), (bridge, bass));
         }
+        s.set_lyrics_effects(true, true);
         s.lyrics_placement = "dock".into();
         assert!(!(row.show)(&s));
-        assert_eq!(get(&s), "bridge");
+        assert!(s.lyrics_bridge() && s.lyrics_bass());
     }
 
     #[test]

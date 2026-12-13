@@ -373,6 +373,7 @@ pub struct Dock {
     pub media_frame: usize,
     /// Â« Ambiance Musique Â»: the playing cover's palette (main.rs), it wins over the glass tint.
     pub ambient: Option<[[f32; 3]; 3]>,
+    pub ambient_amount: f32,
     pub menu: Option<Menu>,
     /// Window size, CSS px.
     window: (f32, f32),
@@ -394,8 +395,14 @@ pub struct Dock {
     droplet: Droplet,
     /// Â« Onde sonore Â»: the playing app's eased level, 0..1, swelling the glass bulge.
     pub beat: f32,
+    pub(crate) lyrics_pulse: crate::lyrics::Pulse,
     /// Slow average of the music level: a beat is the level jumping above it.
     beat_avg: f32,
+    /// Starts with the first audible sample, not the earlier media metadata.
+    wave_rise: f32,
+    wave_kick: f32,
+    wave_track: (String, String),
+    wave_settle: f32,
     /// Where the music's bulges are along the bar (radians).
     beat_phase: f32,
     lyrics: crate::lyrics::Lyrics,
@@ -556,7 +563,12 @@ impl Dock {
         let mut dock = Dock {
             droplet: Droplet::new(size.height),
             beat: 0.0,
+            lyrics_pulse: Default::default(),
             beat_avg: 0.0,
+            wave_rise: 0.0,
+            wave_kick: 0.0,
+            wave_track: Default::default(),
+            wave_settle: 0.0,
             beat_phase: 0.0,
             lyrics: crate::lyrics::Lyrics::default(),
             settings,
@@ -569,6 +581,7 @@ impl Dock {
             media: None,
             media_frame: 0,
             ambient: None,
+            ambient_amount: 1.0,
             menu: None,
             window: (1.0, 1.0),
             cursor: (-1.0e4, -1.0e4),
@@ -1503,6 +1516,15 @@ impl Dock {
             // The Start tile is see-through like the tiles: the cover's colour, not white over red (pink).
             t.surface = t.card;
         }
+        let mix = |base: [f32; 4], to: [f32; 4]| std::array::from_fn(|i| base[i] * (1.0 - self.ambient_amount) + to[i] * self.ambient_amount);
+        t.card = mix(self.theme.card, t.card);
+        t.card_hover = mix(self.theme.card_hover, t.card_hover);
+        t.track = mix(self.theme.track, t.track);
+        t.text = mix(self.theme.text, t.text);
+        t.muted = mix(self.theme.muted, t.muted);
+        t.faint = mix(self.theme.faint, t.faint);
+        t.menu = mix(self.theme.menu, t.menu);
+        t.surface = mix(self.theme.surface, t.surface);
         Some(t)
     }
 
@@ -1511,28 +1533,71 @@ impl Dock {
     fn step_beat(&mut self, dt: f32) -> Option<f32> {
         let m = self.widgets.data.get("media:state");
         let text = |k: &str| m.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
-        let on = self.settings.sound_wave && self.slide <= 0.5 && text("status") == "Playing";
-        if !on && self.beat < 0.003 {
-            self.beat = 0.0;
-            return None;
+        let playing = self.slide <= 0.5 && text("status") == "Playing";
+        let on = self.settings.sound_wave && playing;
+        let light = playing && self.settings.lyrics_bass() && self.settings.lyrics_placement == "outside"
+            && self.shows_lyrics() && !crate::motion::reduced();
+        if !light {
+            self.lyrics_pulse = Default::default();
         }
-        let source = if on { lucent_core::win32::meter::exe_key(text("sourceApp")) } else { String::new() };
-        let dt = dt.clamp(0.0, 0.05);
-        // Perceptual curve. The level alone only breathes: the bulge jumps on each kick (the level rising above its
-        // own ~0.5 s average) on top of a body that follows the loudness, and can swell past the cursor droplet.
-        let v = lucent_core::win32::meter::level(&source).sqrt();
-        self.beat_avg += (v - self.beat_avg) * (1.0 - (-dt * 4.0).exp());
-        let kick = (v - self.beat_avg).max(0.0);
-        let target = if on { (1.1 * v + 10.0 * kick).min(2.0) } else { 0.0 };
-        let rate = if target > self.beat { 70.0 } else { 14.0 };
-        self.beat += (target - self.beat) * (1.0 - (-dt * rate).exp());
-        // The bulges travel along the bar, faster on each kick.
-        self.beat_phase = (self.beat_phase + dt * (1.6 + 30.0 * kick)) % (100.0 * std::f32::consts::TAU); // 0.37 x 100 turns: the slow sway wraps seamlessly too
-        Some(if v < 0.003 && self.beat < 0.003 { 0.25 } else { 1.0 / 60.0 })
+        let v = if on || light {
+            let source = lucent_core::win32::meter::exe_key(text("sourceApp"));
+            lucent_core::win32::meter::level(&source).sqrt()
+        } else {
+            0.0
+        };
+        let (artist, title) = (text("artist"), text("title"));
+        if on && !title.is_empty() && (self.wave_track.0 != artist || self.wave_track.1 != title) {
+            artist.clone_into(&mut self.wave_track.0);
+            title.clone_into(&mut self.wave_track.1);
+            // Gapless change: keep the current shape and phase, relearn the new level.
+            self.wave_settle = 0.0;
+            self.beat_avg = 0.0;
+        }
+        self.advance_music(v, dt, on, light)
     }
 
-    /// Amplitude and phase shared by the dock and the pop-out caption.
-    pub fn music_wave(&self) -> (f32, f32) {
+    fn advance_music(&mut self, v: f32, dt: f32, on: bool, light: bool) -> Option<f32> {
+        let dt = dt.clamp(0.0, 0.05);
+        let audible = v >= 0.003;
+        if !audible && self.beat < 0.003 {
+            self.beat = 0.0;
+            self.wave_rise = 0.0;
+            self.wave_settle = 0.0;
+            self.wave_kick = 0.0;
+            self.beat_avg = 0.0;
+            if !self.lyrics_pulse.active() {
+                return (on || light).then_some(1.0 / 30.0);
+            }
+        }
+        // Seed the average with the first real level. Silence is not a bass hit.
+        if audible {
+            self.wave_settle = (self.wave_settle + dt / 0.38).min(1.0);
+        }
+        if self.beat_avg == 0.0 && audible {
+            self.beat_avg = v;
+        }
+        self.beat_avg += (v - self.beat_avg) * (1.0 - (-dt * 4.0).exp());
+        let kick = (v - self.beat_avg).max(0.0);
+        if light {
+            self.lyrics_pulse.step(kick, dt);
+        }
+        if on && audible {
+            self.wave_rise = (self.wave_rise + dt / 0.72).min(1.0);
+        }
+        // Keep real transients responsive, but smooth both height and phase speed.
+        let target = if on { (1.1 * v + 10.0 * kick).min(2.0) } else { 0.0 };
+        let settled = smoothstep01(self.wave_settle);
+        let rate = if target > self.beat { 4.0 + 24.0 * settled } else { 12.0 };
+        self.beat += (target - self.beat) * (1.0 - (-dt * rate).exp());
+        self.wave_kick += (kick * settled - self.wave_kick) * (1.0 - (-dt * 18.0).exp());
+        let speed = 1.6 + 30.0 * self.wave_kick * smoothstep01(self.wave_rise);
+        self.beat_phase = (self.beat_phase + dt * speed) % (100.0 * std::f32::consts::TAU);
+        Some(1.0 / 60.0)
+    }
+
+    /// Amplitude and phase of the dock wave.
+    fn music_wave(&self) -> (f32, f32) {
         // The slider's 100 % is a 5x swell (200 % = 1000 %): its old range read too faint.
         (self.beat * self.settings.music_bulge.clamp(0.0, 2.0) as f32 * 5.0, self.beat_phase)
     }
@@ -1540,7 +1605,7 @@ impl Dock {
     /// The glass droplet under the cursor, and the music's bulges all along the capsule.
     fn hover(&self) -> Hover {
         let (wave, phase) = self.music_wave();
-        Hover { wave, phase, ..self.droplet.hover() }
+        Hover { wave, phase, wave_rise: self.wave_rise, ..self.droplet.hover() }
     }
 
     /// Â« Mode Clear Â»: the bar's own capsule is gone (main.rs draws it at opacity 0); the Start button, the open-apps
@@ -1866,7 +1931,7 @@ impl Dock {
         let inline = self.settings.lyrics_placement == "dock";
         let lyric_now = chrono::Utc::now().timestamp_millis();
         let lyric_wake = if shows_lyrics {
-            self.lyrics.step(&self.widgets.data, lyric_now, dt, &mut acts)
+            self.lyrics.step(&self.widgets.data, lyric_now, dt, !inline, &mut acts)
         } else {
             self.lyrics = crate::lyrics::Lyrics::default();
             None
@@ -1929,8 +1994,7 @@ impl Dock {
                 if let Some(area) = crate::lyrics::area(self.screen_pill(), self.screen, edge) {
                     let mut caption = Painter::new(s, self.screen);
                     let outline = self.settings.lyrics_outline.then_some(self.settings.lyrics_outline_thickness as f32);
-                    let anchor = (edge.vertical() && self.settings.lyrics_style != "standard").then_some(edge);
-                    if let Some(mut painted) = self.lyrics.paint(&mut caption, m, &self.theme, area, outline, anchor) {
+                    if let Some(mut painted) = self.lyrics.paint(&mut caption, m, &self.theme, area, outline, edge) {
                         moving |= painted.moving;
                         if self.settings.auto_hide_style == "slide" {
                             painted.backdrop.alpha *= 1.0 - self.slide;
@@ -3522,6 +3586,40 @@ mod tests {
         assert_eq!(d.set_apps(vec![app("a", &[]), app("b", &[(7, true, false)]), app("c", &[(8, false, true), (9, false, false)])]).len(), 3);
         d.frame(1.0 / 60.0, &mut Fixed, 1.0);
         d
+    }
+
+    #[test]
+    fn music_rises_from_silence_then_keeps_real_beats() {
+        let mut d = dock(Lang::En);
+        for _ in 0..20 { d.advance_music(0.0, 0.05, true, true); }
+        assert_eq!(d.hover().wave_rise, 0.0);
+        d.advance_music(0.9, 0.1, true, true);
+        assert!(d.hover().wave_rise < 0.08 && d.beat < 0.25);
+        assert!(!d.lyrics_pulse.active());
+        for _ in 0..45 { d.advance_music(0.35, 1.0 / 60.0, true, true); }
+        assert_eq!(d.hover().wave_rise, 1.0);
+        let before = d.beat;
+        d.advance_music(0.9, 1.0 / 60.0, true, true);
+        assert!(d.beat > before && d.lyrics_pulse.active());
+        for _ in 0..65 { d.advance_music(0.0, 1.0 / 60.0, true, true); }
+        assert_eq!(d.hover().wave_rise, 0.0);
+        assert_eq!(d.beat, 0.0);
+        assert_eq!(d.advance_music(0.0, 0.01, false, false), None);
+    }
+
+    #[test]
+    fn gapless_music_changes_keep_the_current_wave_and_relearn_the_level() {
+        let mut d = dock(Lang::En);
+        d.settings.sound_wave = true;
+        d.wave_track = ("A".into(), "Before".into());
+        for _ in 0..50 { d.advance_music(0.45, 0.02, true, false); }
+        let (level, phase) = (d.beat, d.beat_phase);
+        d.widgets.data.apply("media:state", serde_json::json!({"artist":"B","title":"Next","status":"Playing"}));
+        d.step_beat(0.0);
+        assert_eq!((d.beat, d.beat_phase, d.wave_rise), (level, phase, 1.0));
+        d.advance_music(1.0, 0.016, true, true);
+        assert!(d.beat > level && d.beat < level + 0.06);
+        assert!(!d.lyrics_pulse.active());
     }
 
     fn centre(d: &Dock, id: &str) -> (f32, f32) {

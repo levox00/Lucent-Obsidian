@@ -83,13 +83,16 @@ fn fs_gauss(v: VsOut) -> @location(0) vec4f {
 
 struct CompU {
     size: vec2f,  // canvas size in device px
-    pad: vec2f,   // device px of empty canvas left/right (x) and above/below (y) the pill
+    edge_light: f32, // bass energy collected outside the dock rim
+    bass_progress: f32,
     inner: vec4f, // pill rect inside the captured frame: xy = offset, zw = scale (uv; y scale negative)
     tint: vec4f,  // veil colour + base opacity
     body: vec4f,  // rgb = solid theme surface, w = pure (1 = flat body)
-    amb0: vec4f,  // live ambient palette (rgb), [0] tints highlights
-    amb1: vec4f,
-    amb2: vec4f,
+    amb0: vec3f,  // live ambient palette (rgb), [0] tints highlights
+    gap_progress: f32,
+    amb1: vec3f,
+    gap_strength: f32,
+    amb2: vec4f, // RGB and music wave entrance progress
     p0: vec4f,    // radius, dpr, refract, clarity
     p1: vec4f,    // rim, vibrancy, lum, hoverActive
     p2: vec4f,    // hoverX, hoverY, hoverVel, hoverRadius
@@ -98,7 +101,7 @@ struct CompU {
     blob: vec4f,  // metaball centre from the pill centre (GL px), radius, smooth-union width; r = 0: none
     fx: vec4f,    // opacity, hollow (1 = hairline only, « Transparent »), drop half-width, music wave phase
     caption: vec4f, // caption or group centre relative to the dock (GL px), half extents
-    lyric_fx: vec4f, // caption opacity, join (0 none, 1 neck, 2 group), side dock, reflection (1 + level, 0 off)
+    lyric_fx: vec4f, // caption opacity, join (0 none, 1 neck, 2 group), side dock, bass light strength
 }
 
 @group(0) @binding(0) var t_blur: texture_2d<f32>;  // frosted desktop
@@ -151,7 +154,7 @@ fn clearTex(uv: vec2f) -> vec3f { return textureSampleLevel(t_sharp, s_comp, cu.
 
 fn sigma() -> f32 { return max(u_hoverRadius(), 1.0); }
 // Cursor x in canvas-centred device px.
-fn cursorX() -> f32 { return u_hoverX() - cu.pad.x - cu.geo.x; }
+fn cursorX() -> f32 { return u_hoverX() - cu.geo.x; }
 
 // Outward swell of the rim (device px): Gaussian droplet minus a wider Gaussian (capillary pinches);
 // the motion leans it.
@@ -190,7 +193,11 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     let ends = smoothstep(hp.x, hp.x - 1.5 * hp.y, abs(x));
     // Levels off at 18 px: the window has 23 px of room above the glass, and a louder song was cut flat at its top.
     let raw = amp * 30.0 * spikes * env * ends;
-    return dpr * 18.0 * tanh(clamp(raw / 18.0, 0.0, 8.0));
+    // Raise the centre first. Applying this after tanh also keeps a loud
+    // opening beat at maximum sensitivity from jumping to the height limit.
+    let delay = 0.26 * clamp(abs(x) / max(hp.x, 1.0), 0.0, 1.0);
+    let rise = smoothstep(delay, 0.74 + delay, cu.amb2.w);
+    return rise * dpr * 18.0 * tanh(clamp(raw / 18.0, 0.0, 8.0));
 }
 
 // Keep both the cursor and strong beats away from visible text. Release the
@@ -205,7 +212,9 @@ fn leaveCaptionRoom(x: f32, hp: vec2f, swell: f32) -> f32 {
     let span = abs(x - cu.caption.x) - cu.caption.z;
     let mask = 1.0 - smoothstep(0.0, 40.0 * dpr, span);
     let capped = limit * tanh(clamp(swell / limit, -12.0, 12.0));
-    return mix(swell, capped, mask * smoothstep(0.0, 0.08, cu.lyric_fx.x));
+    // Give the rising surface room gradually, without flattening a crest on its first frame.
+    let room = smoothstep(-10.0 * dpr, 3.0 * dpr, gap);
+    return mix(swell, capped, room * mask * smoothstep(0.0, 0.08, cu.lyric_fx.x));
 }
 
 // The capsule deformed by the droplet and the music wave. hp = resting half extents.
@@ -287,23 +296,26 @@ fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
     var d = sdPill(p, hp, r);
     if (cu.lyric_fx.y > 1.5) {
         d = sdAppGroup(p, hp, d);
-    } else if (cu.lyric_fx.y > 0.5 && cu.lyric_fx.x > 0.0) {
+    } else if (cu.lyric_fx.y > 0.0 && cu.lyric_fx.x > 0.0) {
         let dir = captionDirection();
         let tangent = abs(dir.yx);
         let local = p - cu.caption.xy;
         let half = cu.caption.zw;
         let cap = sdRoundedBox(local, half, min(u_radius(), min(half.x, half.y)));
         let base = dot(hp, abs(dir));
-        let gap = max(dot(cu.caption.xy, dir) - dot(half, abs(dir)) - base, u_dpr());
+        let gap = dot(cu.caption.xy, dir) - dot(half, abs(dir)) - base;
         // Union with a short rounded neck. The outer contour supplies the normal for
         // refraction, shadow and the transparent theme's continuous hairline.
         let neck = min(19.0 * u_dpr(), 0.54 * dot(half, tangent));
-        let k = min(12.0 * u_dpr(), gap * 0.55);
+        let k = mix(9.0 * u_dpr(), min(12.0 * u_dpr(), max(gap, 0.0) * 0.55), smoothstep(0.0, 14.0 * u_dpr(), gap));
         let q = vec2f(dot(local, tangent), dot(p, dir) - base - gap * 0.5);
-        // Bury the ends inside both capsules so their internal normals cannot light
-        // up as a second bevel through the middle of the bridge.
+        // Keep the neck buried while the first bead is still inside the bar.
         let overlap = min(16.0 * u_dpr(), min(base, dot(half, abs(dir))));
-        let link = sdRoundedBox(q, vec2f(neck, gap * 0.5 + overlap), min(k * 0.45, neck));
+        let linkSize = vec2f(neck, max(0.0, gap) * 0.5 + overlap);
+        let neckShape = sdRoundedBox(q, linkSize, min(k * 0.45, min(neck, overlap)));
+        let close = 1.0 - cu.lyric_fx.y;
+        let pinch = close * (neck + k * 1.5) * (1.0 - 0.30 * smoothstep(0.0, max(1.0, gap * 0.5), abs(q.y)));
+        let link = neckShape + pinch + (neck + k) * (1.0 - smoothstep(-6.0 * u_dpr(), 4.0 * u_dpr(), gap));
         d = smin(smin(d, link, k), cap, k);
     }
     if (cu.blob.z <= 0.0) {
@@ -311,6 +323,55 @@ fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
     }
     let drop = sdRoundedBox(p - cu.blob.xy, vec2f(cu.blob.z + cu.fx.z, cu.blob.z), cu.blob.z);
     return smin(d, drop, cu.blob.w);
+}
+
+const BASS_RIM_CORE: f32 = 0.50;
+const BASS_RIM_GLOW: f32 = 0.09;
+const GAP_LIGHT_PEAK: f32 = 0.80 * (BASS_RIM_CORE + BASS_RIM_GLOW);
+
+// Travel from the facing caption edge to the actual, animated dock outline.
+// The outline determines travel distance. The full glass shape masks the light at composition.
+fn gapLight(p: vec2f, hp: vec2f, radius: f32) -> f32 {
+    let dir = captionDirection();
+    let tangent = abs(dir.yx);
+    let local = p - cu.caption.xy;
+    let half = cu.caption.zw;
+    let dpr = u_dpr();
+    let x = dot(local, tangent) / max(1.0, 1.2 * dot(half, tangent));
+    let fromEdge = (-dot(local, dir) - dot(half, abs(dir))) / dpr;
+    let toward = (dot(p, dir) - dot(hp, abs(dir))) / dpr;
+    if (abs(x) >= 1.0 || fromEdge < 0.0 || toward <= 1.0) {
+        return 0.0;
+    }
+    let remaining = sdPill(p, hp, radius) / dpr;
+    if (remaining <= 1.0) {
+        return 0.0;
+    }
+    let source = sdRoundedBox(local, half, min(u_radius(), min(half.x, half.y))) / dpr;
+    let t = cu.gap_progress;
+    // The middle lands first. The wave narrows as it reaches the moving edge.
+    let travel = clamp((t - 0.09 * x * x) / 0.73, 0.0, 1.0);
+    let progress = travel * (1.55 - 0.55 * travel);
+    let delta = mix(source, 2.0 - remaining, progress);
+    let width = mix(clamp(0.17 * (fromEdge + remaining), 1.8, 4.0), 1.15, smoothstep(0.46, 1.0, travel));
+    let front = exp(-delta * delta / (width * width));
+    let glow = exp(-abs(delta) / (1.65 * width));
+    let envelope = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.48, 1.0, t));
+    let span = 1.0 - smoothstep(0.59, 1.0, abs(x));
+    let drift = x - mix(-0.15, 0.36, t);
+    let focus = 0.55 + 0.45 * exp(-4.5 * drift * drift);
+    let mask = smoothstep(1.0, 2.0, remaining) * smoothstep(0.0, 1.0, fromEdge)
+             * smoothstep(2.0, 7.0, fromEdge + remaining) * smoothstep(1.0, 2.0, toward);
+    let incoming = cu.gap_strength * envelope * focus * mix(glow, front, 0.74);
+    // Gather the arriving light into a fine line and a wider, softer penumbra.
+    // The residue follows the deformed glass even after the travelling pulse ends.
+    let charge = cu.edge_light;
+    let offset = max(0.0, remaining - 2.0);
+    let core = exp(-offset * offset / (0.65 + charge));
+    let haze = exp(-offset / (2.1 + 2.6 * charge));
+    let deposit = charge * (0.74 * core + 0.26 * haze) * (1.0 - smoothstep(0.20, 1.0, abs(x)) * 0.30);
+    let intensity = incoming + (1.0 - incoming) * deposit;
+    return GAP_LIGHT_PEAK * cu.lyric_fx.x * span * mask * intensity;
 }
 
 @fragment
@@ -323,7 +384,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let p = uv_gl * cu.size - half_size - cu.geo.zw;
     // Beside a tall dock a long line can widen the viewport considerably. Skip
     // empty corners beyond both shadows, leaving headroom for widget drops.
-    if (cu.lyric_fx.y > 0.5 && cu.lyric_fx.z > 0.5 && cu.blob.z <= 0.0) {
+    if (cu.lyric_fx.y > 0.0 && cu.lyric_fx.z > 0.5 && cu.blob.z <= 0.0) {
         let margin = select(24.0, 36.0, cu.lyric_fx.y > 1.5) * dpr;
         if (abs(p.x) > hp.x + margin && abs(p.y - cu.caption.y) > cu.caption.w + margin) {
             return vec4f(0.0);
@@ -351,7 +412,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
     // At a joined surface the distance gradient can flip inside the neck.
     // Let the bevel settle before reaching that medial axis.
-    let rimF = (1.0 - h) * select(1.0, smoothstep(-13.0 * dpr, -5.0 * dpr, d), cu.lyric_fx.y > 0.5);
+    let rimF = (1.0 - h) * select(1.0, smoothstep(-13.0 * dpr, -5.0 * dpr, d), cu.lyric_fx.y > 0.0);
     let bend = pw(rimF, 1.85);
 
     // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
@@ -360,7 +421,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     uv = dropC + (uv - dropC) * (1.0 - 0.22 * dropW * h);
 
     // Liquid lens under the cursor: radial magnification toward the droplet centre.
-    let lensCenter = vec2f((u_hoverX() - cu.pad.x) / pill_size.x, 0.5);
+    let lensCenter = vec2f(u_hoverX() / pill_size.x, 0.5);
     let toC = uv - lensCenter;
     let lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2f(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
     uv = lensCenter + toC * (1.0 - lens);
@@ -386,15 +447,20 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     // Chosen glass tint sweeping left -> right across the palette.
     let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, clamp(puv.x * 2.0, 0.0, 1.0)), cu.amb2.rgb, clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
-    col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill());
+    // On clear glass the first colour blooms from the centre with the wave.
+    // Preserve the exact resting tint and full cover colours at either endpoint.
+    let mixAmount = u_ambientMix();
+    let spread = select(0.0, mixAmount * (1.0 - mixAmount) * (0.70 - 1.4 * min(1.0, abs(puv.x * 2.0 - 1.0))), u_tintFill() == mixAmount);
+    let ambience = mixAmount + spread;
+    col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * (u_tintFill() + spread));
 
     // Soft inner ambient shadow, heavier along the bottom.
     let innerSh = smoothstep(-16.0 * dpr, 0.0, d);
     col *= 1.0 - 0.07 * innerSh * innerSh * (0.55 + 0.45 * clamp(-n.y, 0.0, 1.0));
 
     let amb = cu.amb0.rgb;
-    let hl = mix(vec3f(1.0), amb, 0.62 * u_ambientMix());
-    col += amb * pw(rimF, 2.0) * 0.14 * u_ambientMix();
+    let hl = mix(vec3f(1.0), amb, 0.62 * ambience);
+    col += amb * pw(rimF, 2.0) * 0.14 * ambience;
 
     let top = smoothstep(0.0, 0.95, n.y);
     let bottom = smoothstep(0.25, 0.9, -n.y);
@@ -414,37 +480,74 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
     let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));
     let glint = hover * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
-    let glintCol = mix(vec3f(1.0), amb, 0.55 * u_ambientMix());
+    let glintCol = mix(vec3f(1.0), amb, 0.55 * ambience);
     col = mix(col, glintCol, glint * u_rim() * (0.38 * centreSide + 0.10));
 
     // Music tint over the whole glass.
-    col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * u_ambientMix());
-    col = mix(col, cu.amb1.rgb, ambLayer(puv, 0.52, 0.30) * u_ambientMix());
-    col = mix(col, cu.amb0.rgb, ambLayer(puv, 0.10, 0.40) * u_ambientMix());
+    col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * ambience);
+    col = mix(col, cu.amb1.rgb, ambLayer(puv, 0.52, 0.30) * ambience);
+    col = mix(col, cu.amb0.rgb, ambLayer(puv, 0.10, 0.40) * ambience);
 
     col = mix(col, cu.body.rgb, cu.body.w);
     let alpha = 1.0 - smoothstep(-1.0 * dpr, 1.0 * dpr, d);
     var op = cu.fx.x;
-    if (cu.lyric_fx.y > 0.5 && cu.lyric_fx.x < 1.0 && cu.lyric_fx.x > 0.0) {
+    if (cu.lyric_fx.y > 0.0 && cu.lyric_fx.x < 1.0 && cu.lyric_fx.x > 0.0) {
         // Fade the extended surface with the words, leaving the original dock intact.
         op *= mix(1.0, cu.lyric_fx.x, smoothstep(0.0, 5.0 * dpr, sdPill(p, hp, r)));
     }
-    var reflection = 0.0;
-    if (cu.lyric_fx.w >= 1.0) {
-        let dir = captionDirection();
-        let facing = smoothstep(0.25, 0.95, -dot(n, dir));
-        let level = cu.lyric_fx.w - 1.0;
-        let crest = musicCrest(dot(p, abs(dir.yx)));
-        let light = 0.18 + 0.8 * level / (level + 1.5) * crest;
-        reflection = light * facing * smoothstep(-3.2 * dpr, -0.5 * dpr, d);
-        let bright = mix(vec3f(1.0), sweep, 0.5 * u_ambientMix());
-        col = mix(col, bright, reflection);
+    // Local to the caption, including when both surfaces share one glass pass.
+    var light = 0.0;
+    var halo = 0.0;
+    let warm = mix(vec3f(1.0, 0.83, 0.64), sweep, 0.22 * ambience);
+    if (cu.lyric_fx.w > 0.0) {
+        let joined = cu.lyric_fx.y > 0.0;
+        let half = select(hp, cu.caption.zw, joined);
+        let q = p - select(vec2f(0.0), cu.caption.xy, joined);
+        let radius = max(0.01, min(u_radius(), min(half.x, half.y)));
+        let arm = half.x - radius;
+        let dx = abs(q.x) - arm;
+        let dy = q.y - (half.y - radius);
+        // Trace the upper edge and a short arc around each corner, in device pixels.
+        let angle = atan2(max(0.0, dx), max(0.001, dy));
+        let along = min(abs(q.x), arm) + radius * angle + max(0.0, -dy);
+        let reach = arm + 1.65 * radius;
+        let u = cu.bass_progress;
+        let head = reach * (1.0 - (1.0 - u) * (1.0 - u));
+        let spread = clamp(half.x * 0.31, 12.0 * dpr, 42.0 * dpr);
+        let delta = (along - head) / spread;
+        let pulse = cu.lyric_fx.w * smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.48, 1.0, u));
+        let edge = sdRoundedBox(q, half, radius);
+        let travel = pulse * exp(-delta * delta) * smoothstep(-radius, 0.1 * radius, dy);
+        let source = vec2f(q.x / max(1.0, half.x * 0.52), (q.y - half.y + 4.0 * dpr) / (14.0 * dpr));
+        let bloom = pulse * (1.0 - smoothstep(0.12, 0.68, u)) * exp(-dot(source, source));
+        light = 0.19 * bloom + travel * (BASS_RIM_CORE * exp(-abs(edge) / (1.8 * dpr)) + BASS_RIM_GLOW * exp(-abs(edge) / (7.0 * dpr)));
+        halo = 0.12 * bloom + 0.15 * travel * exp(-abs(edge) / (4.0 * dpr));
+        if (joined) {
+            // While the caption rises, its rim can still be buried in the dock.
+            // Keep the rim on the caption and its halo outside the joined glass.
+            let clearance = smoothstep(1.0, 3.0, sdPill(p, hp, r) / dpr);
+            light *= clearance * (1.0 - smoothstep(0.0, 1.0, edge / dpr));
+            halo *= clearance * (1.0 - smoothstep(8.0, 14.0, edge / dpr));
+        } else {
+            // A detached caption has its own pass. Its halo ends before the
+            // minimum clearance reserved for the moving dock by leaveCaptionRoom.
+            halo *= 1.0 - smoothstep(3.0, 7.0, edge / dpr);
+        }
+        col = mix(col, warm, light);
+    }
+    // Place the travelling light behind the complete silhouette, including
+    // the bridge, its rounded shoulders and any widget drop. Even hollow glass
+    // occludes this layer. Keep the anti-aliased contour entirely untouched.
+    var behind = vec4f(0.0);
+    if ((cu.gap_strength > 0.0 || cu.edge_light > 0.0) && cu.lyric_fx.x > 0.0 && d > dpr) {
+        let wave = gapLight(p, hp, r) * smoothstep(1.0, 2.0, d / dpr);
+        behind = vec4f(warm, 1.0) * wave;
     }
     if (cu.fx.y > 0.5) {
         // « Transparent »: no fill, a 1 px white hairline (brighter on the top lip) and the droplet still bends it.
         let line = smoothstep(-1.25 * dpr, -0.25 * dpr, d) * (1.0 - smoothstep(0.0, 0.75 * dpr, d));
-        let a = line * min(1.0, 0.18 + 0.12 * top + reflection) * op;
-        return vec4f(vec3f(a), a);
+        let a = line * min(1.0, 0.18 + 0.12 * top + light) * op;
+        return vec4f(vec3f(a), a) + op * behind;
     }
     // Two-layer drop shadow from the same deformed capsule (light from above), premultiplied black.
     let ds = sdShape(p + vec2f(0.0, 2.0 * dpr), hp, r);
@@ -452,7 +555,8 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let contact = 0.13 * (1.0 - smoothstep(-1.0 * dpr, 5.0 * dpr, ds));
     let penumbra = 1.0 - smoothstep(-4.0 * dpr, 16.0 * dpr, dsw);
     let shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
-    let glow = 0.55 * u_ambientMix() * (1.0 - smoothstep(-6.0 * dpr, 20.0 * dpr, d));
-    let outA = shadow + glow - shadow * glow;
-    return op * vec4f(clamp(col, vec3f(0.0), vec3f(1.0)) * alpha + (1.0 - alpha) * glow * amb, alpha + (1.0 - alpha) * outA);
+    let glow = 0.55 * ambience * (1.0 - smoothstep(-6.0 * dpr, 20.0 * dpr, d));
+    let outA = 1.0 - (1.0 - shadow) * (1.0 - glow) * (1.0 - halo);
+    let glass = vec4f(clamp(col, vec3f(0.0), vec3f(1.0)) * alpha + (1.0 - alpha) * (glow * amb * (1.0 - halo) + halo * warm), alpha + (1.0 - alpha) * outA);
+    return op * (glass + (1.0 - glass.a) * behind);
 }

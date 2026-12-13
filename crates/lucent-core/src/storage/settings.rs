@@ -194,7 +194,7 @@ pub const MAX_BAR_EXTRA: f64 = 48.0;
 pub const MIN_LYRICS_OUTLINE: f64 = 0.5;
 pub const MAX_LYRICS_OUTLINE: f64 = 3.0;
 /// Available styles for lyrics displayed outside the dock.
-pub const LYRICS_STYLES: [&str; 3] = ["standard", "reflection", "bridge"];
+pub const LYRICS_STYLES: [&str; 4] = ["standard", "reflection", "bridge", "bridge-bass"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -491,6 +491,24 @@ impl Default for Settings {
 }
 
 impl Settings {
+    // Keep the existing settings and recipe keys. Reflection now enables Bass light.
+    pub fn lyrics_bridge(&self) -> bool {
+        matches!(self.lyrics_style.as_str(), "bridge" | "bridge-bass")
+    }
+
+    pub fn lyrics_bass(&self) -> bool {
+        matches!(self.lyrics_style.as_str(), "reflection" | "bridge-bass")
+    }
+
+    pub fn set_lyrics_effects(&mut self, bridge: bool, bass: bool) {
+        self.lyrics_style = match (bridge, bass) {
+            (false, false) => "standard",
+            (true, false) => "bridge",
+            (false, true) => "reflection",
+            (true, true) => "bridge-bass",
+        }.into();
+    }
+
     pub fn load(db: &Db) -> Settings {
         let Some(json) = db.kv_get("settings") else { return Settings::default() };
         let (settings, migrated) = Settings::parse(&json);
@@ -771,7 +789,7 @@ mod tests {
         assert_eq!(Settings::default().lyrics_style, "standard");
         assert_eq!(Settings::parse(r#"{"showLyrics":true,"lyricsPlacement":"outside"}"#).0.lyrics_style, "standard");
         assert_eq!(Settings::parse(r#"{"lyricsStyle":"unknown"}"#).0.lyrics_style, "standard");
-        for style in ["reflection", "bridge"] {
+        for style in ["reflection", "bridge", "bridge-bass"] {
             let settings = Settings { lyrics_style: style.into(), lyrics_placement: "dock".into(), ..Settings::default() };
             let saved = serde_json::to_value(settings).unwrap();
             assert_eq!(saved["lyricsStyle"], style);

@@ -27,11 +27,16 @@ pub enum LyricGlass {
     #[default]
     None,
     /// Bounds relative to the dock centre in CSS px (y down). Both styles leave room for the text.
-    Dock { center: [f32; 2], half: [f32; 2], alpha: f32, bridge: bool, side: bool },
-    /// On the caption pass only. The level lights its rim without moving its outline.
-    Reflection { level: f32, side: bool },
+    Dock { center: [f32; 2], half: [f32; 2], alpha: f32, join: f32, side: bool },
     /// Full-width extension touching the dock's inner edge. Same coordinates as `Dock`.
     AppGroup { center: [f32; 2], half: [f32; 2], side: bool },
+}
+
+/// Short pulse travelling from the centre of the caption to its rounded ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BassLight {
+    pub progress: f32,
+    pub strength: f32,
 }
 
 /// The glass hover state (port of `GlassHover` in src/lib/magnify.ts), all in CSS px.
@@ -49,9 +54,16 @@ pub struct Hover {
     pub radius: f32,
     /// The music: bulges all along the capsule, 0..~1.6 (0 = none).
     pub wave: f32,
+    /// Wave entrance progress, applied after the nonlinear height limit.
+    pub wave_rise: f32,
     /// Where those bulges are, radians (advances with the music).
     pub phase: f32,
     pub lyrics: LyricGlass,
+    pub bass_light: BassLight,
+    /// Light crossing the empty space outside the dock, also for detached captions.
+    pub gap_light: BassLight,
+    /// Residual light at the dock edge after the wave arrives.
+    pub edge_light: f32,
 }
 
 /// Everything the composite pass needs besides the hover.
@@ -113,7 +125,8 @@ struct BlurU {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct CompU {
     size: [f32; 2],
-    pad: [f32; 2],
+    edge_light: f32,
+    bass_progress: f32,
     inner: [f32; 4],
     tint: [f32; 4],
     body: [f32; 4],
@@ -680,29 +693,35 @@ impl GlassRenderer {
         let dpr = look.dpr;
         let f = &look.frost;
         let a = look.ambient;
-        let (caption, lyric_fx) = match hover.lyrics {
+        let (caption, mut lyric_fx) = match hover.lyrics {
             LyricGlass::None => ([0.0; 4], [0.0; 4]),
-            LyricGlass::Dock { center, half, alpha, bridge, side } => (
+            LyricGlass::Dock { center, half, alpha, join, side } => (
                 [center[0] * dpr, -center[1] * dpr, half[0] * dpr, half[1] * dpr],
-                [alpha, f32::from(bridge), f32::from(side), 0.0],
+                [alpha, join, f32::from(side), 0.0],
             ),
-            LyricGlass::Reflection { level, side } => ([0.0; 4], [0.0, 0.0, f32::from(side), 1.0 + level]),
             LyricGlass::AppGroup { center, half, side } => (
                 [center[0] * dpr, -center[1] * dpr, half[0] * dpr, half[1] * dpr],
                 [0.0, 2.0, f32::from(side), 0.0],
             ),
         };
+        lyric_fx[3] = hover.bass_light.strength;
         let u = CompU {
             size: [w, h],
-            pad: [look.pad * dpr, look.pad * dpr],
+            edge_light: hover.edge_light,
+            bass_progress: hover.bass_light.progress,
             // Top-down texture: the pill's bottom row is at (iy + ih); the negative y scale walks up from it.
             inner: [ix / sw, (iy + ih) / sh, iw / sw, -ih / sh],
             tint: [f.tint_rgb[0], f.tint_rgb[1], f.tint_rgb[2], f.tint],
             body: [look.body[0], look.body[1], look.body[2], f.pure],
-            amb: [[a[0][0], a[0][1], a[0][2], 0.0], [a[1][0], a[1][1], a[1][2], 0.0], [a[2][0], a[2][1], a[2][2], 0.0]],
+            // The spare components keep the composite uniform within its 256-byte slot.
+            amb: [
+                [a[0][0], a[0][1], a[0][2], hover.gap_light.progress],
+                [a[1][0], a[1][1], a[1][2], hover.gap_light.strength],
+                [a[2][0], a[2][1], a[2][2], hover.wave_rise],
+            ],
             p0: [look.radius * dpr, dpr, f.refraction * dpr, f.clarity],
             p1: [f.rim, f.vibrancy, look.lum.max(0.0), hover.active * look.bulge],
-            p2: [(hover.x + look.pad) * dpr, hover.y, hover.vel, hover.radius * dpr],
+            p2: [hover.x * dpr, hover.y, hover.vel, hover.radius * dpr],
             p3: [look.edge_dir, look.ambient_mix, look.tint_fill, hover.wave],
             geo: [
                 vw0 / 2.0 - (look.pad + look.reach[0]) * dpr,

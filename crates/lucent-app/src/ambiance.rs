@@ -1,9 +1,10 @@
 //! Cover colors and the small backdrop used by solid docks.
 
-use crate::{COVER_SIDE, COVER_STEP};
+use crate::COVER_SIDE;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const TRANSITION: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,60 @@ impl Cover {
     }
 }
 
+// The player keeps its cover on pause. The dock has a separate envelope shared
+// by all monitors, so starting and resuming can ease in even with a cached cover.
+#[derive(Default)]
+pub struct DockBlend {
+    pub amount: f32,
+    pub active: bool,
+    ramp: Option<Ramp>,
+}
+
+struct Ramp {
+    from: f32,
+    start: Instant,
+    duration: Duration,
+    due: Instant,
+}
+
+impl DockBlend {
+    pub fn set(&mut self, active: bool, now: Instant, reduced: bool) {
+        if self.active == active && !reduced {
+            return;
+        }
+        self.active = active;
+        let target = f32::from(active);
+        if reduced || self.amount == target {
+            self.amount = target;
+            self.ramp = None;
+            return;
+        }
+        // Players may briefly report Paused or no session between two tracks.
+        let start = if active { now } else { now + Duration::from_millis(250) };
+        let duration = Duration::from_millis(if active { 900 } else { 560 });
+        self.ramp = Some(Ramp { from: self.amount, start, duration, due: start + FRAME_INTERVAL });
+    }
+
+    pub fn due(&self) -> Option<Instant> {
+        self.ramp.as_ref().map(|r| r.due)
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let Some(r) = self.ramp.as_mut().filter(|r| now >= r.due) else { return false };
+        let target = f32::from(self.active);
+        let end = r.start + r.duration;
+        if now >= end {
+            self.amount = target;
+            self.ramp = None;
+        } else {
+            let t = (now - r.start).as_secs_f32() / r.duration.as_secs_f32();
+            self.amount = r.from + (target - r.from) * crate::smoothstep(0.0, 1.0, t);
+            r.due = (now + FRAME_INTERVAL).min(end);
+        }
+        true
+    }
+}
+
 struct Fade {
     from: Cover,
     to: Cover,
@@ -51,7 +106,7 @@ impl Ambiance {
     pub fn retarget(&mut self, target: Option<Cover>, now: Instant, reduced_motion: bool) -> bool {
         self.fade = None;
         if let (Some(from), Some(to), false) = (&self.current, &target, reduced_motion) {
-            self.fade = Some(Fade { from: from.clone(), to: to.clone(), start: now, due: now + COVER_STEP });
+            self.fade = Some(Fade { from: from.clone(), to: to.clone(), start: now, due: now + FRAME_INTERVAL });
             false
         } else {
             self.current = target;
@@ -72,7 +127,7 @@ impl Ambiance {
         } else {
             let progress = now.duration_since(fade.start).as_secs_f32() / TRANSITION.as_secs_f32();
             self.current = Some(fade.from.blend(&fade.to, crate::smoothstep(0.0, 1.0, progress)));
-            fade.due = (now + COVER_STEP).min(end);
+            fade.due = (now + FRAME_INTERVAL).min(end);
         }
         true
     }
@@ -104,11 +159,43 @@ mod tests {
     }
 
     #[test]
+    fn dock_blends_start_pause_and_resume_without_losing_a_cached_cover() {
+        let mut blend = DockBlend::default();
+        let start = Instant::now();
+        blend.set(true, start, false);
+        assert_eq!(blend.amount, 0.0);
+        assert_eq!(blend.due(), Some(start + Duration::from_millis(16)));
+        blend.tick(start + Duration::from_millis(450));
+        assert_eq!(blend.amount, 0.5);
+        let full = start + Duration::from_millis(900);
+        blend.tick(full);
+        assert_eq!(blend.amount, 1.0);
+        blend.set(false, full, false);
+        let next = full + Duration::from_millis(180);
+        assert!(!blend.tick(next));
+        blend.set(true, next, false);
+        assert!(blend.due().is_none());
+        assert_eq!(blend.amount, 1.0);
+        blend.set(false, next, false);
+        let resume = next + Duration::from_millis(530);
+        assert!(blend.tick(resume));
+        assert_eq!(blend.amount, 0.5);
+        blend.set(true, resume, false);
+        assert_eq!(blend.amount, 0.5);
+        blend.tick(resume + Duration::from_millis(450));
+        assert_eq!(blend.amount, 0.75);
+        blend.set(false, resume + Duration::from_secs(1), true);
+        assert_eq!(blend.amount, 0.0);
+        assert!(blend.due().is_none());
+    }
+
+    #[test]
     fn palette_and_backdrop_ease_together_over_three_seconds() {
         let mut ambiance = Ambiance::default();
         let now = Instant::now();
         assert!(ambiance.retarget(Some(cover(0.0)), now, false));
         assert!(!ambiance.retarget(Some(cover(1.0)), now, false));
+        assert_eq!(ambiance.due(), Some(now + Duration::from_millis(16)));
         assert!(!ambiance.tick(now));
         assert!(ambiance.tick(now + Duration::from_millis(1500)));
         let midway = ambiance.current.as_ref().unwrap();

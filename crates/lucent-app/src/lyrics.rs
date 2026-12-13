@@ -6,7 +6,7 @@ use lucent_core::providers::lyrics;
 use lucent_core::storage::settings::Settings;
 use lucent_core::win32::dock::DockEdge;
 use lucent_render::text::HorizontalFade;
-use lucent_render::{GlassDraw, LyricGlass};
+use lucent_render::{BassLight, GlassDraw, LyricGlass};
 
 use crate::dock::Measure;
 use crate::smoothstep;
@@ -25,7 +25,10 @@ const FONT: f32 = 16.0;
 const WEIGHT: u16 = 600;
 const LINE_HEIGHT: f32 = 19.0;
 const TRANSITION: f32 = 0.32;
-const SHORT_GAP_MS: i64 = 500;
+const RISE_MS: i64 = 640;
+const MIN_RISE_MS: i64 = 460;
+// Don't close if there is not enough time to finish both movements.
+const SHORT_GAP_MS: i64 = (TRANSITION * 1000.0) as i64 + MIN_RISE_MS;
 const PAUSE_DELAY_MS: i64 = 500;
 
 /// A separate opacity for playback. Pausing leaves the current line in place before fading it.
@@ -74,34 +77,120 @@ struct Geometry {
 #[derive(Clone, Copy)]
 pub struct Caption {
     pub backdrop: Backdrop,
+    /// 0 starts under the dock rim, 1 has reached its resting position.
+    pub rise: f32,
     /// Bounds of both endpoints, so the glass capture stays put during the animation.
     pub capture: [f32; 4],
     pub moving: bool,
 }
 
-/// Style only the visible pop-out. The original, inline and hidden cases leave both draws alone.
-pub fn apply_glass(settings: &Settings, pill: [f32; 4], caption: Backdrop, wave: (f32, f32), dock: &mut GlassDraw, popup: &mut Option<GlassDraw>) {
+/// Trigger one outward sweep on a rising peak, with a short refractory period.
+/// A sustained loud note should not continuously restart the animation.
+#[derive(Default)]
+pub(crate) struct Pulse {
+    light: BassLight,
+    gap_light: BassLight,
+    edge_light: f32,
+    reached_corner: bool,
+    previous: f32,
+}
+
+impl Pulse {
+    pub fn step(&mut self, kick: f32, dt: f32) {
+        // The wave crossing the gap can finish even if the next beat has already started.
+        self.edge_light *= (-dt / 0.23).exp();
+        if self.gap_light.strength > 0.0 {
+            // Integrate only the fraction that reached the rim this frame. Keep
+            // the residue across beats without letting repeated hits overexpose it.
+            let landed = |t| smoothstep(0.56, 0.84, t);
+            let before = landed(self.gap_light.progress);
+            self.gap_light.progress += dt / 0.32;
+            let arrival = landed(self.gap_light.progress) - before;
+            let energy = self.gap_light.strength.powf(1.35);
+            self.edge_light += arrival * energy * (1.0 - 0.6 * self.edge_light);
+            self.edge_light = self.edge_light.min(1.0);
+            if self.gap_light.progress >= 1.0 {
+                self.gap_light = BassLight::default();
+            }
+        }
+        if self.edge_light < 0.003 {
+            self.edge_light = 0.0;
+        }
+        let age = self.light.progress + dt / 0.46;
+        if kick >= 0.033 && self.previous < 0.033 && (self.light.strength == 0.0 || age > 0.58) {
+            self.reached_corner = false;
+            self.light = BassLight { progress: 0.0, strength: (kick * 6.0).clamp(0.28, 1.0) };
+        } else if age >= 1.0 {
+            self.light = BassLight::default();
+        } else if self.light.strength > 0.0 {
+            self.light.progress = age;
+            if age < 0.12 {
+                self.light.strength = self.light.strength.max((kick * 6.0).min(1.0));
+            }
+        }
+        self.previous = kick;
+    }
+
+    pub fn active(&self) -> bool {
+        self.light.strength > 0.0 || self.gap_light.strength > 0.0 || self.edge_light > 0.0
+    }
+
+    fn gap_light(&mut self, half: [f32; 2], radius: f32) -> BassLight {
+        if self.light.strength > 0.0 && !self.reached_corner {
+            // Same path and easing as the caption rim in glass.wgsl. Trigger when the
+            // leading part of the highlight reaches the start of the rounded ends.
+            let r = radius.min(half[0]).min(half[1]).max(0.01);
+            let arm = half[0] - r;
+            let head = (arm + 1.65 * r) * (1.0 - (1.0 - self.light.progress).powi(2));
+            let spread = (half[0] * 0.31).clamp(12.0, 42.0);
+            if self.light.progress >= 0.28 && head + 0.5 * spread >= arm {
+                self.reached_corner = true;
+                self.gap_light = BassLight { progress: 0.0, strength: self.light.strength };
+            }
+        }
+        self.gap_light
+    }
+}
+
+/// Keep text geometry independent of the pulse, even on the shared glass pass.
+pub(crate) fn apply_glass(settings: &Settings, pill: [f32; 4], painted: Caption, pulse: &mut Pulse, dock: &mut GlassDraw, popup: &mut Option<GlassDraw>) {
     let Some(surface) = popup.as_mut() else { return };
-    // Clear mode has no common dock surface to join. Keep the caption on its own glass.
-    let bridge = match settings.lyrics_style.as_str() {
-        "reflection" => false,
-        "bridge" => !settings.clear_mode,
-        _ => return,
+    let caption = painted.backdrop;
+    // Without a permanent bridge the temporary neck narrows and breaks just as the
+    // lifted caption settles. Clear mode has no dock body to merge into.
+    let join = if settings.clear_mode {
+        0.0
+    } else if settings.lyrics_bridge() {
+        1.0
+    } else {
+        1.0 - smoothstep(0.46, 0.98, painted.rise)
     };
+    if join == 0.0 && !settings.lyrics_bass() {
+        return;
+    }
+    let light = if settings.lyrics_bass() { pulse.light } else { BassLight::default() };
     let [x, y, w, h] = caption.rect;
     let half = [w * 0.5, h * 0.5];
     let center = [x + half[0] - pill[0] - pill[2] * 0.5, y + half[1] - pill[1] - pill[3] * 0.5];
-    let side = settings.side();
-    dock.hover.lyrics = LyricGlass::Dock { center, half, alpha: caption.alpha, bridge, side };
-    if bridge {
-        // Draw the two shapes and their neck once, with one continuous refracting rim.
+    dock.hover.lyrics = LyricGlass::Dock { center, half, alpha: caption.alpha, join, side: settings.side() };
+    if settings.lyrics_bass() && !settings.clear_mode && caption.alpha > 0.0 {
+        dock.hover.gap_light = pulse.gap_light(half, dock.look.radius);
+        dock.hover.edge_light = pulse.edge_light;
+    }
+    if join > 0.0 {
         crate::extend_glass(dock, pill, center, half);
+        dock.hover.bass_light = light;
         *popup = None;
     } else {
-        let (level, phase) = wave;
-        let reactive = settings.sound_wave && dock.look.bulge > 0.0;
-        surface.hover.phase = if reactive { phase } else { 0.0 };
-        surface.hover.lyrics = LyricGlass::Reflection { level: if reactive { level } else { 0.0 }, side };
+        surface.hover.bass_light = light;
+        if dock.hover.gap_light.strength > 0.0 || dock.hover.edge_light > 0.0 {
+            // With no bridge or sound visualizer, the normal pad may end before
+            // the caption. Include its facing edge without resizing the dock.
+            let axis = usize::from(!settings.side());
+            let mut near = center;
+            near[axis] -= center[axis].signum() * half[axis];
+            crate::extend_glass(dock, pill, near, [0.0; 2]);
+        }
     }
 }
 
@@ -113,10 +202,33 @@ pub(crate) struct InlineLine<'a> {
     pub opacity: f32,
 }
 
+/// The player chooses when to start. Once moving, the glass has its own clock
+/// so a corrected media timestamp or a late lyric cannot skip part of the lift.
+struct Rise {
+    started: i64,
+    duration: i64,
+    progress: f32,
+}
+
+impl Rise {
+    fn new(now: i64, available: i64) -> Self {
+        Self { started: now, duration: available.clamp(MIN_RISE_MS, RISE_MS), progress: 0.0 }
+    }
+
+    fn sample(&mut self, now: i64) -> f32 {
+        let elapsed = now.saturating_sub(self.started);
+        self.progress = (elapsed as f32 / self.duration as f32).clamp(self.progress, 1.0);
+        self.progress
+    }
+}
+
 #[derive(Default)]
 pub struct Lyrics {
     track: String,
     lines: Option<Vec<lyrics::Line>>,
+    // Only the outside glass anticipates a lyric. The active line and karaoke clock stay exact.
+    preparing: Option<usize>,
+    rise: Option<Rise>,
     current: Option<String>,
     previous: Option<String>,
     transition: f32,
@@ -142,7 +254,7 @@ impl Lyrics {
     }
 
     /// Fetch once per track and request the next lyric's timestamp even when the rest of the dock is idle.
-    pub fn step(&mut self, data: &Data, now: i64, dt: f32, acts: &mut Vec<Act>) -> Option<f32> {
+    pub fn step(&mut self, data: &Data, now: i64, dt: f32, outside: bool, acts: &mut Vec<Act>) -> Option<f32> {
         let media = data.get("media:state");
         let artist = text(media, "artist");
         let title = text(media, "title");
@@ -170,15 +282,48 @@ impl Lyrics {
         let position = live_position(media, now);
         let index = lyrics::current(lines, position);
         let line = index.map(|i| lines[i].1.as_str()).filter(|line| !line.trim().is_empty());
-        let next = lines.get(index.map_or(0, |i| i + 1)).map(|line| line.0);
+        let after = index.map_or(0, |i| i + 1);
+        let mut next = lines.get(after).map(|line| line.0);
         let keep_gap = line.is_none() && index.is_some_and(|i| short_gap(lines, i));
-        if self.current.as_deref() != line || self.keep_gap != keep_gap {
+        let reduced_motion = crate::motion::reduced();
+        let playing = status == "Playing";
+        let prior = self.preparing.take();
+        let prepared = prior.is_some() && prior == index;
+        if outside && playing && !reduced_motion && line.is_none() && !keep_gap {
+            // Several empty timestamps may describe the same instrumental break.
+            // Wake early enough for the complete lift before the first sung word.
+            if let Some((i, (at, _))) = lines.iter().enumerate().skip(after).find(|(_, l)| !l.1.trim().is_empty()) {
+                let lead = index.and_then(|j| lines[..j].iter().rposition(|l| !l.1.trim().is_empty()))
+                    .map_or(RISE_MS, |last| (at - lines[last + 1].0 - (TRANSITION * 1000.0) as i64).clamp(1, RISE_MS));
+                let remaining = at.saturating_sub(position);
+                if remaining <= lead {
+                    self.preparing = Some(i);
+                    if prior != Some(i) {
+                        self.rise = Some(Rise::new(now, remaining));
+                    }
+                    next = Some(*at);
+                } else {
+                    next = Some(at - lead);
+                }
+            }
+        }
+        let changed = self.current.as_deref() != line || self.keep_gap != keep_gap;
+        if changed {
             self.change_line(line.map(str::to_owned), keep_gap);
         }
-        let reduced_motion = crate::motion::reduced();
-        let (opacity, pause_wake) = self.pause.sample(status == "Paused", now, reduced_motion);
+        let resume = playing && matches!(self.pause, PauseFade::Paused { .. }) && self.playback_opacity == Some(0.0);
+        let (opacity, pause_wake) = self.pause.sample(!playing, now, reduced_motion);
         self.playback_opacity = Some(opacity);
-        if reduced_motion {
+        if !outside || reduced_motion || (self.preparing.is_none() && self.current.is_none() && !keep_gap) {
+            self.rise = None;
+        } else if playing && self.current.is_some() && !prepared && (resume || (changed && self.from.is_none())) {
+            // No pre-roll was possible. Always start at the rim, including after a seek.
+            self.rise = Some(Rise::new(now, if resume { RISE_MS } else { MIN_RISE_MS }));
+        }
+        if self.rise.as_mut().is_some_and(|rise| rise.sample(now) >= 1.0) {
+            self.rise = None;
+        }
+        if reduced_motion || prepared || (changed && self.from.is_none() && self.rise.is_some()) {
             self.transition = 1.0;
         } else {
             self.transition = (self.transition + dt / TRANSITION).min(1.0);
@@ -186,7 +331,7 @@ impl Lyrics {
         if self.transition >= 1.0 {
             self.previous = None;
         }
-        if status != "Playing" {
+        if !playing {
             return pause_wake;
         }
         next.map(|at| (at - position).max(16) as f32 / 1000.0).into_iter().chain(pause_wake).reduce(f32::min)
@@ -199,15 +344,19 @@ impl Lyrics {
         self.transition = 0.0;
     }
 
-    pub fn paint(&mut self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], outline: Option<f32>, anchor: Option<DockEdge>) -> Option<Caption> {
+    pub fn paint(&mut self, p: &mut Painter, m: &mut dyn Measure, theme: &Theme, area: [f32; 4], outline: Option<f32>, edge: DockEdge) -> Option<Caption> {
         let playback_opacity = self.playback_opacity.unwrap_or(1.0);
         if playback_opacity <= 0.0 {
             return None;
         }
         let [x, y, w, h] = area;
         let max_text = w - 2.0 * PADDING;
-        let visible = self.current.is_some() || self.keep_gap;
+        let upcoming = self.preparing.and_then(|i| self.lines.as_ref()?.get(i)).map(|l| l.1.as_str());
+        let visible = upcoming.is_some() || self.current.is_some() || self.keep_gap;
         let t = self.transition;
+        let entering = self.rise.is_some() || upcoming.is_some() || (self.from.is_none() && self.current.is_some());
+        let resuming = matches!(self.pause, PauseFade::Resuming { from, .. } if from <= 0.001) && playback_opacity < 1.0;
+        let rise = self.rise.as_ref().map_or(1.0, |r| r.progress);
         if !visible && t >= 1.0 {
             self.painted = None;
             return None;
@@ -218,8 +367,8 @@ impl Lyrics {
             let widths = rows.map(|row| measure(row).min(max_text));
             (rows, widths)
         };
-        let current = self.current.as_deref().map(&mut layout);
-        let previous = self.previous.as_deref().map(layout);
+        let current = upcoming.or(self.current.as_deref()).map(&mut layout);
+        let previous = self.previous.as_deref().filter(|_| !entering).map(layout);
         let target = current
             .map(|(rows, widths)| {
                 let height = if rows[1].is_empty() {
@@ -230,7 +379,7 @@ impl Lyrics {
                 [widths[0].max(widths[1]) + 2.0 * PADDING, height]
             })
             .or(self.from.map(|geometry| geometry.size))?;
-        let from = self.from.unwrap_or(Geometry {
+        let from = self.from.filter(|_| !entering).unwrap_or(Geometry {
             size: target,
             opacity: 0.0,
         });
@@ -238,22 +387,25 @@ impl Lyrics {
         let limits = [w, h];
         let size = std::array::from_fn(|i| (from.size[i] + (target[i] - from.size[i]) * ease).min(limits[i]));
         let target_opacity = if visible { 1.0 } else { 0.0 };
-        let opacity = from.opacity + (target_opacity - from.opacity) * ease;
+        let opacity = if entering { 1.0 } else { from.opacity + (target_opacity - from.opacity) * ease };
         self.painted = Some(Geometry { size, opacity });
         // A side dock's available caption area can be very wide. Keep the new surfaces
         // next to the dock as the line changes, including during a resize.
         let rect_at = |[width, height]: [f32; 2]| {
             let (width, height) = (width.min(w), height.min(h));
-            let left = match anchor {
-                Some(DockEdge::Left) => x,
-                Some(DockEdge::Right) => x + w - width,
+            let left = match edge {
+                DockEdge::Left => x,
+                DockEdge::Right => x + w - width,
                 _ => x + w / 2.0 - width / 2.0,
             };
             [left, y + h / 2.0 - height / 2.0, width, height]
         };
-        let rect = rect_at(size);
-        let area = if anchor.is_some() { [rect[0] + (rect[2] - w) * 0.5, y, w, h] } else { area };
-        let capture = if t < 1.0 {
+        let resting = rect_at(size);
+        let rect = rise_rect(resting, edge, rise);
+        let area = [rect[0] + (rect[2] - w) * 0.5, rect[1] + (rect[3] - h) * 0.5, w, h];
+        let capture = if entering || resuming {
+            resting
+        } else if t < 1.0 {
             rect_at(std::array::from_fn(|i| from.size[i].max(target[i])))
         } else {
             rect
@@ -279,7 +431,11 @@ impl Lyrics {
             if let Some((rows, widths)) = current {
                 let start_width = from.size[0].min(w);
                 let width_change = target[0].min(w) - start_width;
-                let (reveal, alpha) = if width_change == 0.0 {
+                let (reveal, alpha) = if entering || resuming {
+                    // Hold the words until the surface can contain them. At the cue they are fully legible.
+                    let alpha = smoothstep(0.69, 0.99, rise);
+                    (smoothstep(0.52, 0.94, rise), alpha)
+                } else if width_change == 0.0 {
                     (smoothstep(0.16, 1.0, t), smoothstep(0.12, 0.68, t))
                 } else {
                     // Track the painted width, including any clipping at the dock's current edge.
@@ -294,13 +450,39 @@ impl Lyrics {
         Some(Caption {
             backdrop: Backdrop {
                 rect,
-                alpha: opacity * playback_opacity,
+                alpha: if resuming { opacity } else { opacity * playback_opacity },
                 style: BackdropStyle::Dock,
             },
+            rise,
             capture,
-            moving: t < 1.0,
+            moving: t < 1.0 || self.rise.is_some() || resuming,
         })
     }
+}
+
+/// Grow a small bead from just inside the dock. The far edge rises before the
+/// capsule spreads to its full width, so it leaves the dock as one continuous shape.
+fn rise_rect(resting: [f32; 4], edge: DockEdge, rise: f32) -> [f32; 4] {
+    if rise >= 1.0 {
+        return resting;
+    }
+    let [x, y, w, h] = resting;
+    // Start lifting and widening together, then coast into the resting shape.
+    let lift = smoothstep(0.0, 1.0, rise);
+    let spread = smoothstep(0.035, 0.975, rise);
+    let seed = w.min(if edge.vertical() { 18.0 } else { 34.0 });
+    let width = seed + (w - seed) * spread;
+    let height = 10.0 + (h - 10.0) * smoothstep(0.0, 0.86, rise);
+    let mut rect = [x + (w - width) / 2.0, y + (h - height) / 2.0, width, height];
+    let axis = usize::from(!edge.vertical());
+    let sign = if matches!(edge, DockEdge::Bottom | DockEdge::Right) { -1.0 } else { 1.0 };
+    let gap = if edge.vertical() { GAP } else { GAP + (HEIGHT - h) * 0.5 };
+    // Place the growing shape by its near edge, including on the left and right.
+    let inside = if edge.vertical() { 20.0 } else { 12.0 };
+    let rim = resting[axis] + if sign < 0.0 { resting[axis + 2] + gap } else { -gap };
+    let offset = -inside + (inside + gap) * lift;
+    rect[axis] = rim + sign * offset - if sign < 0.0 { rect[axis + 2] } else { 0.0 };
+    rect
 }
 
 /// A timing gap between lyrics can contain several empty timestamps. Keep the capsule through short gaps.
@@ -450,32 +632,104 @@ mod tests {
     }
 
     #[test]
-    fn only_the_reflective_caption_takes_the_music_phase_and_its_text_stays_still() {
+    fn light_follows_the_caption_pass_with_or_without_the_bridge() {
         let pill = [100.0, 200.0, 600.0, 48.0];
         let caption = Backdrop { rect: [300.0, 142.0, 200.0, 32.0], alpha: 0.7, style: BackdropStyle::Dock };
-        let mut settings = Settings { sound_wave: true, ..Settings::default() };
-        let mut dock = glass(pill);
-        let mut popup = Some(glass(caption.rect));
-        apply_glass(&settings, pill, caption, (2.5, 0.9), &mut dock, &mut popup);
-        assert!(matches!(dock.hover.lyrics, LyricGlass::None));
-        assert!(matches!(popup.unwrap().hover.lyrics, LyricGlass::None));
+        let highlight = BassLight { progress: 0.65, strength: 0.9 };
+        for bridge in [false, true] {
+            for light in [false, true] {
+                for clear_mode in [false, true] {
+                    let mut settings = Settings { sound_wave: false, clear_mode, ..Settings::default() };
+                    settings.set_lyrics_effects(bridge, light);
+                    let mut dock = glass(pill);
+                    let mut popup = Some(glass(caption.rect));
+                    let mut pulse = Pulse { light: highlight, ..Default::default() };
+                    let painted = Caption { backdrop: caption, rise: 1.0, capture: caption.rect, moving: false };
+                    apply_glass(&settings, pill, painted, &mut pulse, &mut dock, &mut popup);
+                    let joined = bridge && !clear_mode;
+                    assert_eq!(popup.is_none(), joined);
+                    assert_eq!(dock.hover.bass_light, if joined && light { highlight } else { BassLight::default() });
+                    assert_eq!(dock.hover.gap_light.strength, if light && !clear_mode { highlight.strength } else { 0.0 });
+                    if let Some(surface) = popup {
+                        assert_eq!(surface.hover.gap_light, BassLight::default());
+                        assert_eq!(surface.hover.bass_light, if light { highlight } else { BassLight::default() });
+                        assert_eq!(surface.viewport, glass(caption.rect).viewport);
+                        assert_eq!(surface.hover.wave, 0.0);
+                        if light && !clear_mode {
+                            assert!(dock.viewport[1] <= (caption.rect[1] + caption.rect[3]) * dock.look.dpr);
+                            let full_height = dock.viewport[3] / dock.look.dpr;
+                            assert_eq!(full_height - 2.0 * (dock.look.pad + dock.look.reach[1]), pill[3]);
+                        } else {
+                            assert_eq!(dock.viewport, glass(pill).viewport);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-        settings.lyrics_style = "reflection".into();
-        apply_glass(&settings, pill, caption, (2.5, 0.9), &mut dock, &mut popup);
-        assert!(matches!(dock.hover.lyrics, LyricGlass::Dock { bridge: false, alpha: 0.7, .. }));
-        let reflected = popup.unwrap();
-        assert!(matches!(reflected.hover.lyrics, LyricGlass::Reflection { level: 2.5, .. }));
-        assert_eq!((reflected.hover.phase, reflected.hover.wave), (0.9, 0.0));
-        assert_eq!(reflected.viewport, glass(caption.rect).viewport);
-        assert_eq!(dock.viewport, glass(pill).viewport);
+    #[test]
+    fn bass_light_requires_a_fresh_peak_and_fades_without_retriggering() {
+        let mut pulse = Pulse::default();
+        pulse.step(0.01, 0.02);
+        assert_eq!(pulse.light, BassLight::default());
+        pulse.step(0.15, 0.02);
+        assert!(pulse.light.strength > 0.8);
+        for _ in 0..10 { pulse.step(0.15, 0.02); }
+        assert!((0.4..0.5).contains(&pulse.light.progress));
+        for _ in 0..20 { pulse.step(0.15, 0.02); }
+        assert_eq!(pulse.light, BassLight::default());
+        pulse.step(0.0, 0.02);
+        pulse.step(0.09, 0.02);
+        assert!(pulse.light.strength > 0.0);
+    }
 
-        // Clear mode hides the shared dock body. No orphaned neck or animated rim with motion off.
-        settings.lyrics_style = "bridge".into();
-        settings.clear_mode = true;
-        dock.look.bulge = 0.0;
-        apply_glass(&settings, pill, caption, (3.0, 1.7), &mut dock, &mut popup);
-        assert!(matches!(popup.unwrap().hover.lyrics, LyricGlass::Reflection { level: 0.0, .. }));
-        assert_eq!(popup.unwrap().hover.phase, 0.0);
+    #[test]
+    fn gap_light_starts_at_the_corners_then_finishes_independently() {
+        let half = [120.0, 18.0];
+        let mut pulse = Pulse::default();
+        pulse.step(0.15, 0.01);
+        for _ in 0..15 {
+            pulse.step(0.0, 0.01);
+            assert_eq!(pulse.gap_light(half, 24.0), BassLight::default());
+        }
+        for _ in 0..8 {
+            pulse.step(0.0, 0.01);
+            pulse.gap_light(half, 24.0);
+        }
+        assert!(pulse.gap_light.strength > 0.8 && pulse.gap_light.progress > 0.0);
+        for _ in 0..6 { pulse.step(0.0, 0.01); }
+        let previous = pulse.gap_light;
+        pulse.step(0.09, 0.01);
+        assert_eq!(pulse.light.progress, 0.0);
+        assert!(pulse.gap_light.progress > previous.progress);
+        for _ in 0..48 { pulse.step(0.0, 0.01); }
+        assert!(pulse.active() && pulse.edge_light > 0.0);
+        for _ in 0..140 { pulse.step(0.0, 0.01); }
+        assert!(!pulse.active());
+    }
+
+    #[test]
+    fn edge_light_accumulates_only_on_arrival_and_decays_across_beats() {
+        let deposit = |strength: f32, dt: f32| {
+            let mut pulse = Pulse { gap_light: BassLight { progress: 0.0, strength }, ..Default::default() };
+            for _ in 0..(0.16 / dt).round() as usize { pulse.step(0.0, dt); }
+            assert_eq!(pulse.edge_light, 0.0);
+            for _ in 0..(0.12 / dt).round() as usize { pulse.step(0.0, dt); }
+            pulse.edge_light
+        };
+        let strong = deposit(1.0, 0.01);
+        assert!(strong > 0.55 && strong < 1.0);
+        assert!(deposit(0.35, 0.01) < strong * 0.4);
+        assert!((strong - deposit(1.0, 0.005)).abs() < 0.035);
+        let mut pulse = Pulse::default();
+        for _ in 0..5 {
+            pulse.gap_light = BassLight { progress: 0.0, strength: 1.0 };
+            for _ in 0..28 { pulse.step(0.0, 0.01); }
+        }
+        assert!(pulse.edge_light > strong && pulse.edge_light <= 1.0);
+        for _ in 0..30 { pulse.step(0.0, 0.01); }
+        assert!(pulse.edge_light > 0.0 && pulse.edge_light < strong);
     }
 
     #[test]
@@ -493,8 +747,7 @@ mod tests {
             lyrics.change_line(Some("On the rim".into()), false);
             lyrics.transition = 1.0;
             let mut painter = Painter::new(1.0, screen);
-            let anchor = edge.vertical().then_some(edge);
-            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area(pill, screen, edge).unwrap(), None, anchor).unwrap().backdrop;
+            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area(pill, screen, edge).unwrap(), None, edge).unwrap().backdrop;
             let [x, y, w, h] = caption.rect;
             assert_eq!(painter.texts[0].x, x + PADDING);
             let gap = match edge {
@@ -506,9 +759,10 @@ mod tests {
             assert_eq!(gap, if edge.vertical() { GAP } else { GAP + (HEIGHT - h) / 2.0 });
             let mut dock = glass(pill);
             let mut popup = Some(glass(caption.rect));
-            apply_glass(&settings, pill, caption, (0.0, 0.0), &mut dock, &mut popup);
+            let painted = Caption { backdrop: caption, rise: 1.0, capture: caption.rect, moving: false };
+            apply_glass(&settings, pill, painted, &mut Pulse::default(), &mut dock, &mut popup);
             assert!(popup.is_none());
-            assert!(matches!(dock.hover.lyrics, LyricGlass::Dock { bridge: true, side, .. } if side == edge.vertical()));
+            assert!(matches!(dock.hover.lyrics, LyricGlass::Dock { join, side, .. } if join == 1.0 && side == edge.vertical()));
             for axis in 0..2 {
                 let center = dock.viewport[axis] + dock.viewport[axis + 2] * 0.5;
                 let extent = dock.viewport[axis + 2] / dock.look.dpr - 2.0 * (dock.look.pad + dock.look.reach[axis]);
@@ -536,7 +790,7 @@ mod tests {
         assert!(wake.is_some());
         lyrics.playback_opacity = Some(half);
         let mut painter = Painter::new(1.0, (180.0, HEIGHT));
-        let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
+        let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).unwrap();
         assert_eq!(caption.backdrop.alpha, 0.5);
         assert!(painter.texts.iter().any(|text| text.color[3] == theme.text[3] * 0.5));
 
@@ -544,7 +798,7 @@ mod tests {
         assert_eq!((hidden, wake), (0.0, None));
         lyrics.playback_opacity = Some(hidden);
         let mut painter = Painter::new(1.0, (180.0, HEIGHT));
-        assert!(lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, None).is_none());
+        assert!(lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).is_none());
         assert!(painter.texts.is_empty());
     }
 
@@ -574,7 +828,7 @@ mod tests {
         let draw = |lyrics: &mut Lyrics, t| {
             lyrics.transition = t;
             let mut painter = Painter::new(1.0, (180.0, HEIGHT));
-            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
+            let caption = lyrics.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).unwrap();
             (caption, painter.texts)
         };
         let check_reveal = |line: &lucent_render::TextDraw, progress: f32, from_edges: bool| {
@@ -643,21 +897,21 @@ mod tests {
         let mut caption = Lyrics::default();
         caption.change_line(Some("First".into()), false);
         caption.transition = 1.0;
-        let old = caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
+        let old = caption.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).unwrap();
         caption.change_line(None, true);
         caption.transition = 1.0;
         painter.texts.clear();
-        let gap = caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
+        let gap = caption.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).unwrap();
         assert_eq!(gap.backdrop.rect, old.backdrop.rect);
         assert_eq!(gap.backdrop.alpha, 1.0);
         assert!(painter.texts.is_empty());
 
         caption.change_line(None, false);
         caption.transition = 0.5;
-        let exit = caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).unwrap();
+        let exit = caption.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).unwrap();
         assert_eq!(exit.backdrop.alpha, 0.5);
         caption.transition = 1.0;
-        assert!(caption.paint(&mut painter, &mut Fixed, &theme, area, None, None).is_none());
+        assert!(caption.paint(&mut painter, &mut Fixed, &theme, area, None, DockEdge::Bottom).is_none());
     }
 
     #[test]
@@ -684,6 +938,142 @@ mod tests {
         assert_eq!(wrap_lyric("星空歌詞", 2.0, chars), ["星空", "歌詞"]);
     }
 
+    fn timed_song() -> Data {
+        let mut data = Data::default();
+        data.apply("media:state", serde_json::json!({
+            "title":"Song", "artist":"Artist", "status":"Playing", "durationMs":20000, "positionMs":0, "positionAt":1000
+        }));
+        data.apply("lyrics", serde_json::json!({
+            "key":lyrics_key("Artist", "Song"),
+            "lines":[[1000,"First line"],[2000,"Next"],[2500,""],[2750,"Again"],[3500,""],[4900,""],[5000,"Last"]]
+        }));
+        data
+    }
+
+    #[test]
+    fn pre_roll_follows_the_media_clock_and_is_ready_at_the_cue() {
+        crate::motion::with_reduced_motion(false, || {
+            let data = timed_song();
+            let mut lyrics = Lyrics::default();
+            let mut acts = Vec::new();
+            let theme = crate::ui::theme::theme("liquid-glass", "");
+            let draw = |lyrics: &mut Lyrics| {
+                let mut p = Painter::new(1.0, (800.0, 320.0));
+                let cap = lyrics.paint(&mut p, &mut Fixed, &theme, [0.0, 120.0, 800.0, HEIGHT], None, DockEdge::Bottom);
+                (cap, p.texts)
+            };
+            assert_eq!(lyrics.step(&data, 1000, 0.016, true, &mut acts), Some(0.36));
+            assert!(draw(&mut lyrics).0.is_none());
+            lyrics.step(&data, 1360, 0.001, true, &mut acts);
+            let start = draw(&mut lyrics).0.unwrap();
+            lyrics.step(&data, 1680, 0.001, true, &mut acts);
+            let (half, words) = draw(&mut lyrics);
+            let half = half.unwrap();
+            assert!(words.is_empty() && lyrics.current.is_none());
+            assert_eq!(half.rise, 0.5);
+            assert_eq!(half.backdrop.alpha, 1.0);
+            assert!(half.backdrop.rect[1] < start.backdrop.rect[1]);
+            assert!(half.backdrop.rect[2] > start.backdrop.rect[2]);
+            lyrics.step(&data, 2000, 0.001, true, &mut acts);
+            let (ready, words) = draw(&mut lyrics);
+            let ready = ready.unwrap();
+            assert_eq!(ready.capture, start.capture);
+            assert_eq!(ready.backdrop.rect, ready.capture);
+            assert_eq!(ready.rise, 1.0);
+            assert_eq!(words[0].text, "First line");
+            assert_eq!(words[0].color, theme.text);
+            assert!(words[0].horizontal_fade.is_none());
+            // A direct line change and a brief blank timestamp never restart the rise.
+            for now in [3000, 3500, 3700, 3750] {
+                lyrics.step(&data, now, 0.1, true, &mut acts);
+                assert_eq!(draw(&mut lyrics).0.unwrap().rise, 1.0);
+            }
+            assert_eq!(lyrics.step(&data, 4500, 0.1, true, &mut acts), Some(0.86));
+            lyrics.step(&data, 5360, 0.1, true, &mut acts);
+            lyrics.step(&data, 5700, 0.1, true, &mut acts);
+            let progress = draw(&mut lyrics).0.unwrap().rise;
+            assert!(progress > 0.5 && progress < 0.6);
+            lyrics.step(&data, 6000, 0.001, true, &mut acts);
+            assert_eq!(draw(&mut lyrics).1[0].text, "Last");
+        });
+    }
+
+    #[test]
+    fn late_lyrics_start_at_the_rim_and_continue_across_the_cue() {
+        crate::motion::with_reduced_motion(false, || {
+            for start in [1930, 2060] {
+                let mut lyrics = Lyrics::default();
+                let data = timed_song();
+                let theme = crate::ui::theme::theme("liquid-glass", "");
+                let mut sample = |now| {
+                    lyrics.step(&data, now, 0.1, true, &mut vec![]);
+                    let mut p = Painter::new(1.0, (800.0, 320.0));
+                    let caption = lyrics.paint(&mut p, &mut Fixed, &theme, [0.0, 120.0, 800.0, HEIGHT], None, DockEdge::Bottom).unwrap();
+                    (caption.rise, caption.moving, p.texts)
+                };
+                let (rise, moving, text) = sample(start);
+                assert!(moving && text.is_empty());
+                assert_eq!(rise, 0.0);
+                assert!(sample(start + 80).0 < 0.2);
+                assert_eq!(sample(start + MIN_RISE_MS / 2).0, 0.5);
+                let (rise, moving, text) = sample(start + MIN_RISE_MS);
+                assert_eq!(rise, 1.0);
+                assert!(!moving);
+                assert_eq!(text[0].text, "First line");
+            }
+        });
+    }
+
+    #[test]
+    fn inline_and_reduced_motion_never_anticipate_the_words() {
+        for (outside, reduced) in [(false, false), (true, true)] {
+            crate::motion::with_reduced_motion(reduced, || {
+                let mut lyrics = Lyrics::default();
+                let data = timed_song();
+                assert_eq!(lyrics.step(&data, 1750, 0.01, outside, &mut vec![]), Some(0.25));
+                assert!(lyrics.preparing.is_none() && lyrics.current.is_none());
+                lyrics.step(&data, 2000, 0.01, outside, &mut vec![]);
+                assert_eq!(lyrics.current.as_deref(), Some("First line"));
+                if reduced { assert_eq!(lyrics.transition, 1.0); }
+            });
+        }
+    }
+
+    #[test]
+    fn a_temporary_neck_releases_on_every_edge() {
+        for edge in [DockEdge::Bottom, DockEdge::Top, DockEdge::Left, DockEdge::Right] {
+            let pill = [320.0, 300.0, 60.0, 60.0];
+            let settings = Settings { position: edge.as_str().into(), clear_mode: false, ..Default::default() };
+            let rest = match edge {
+                DockEdge::Bottom => [290.0, 242.0, 120.0, 32.0],
+                DockEdge::Top => [290.0, 386.0, 120.0, 32.0],
+                DockEdge::Left => [394.0, 314.0, 120.0, 32.0],
+                DockEdge::Right => [186.0, 314.0, 120.0, 32.0],
+            };
+            for rise in [0.0, 0.48, 0.76, 1.0] {
+                let rect = rise_rect(rest, edge, rise);
+                let backdrop = Backdrop { rect, alpha: 1.0, style: BackdropStyle::Dock };
+                let caption = Caption { backdrop, capture: rest, moving: rise < 1.0, rise };
+                let mut dock = glass(pill);
+                let mut popup = Some(glass(rect));
+                apply_glass(&settings, pill, caption, &mut Pulse::default(), &mut dock, &mut popup);
+                if rise == 0.0 {
+                    assert!(rect[0] >= pill[0] && rect[1] >= pill[1]);
+                    assert!(rect[0] + rect[2] <= pill[0] + pill[2] && rect[1] + rect[3] <= pill[1] + pill[3]);
+                }
+                if rise < 1.0 {
+                    assert!(popup.is_none());
+                    let LyricGlass::Dock { join, .. } = dock.hover.lyrics else { panic!("missing connection") };
+                    assert!(join > 0.0 && join <= 1.0);
+                    if rise == 0.76 { assert!(join < 1.0); }
+                } else {
+                    assert_eq!(rect, rest);
+                    assert!(popup.is_some());
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_caption_keeps_time_with_playback_and_discards_other_tracks() {
         let mut data = Data::default();
@@ -691,21 +1081,21 @@ mod tests {
         data.apply("media:state", media("Song"));
         let mut lyrics = Lyrics::default();
         let mut acts = Vec::new();
-        assert_eq!(lyrics.step(&data, 1000, 0.016, &mut acts), None);
+        assert_eq!(lyrics.step(&data, 1000, 0.016, true, &mut acts), None);
         assert!(matches!(acts.as_slice(), [Act::Lyrics(_, song, _, 20_000, source)] if song == "Song" && source == "Spotify"));
 
         data.apply(
             "lyrics",
             serde_json::json!({"key":lyrics_key("Artist", "Song"),"lines":[[0,"First"],[4000,"Next"]]}),
         );
-        assert_eq!(lyrics.step(&data, 3000, 0.016, &mut acts), Some(2.0));
+        assert_eq!(lyrics.step(&data, 3000, 0.016, true, &mut acts), Some(2.0));
         assert_eq!(lyrics.current.as_deref(), Some("First"));
-        assert_eq!(lyrics.step(&data, 5000, 0.016, &mut acts), None);
+        assert_eq!(lyrics.step(&data, 5000, 0.016, true, &mut acts), None);
         assert_eq!(lyrics.current.as_deref(), Some("Next"));
         assert_eq!(acts.len(), 1);
 
         data.apply("media:state", media("Another song"));
-        assert_eq!(lyrics.step(&data, 5100, 0.016, &mut acts), None);
+        assert_eq!(lyrics.step(&data, 5100, 0.016, true, &mut acts), None);
         assert!(lyrics.current.is_none());
         assert_eq!(acts.len(), 2);
     }
