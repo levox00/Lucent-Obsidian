@@ -28,7 +28,7 @@ const TRANSITION: f32 = 0.32;
 const RISE_MS: i64 = 640;
 const MIN_RISE_MS: i64 = 460;
 // Don't close if there is not enough time to finish both movements.
-const SHORT_GAP_MS: i64 = (TRANSITION * 1000.0) as i64 + MIN_RISE_MS;
+const SHORT_GAP_MS: i64 = RISE_MS + MIN_RISE_MS;
 const PAUSE_DELAY_MS: i64 = 500;
 
 /// A separate opacity for playback. Pausing leaves the current line in place before fading it.
@@ -215,6 +215,11 @@ impl Rise {
         Self { started: now, duration: available.clamp(MIN_RISE_MS, RISE_MS), progress: 0.0 }
     }
 
+    fn from_progress(now: i64, progress: f32) -> Self {
+        let started = now - (progress * RISE_MS as f32).round() as i64;
+        Self { started, duration: RISE_MS, progress }
+    }
+
     fn sample(&mut self, now: i64) -> f32 {
         let elapsed = now.saturating_sub(self.started);
         self.progress = (elapsed as f32 / self.duration as f32).clamp(self.progress, 1.0);
@@ -229,6 +234,9 @@ pub struct Lyrics {
     // Only the outside glass anticipates a lyric. The active line and karaoke clock stay exact.
     preparing: Option<usize>,
     rise: Option<Rise>,
+    // Retain the last painted surface across media resets while it returns to the dock.
+    retreat: Option<Rise>,
+    painted_line: String,
     current: Option<String>,
     previous: Option<String>,
     transition: f32,
@@ -255,6 +263,50 @@ impl Lyrics {
 
     /// Fetch once per track and request the next lyric's timestamp even when the rest of the dock is idle.
     pub fn step(&mut self, data: &Data, now: i64, dt: f32, outside: bool, acts: &mut Vec<Act>) -> Option<f32> {
+        // The media state can disappear before the last painted caption does.
+        let painted = self.painted;
+        let line = std::mem::take(&mut self.painted_line);
+        let mut retreat = self.retreat.take();
+        let openness = self.rise.as_ref().map_or(1.0, |r| r.progress);
+        let wake = self.step_track(data, now, dt, outside, acts);
+        if !outside || crate::motion::reduced() {
+            return wake;
+        }
+        self.painted_line = line;
+        let paused_since = match self.pause {
+            PauseFade::Paused { since, .. } if now >= since + PAUSE_DELAY_MS => Some(since + PAUSE_DELAY_MS),
+            _ => None,
+        };
+        let open = self.current.is_some() || self.preparing.is_some() || self.keep_gap;
+        if open && paused_since.is_none() {
+            if let Some(mut exit) = retreat {
+                // Reversing a partial exit retraces just the distance already covered.
+                let amount = exit.sample(now);
+                if amount < 1.0 || self.rise.is_none() {
+                    self.rise = Some(Rise::from_progress(now, 1.0 - amount));
+                }
+            }
+            self.playback_opacity = Some(1.0);
+            return wake;
+        }
+
+        self.rise = None;
+        if let Some(shape) = painted {
+            let exit = retreat.get_or_insert_with(|| Rise::from_progress(paused_since.unwrap_or(now), 1.0 - openness));
+            if exit.sample(now) < 1.0 {
+                self.retreat = retreat;
+                self.painted = Some(shape);
+                self.playback_opacity = Some(1.0);
+                return wake;
+            }
+        }
+        self.painted = None;
+        self.painted_line.clear();
+        self.playback_opacity = Some(0.0);
+        wake
+    }
+
+    fn step_track(&mut self, data: &Data, now: i64, dt: f32, outside: bool, acts: &mut Vec<Act>) -> Option<f32> {
         let media = data.get("media:state");
         let artist = text(media, "artist");
         let title = text(media, "title");
@@ -294,7 +346,7 @@ impl Lyrics {
             // Wake early enough for the complete lift before the first sung word.
             if let Some((i, (at, _))) = lines.iter().enumerate().skip(after).find(|(_, l)| !l.1.trim().is_empty()) {
                 let lead = index.and_then(|j| lines[..j].iter().rposition(|l| !l.1.trim().is_empty()))
-                    .map_or(RISE_MS, |last| (at - lines[last + 1].0 - (TRANSITION * 1000.0) as i64).clamp(1, RISE_MS));
+                    .map_or(RISE_MS, |last| (at - lines[last + 1].0 - RISE_MS).clamp(1, RISE_MS));
                 let remaining = at.saturating_sub(position);
                 if remaining <= lead {
                     self.preparing = Some(i);
@@ -352,11 +404,14 @@ impl Lyrics {
         let [x, y, w, h] = area;
         let max_text = w - 2.0 * PADDING;
         let upcoming = self.preparing.and_then(|i| self.lines.as_ref()?.get(i)).map(|l| l.1.as_str());
-        let visible = upcoming.is_some() || self.current.is_some() || self.keep_gap;
+        let returning = self.retreat.is_some();
+        let visible = returning || upcoming.is_some() || self.current.is_some() || self.keep_gap;
         let t = self.transition;
-        let entering = self.rise.is_some() || upcoming.is_some() || (self.from.is_none() && self.current.is_some());
-        let resuming = matches!(self.pause, PauseFade::Resuming { from, .. } if from <= 0.001) && playback_opacity < 1.0;
-        let rise = self.rise.as_ref().map_or(1.0, |r| r.progress);
+        let flowing = returning || self.rise.is_some() || upcoming.is_some() || (self.from.is_none() && self.current.is_some());
+        let rise = match &self.retreat {
+            Some(exit) => 1.0 - exit.progress,
+            None => self.rise.as_ref().map_or(1.0, |r| r.progress),
+        };
         if !visible && t >= 1.0 {
             self.painted = None;
             return None;
@@ -367,10 +422,20 @@ impl Lyrics {
             let widths = rows.map(|row| measure(row).min(max_text));
             (rows, widths)
         };
-        let current = upcoming.or(self.current.as_deref()).map(&mut layout);
-        let previous = self.previous.as_deref().filter(|_| !entering).map(layout);
-        let target = current
-            .map(|(rows, widths)| {
+        let current = if returning {
+            (!self.painted_line.is_empty()).then(|| layout(self.painted_line.as_str()))
+        } else {
+            let line = upcoming.or(self.current.as_deref());
+            if self.painted_line != line.unwrap_or_default() {
+                line.unwrap_or_default().clone_into(&mut self.painted_line);
+            }
+            line.map(&mut layout)
+        };
+        let previous = self.previous.as_deref().filter(|_| !flowing).map(layout);
+        let target = if returning {
+            self.painted?.size
+        } else {
+            current.map(|(rows, widths)| {
                 let height = if rows[1].is_empty() {
                     LINE_HEIGHT + 13.0
                 } else {
@@ -378,8 +443,9 @@ impl Lyrics {
                 };
                 [widths[0].max(widths[1]) + 2.0 * PADDING, height]
             })
-            .or(self.from.map(|geometry| geometry.size))?;
-        let from = self.from.filter(|_| !entering).unwrap_or(Geometry {
+            .or(self.from.map(|geometry| geometry.size))?
+        };
+        let from = self.from.filter(|_| !flowing).unwrap_or(Geometry {
             size: target,
             opacity: 0.0,
         });
@@ -387,7 +453,7 @@ impl Lyrics {
         let limits = [w, h];
         let size = std::array::from_fn(|i| (from.size[i] + (target[i] - from.size[i]) * ease).min(limits[i]));
         let target_opacity = if visible { 1.0 } else { 0.0 };
-        let opacity = if entering { 1.0 } else { from.opacity + (target_opacity - from.opacity) * ease };
+        let opacity = if flowing { 1.0 } else { from.opacity + (target_opacity - from.opacity) * ease };
         self.painted = Some(Geometry { size, opacity });
         // A side dock's available caption area can be very wide. Keep the new surfaces
         // next to the dock as the line changes, including during a resize.
@@ -403,7 +469,7 @@ impl Lyrics {
         let resting = rect_at(size);
         let rect = rise_rect(resting, edge, rise);
         let area = [rect[0] + (rect[2] - w) * 0.5, rect[1] + (rect[3] - h) * 0.5, w, h];
-        let capture = if entering || resuming {
+        let capture = if flowing {
             resting
         } else if t < 1.0 {
             rect_at(std::array::from_fn(|i| from.size[i].max(target[i])))
@@ -431,8 +497,8 @@ impl Lyrics {
             if let Some((rows, widths)) = current {
                 let start_width = from.size[0].min(w);
                 let width_change = target[0].min(w) - start_width;
-                let (reveal, alpha) = if entering || resuming {
-                    // Hold the words until the surface can contain them. At the cue they are fully legible.
+                let (reveal, alpha) = if flowing {
+                    // The same mask hides the words before the returning glass becomes too narrow.
                     let alpha = smoothstep(0.69, 0.99, rise);
                     (smoothstep(0.52, 0.94, rise), alpha)
                 } else if width_change == 0.0 {
@@ -450,12 +516,12 @@ impl Lyrics {
         Some(Caption {
             backdrop: Backdrop {
                 rect,
-                alpha: if resuming { opacity } else { opacity * playback_opacity },
+                alpha: opacity * playback_opacity,
                 style: BackdropStyle::Dock,
             },
             rise,
             capture,
-            moving: t < 1.0 || self.rise.is_some() || resuming,
+            moving: t < 1.0 || self.rise.is_some() || returning,
         })
     }
 }
@@ -1021,6 +1087,81 @@ mod tests {
                 assert!(!moving);
                 assert_eq!(text[0].text, "First line");
             }
+        });
+    }
+
+    fn outside_frame(lyrics: &mut Lyrics, data: &Data, now: i64) -> Option<Caption> {
+        lyrics.step(data, now, 0.016, true, &mut vec![]);
+        let mut p = Painter::new(1.0, (800.0, 320.0));
+        let theme = crate::ui::theme::theme("liquid-glass", "");
+        let frame = lyrics.paint(&mut p, &mut Fixed, &theme, [0.0, 120.0, 800.0, HEIGHT], None, DockEdge::Bottom);
+        if frame.is_some_and(|c| c.rise < 0.65) {
+            assert!(p.texts.is_empty());
+        }
+        frame
+    }
+
+    #[test]
+    fn closing_retraces_the_opening_even_when_the_media_disappears() {
+        crate::motion::with_reduced_motion(false, || {
+            let mut lyrics = Lyrics::default();
+            let mut data = timed_song();
+            let opening: Vec<_> = (0..=8).map(|i| outside_frame(&mut lyrics, &data, 1360 + i * 80).unwrap()).collect();
+            data.apply("media:state", serde_json::Value::Null);
+            for i in 0..8 {
+                let frame = outside_frame(&mut lyrics, &data, 2100 + i * 80).unwrap();
+                assert_eq!(frame.backdrop.rect, opening[8 - i as usize].backdrop.rect);
+                assert_eq!(frame.capture, opening[8].capture);
+                assert_eq!(frame.backdrop.alpha, 1.0);
+                assert!(frame.moving);
+            }
+            assert!(outside_frame(&mut lyrics, &data, 2740).is_none());
+            assert!(outside_frame(&mut lyrics, &data, 3000).is_none());
+        });
+    }
+
+    #[test]
+    fn pause_holds_then_reverses_in_place_on_resume() {
+        crate::motion::with_reduced_motion(false, || {
+            let mut lyrics = Lyrics::default();
+            let mut data = timed_song();
+            outside_frame(&mut lyrics, &data, 1360);
+            let full = outside_frame(&mut lyrics, &data, 2000).unwrap();
+            let state = |status: &str, at| serde_json::json!({"artist":"Artist","title":"Song","durationMs":20000,
+                "positionAt":at,"positionMs":1100,"status":status});
+            data.apply("media:state", state("Paused", 2100));
+            assert_eq!(outside_frame(&mut lyrics, &data, 2100).unwrap().backdrop.rect, full.backdrop.rect);
+            assert_eq!(outside_frame(&mut lyrics, &data, 2599).unwrap().rise, 1.0);
+            let halfway = outside_frame(&mut lyrics, &data, 2920).unwrap();
+            assert_eq!(halfway.rise, 0.5);
+            data.apply("media:state", state("Playing", 2920));
+            assert_eq!(outside_frame(&mut lyrics, &data, 2920).unwrap().backdrop.rect, halfway.backdrop.rect);
+            assert_eq!(outside_frame(&mut lyrics, &data, 3080).unwrap().rise, 0.75);
+            assert_eq!(outside_frame(&mut lyrics, &data, 3240).unwrap().backdrop.rect, full.backdrop.rect);
+            data.apply("media:state", state("Paused", 3300));
+            outside_frame(&mut lyrics, &data, 3300);
+            assert!(outside_frame(&mut lyrics, &data, 4440).is_none());
+            assert!(outside_frame(&mut lyrics, &data, 4800).is_none());
+            data.apply("media:state", state("Playing", 5000));
+            assert_eq!(outside_frame(&mut lyrics, &data, 5000).unwrap().rise, 0.0);
+            assert_eq!(outside_frame(&mut lyrics, &data, 5640).unwrap().rise, 1.0);
+        });
+    }
+
+    #[test]
+    fn instrumental_break_returns_to_the_rim_before_the_next_pre_roll() {
+        crate::motion::with_reduced_motion(false, || {
+            let mut lyrics = Lyrics::default();
+            let data = timed_song();
+            outside_frame(&mut lyrics, &data, 3750);
+            assert_eq!(outside_frame(&mut lyrics, &data, 4250).unwrap().rise, 1.0);
+            assert_eq!(outside_frame(&mut lyrics, &data, 4500).unwrap().rise, 1.0);
+            assert_eq!(outside_frame(&mut lyrics, &data, 4820).unwrap().rise, 0.5);
+            assert!(outside_frame(&mut lyrics, &data, 5140).is_none());
+            assert_eq!(outside_frame(&mut lyrics, &data, 5360).unwrap().rise, 0.0);
+            assert_eq!(outside_frame(&mut lyrics, &data, 6000).unwrap().rise, 1.0);
+            let short = lyrics::parse_lrc("[00:01.00]First\n[00:02.00]\n[00:03.00]Next");
+            assert!(short_gap(&short, 1));
         });
     }
 
