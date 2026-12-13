@@ -78,6 +78,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "leetcode", name: "LeetCode", desc: "Problems solved and daily streak", category: "Developer", sizes: &["1x1", "2x1"], keywords: "algorithms streak" },
     Def { id: "api-counter", name: "API Counter", desc: "Any JSON endpoint metric", category: "Developer", sizes: &["1x1", "2x1"], keywords: "webhook metric json" },
     Def { id: "quick-toggles", name: "Quick Toggles", desc: "Wi-Fi, Bluetooth, Hotspot and Focus", category: "System", sizes: &["2x1", "3x1"], keywords: "wifi bluetooth hotspot dnd radio" },
+    Def { id: "wifi", name: "Wi-Fi", desc: "The network in use, its signal, and the network list", category: "System", sizes: &["1x1", "2x1"], keywords: "wifi wi-fi wlan réseau network internet signal" },
     Def { id: "cpu", name: "CPU", desc: "Processor load sparkline", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "processor load" },
     Def { id: "ram", name: "Memory", desc: "RAM in use", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "ram memory" },
     Def { id: "mic", name: "Microphone", desc: "Mute switch, live level and which app is listening", category: "System", sizes: &["1x1", "2x1"], keywords: "microphone micro mute sourdine couper call appel" },
@@ -107,6 +108,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "stopwatch", name: "Stopwatch", desc: "Start, pause and reset", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "timer lap" },
     Def { id: "desktops", name: "Virtual Desktops", desc: "Task View desktops: click a dot to switch, wheel to move, add one", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "bureaux virtuels task view workspaces espaces desktop" },
     Def { id: "folder", name: "App Folder", desc: "Group apps in one tile, with your own picture or GIF", category: "Productivity", sizes: &["auto"], keywords: "dossier folder apps group gif image" },
+    Def { id: "links", name: "Lucent links", desc: "The Lucent Discord server and GitHub page, one click away", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "discord github website site lien links lucent support community communauté" },
     Def { id: "shelf", name: "File Shelf", desc: "Drop files on it to keep them at hand, copy them out to paste anywhere", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "étagère drop glisser files fichiers yoink dropover" },
 ];
 
@@ -227,6 +229,11 @@ impl Picker {
         let item = Item { instance: format!("{}-{:x}{:x}", d.id, chrono::Utc::now().timestamp_millis(), self.seq), widget: d.id.into(), span: span_of(span) };
         // The app strip leads the dock (`newInstance` + `[item, ...current]`).
         if d.id == "apps" { self.items.insert(0, item) } else { self.items.push(item) }
+    }
+
+    /// The layout changed outside the picker (on the dock).
+    pub fn set_items(&mut self, items: Vec<Item>) {
+        self.items = items;
     }
 
     fn remove_last(&mut self, id: &str) {
@@ -628,7 +635,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 60);
+        assert_eq!(CATALOG.len(), 62);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -644,7 +651,7 @@ mod tests {
 
     #[test]
     fn every_widget_and_category_is_translated() {
-        let langs = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa"].map(|c| Lang::parse(c));
+        let langs = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl"].map(|c| Lang::parse(c));
         for l in langs {
             for d in CATALOG.iter().filter(|d| d.id != "folder") {
                 for k in [format!("widget.{}.name", d.id), format!("widget.{}.desc", d.id), format!("category.{}", d.category)] {
@@ -661,7 +668,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 60);
+        assert_eq!(search("", None, Lang::En, &none).len(), 62);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

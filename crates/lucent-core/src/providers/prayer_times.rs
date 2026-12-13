@@ -57,11 +57,55 @@ pub struct Mosque {
 pub fn config_key(cfg: &PrayerConfig) -> Option<String> {
     match cfg.source.as_str() {
         "mawaqit" if !cfg.mosque_slug.is_empty() => Some(format!("mawaqit:{}", cfg.mosque_slug)),
+        "city" if jakim_zone(cfg).is_some() => jakim_zone(cfg).map(|z| format!("jakim:{z}")),
         "city" if cfg.latitude != 0.0 || cfg.longitude != 0.0 => {
             Some(format!("city:{:.4},{:.4}:{}", cfg.latitude, cfg.longitude, cfg.method))
         }
         _ => None,
     }
+}
+
+/// The JAKIM zone to read from e-Solat: method 17 with a zone code like « SGR01 ».
+pub fn jakim_zone(cfg: &PrayerConfig) -> Option<&str> {
+    let z = cfg.jakim_zone.as_str();
+    let ok = z.len() == 5 && z[..3].bytes().all(|b| b.is_ascii_uppercase()) && z[3..].bytes().all(|b| b.is_ascii_digit());
+    (cfg.method == 17 && ok).then_some(z)
+}
+
+/// e-Solat `takwimsolat` -> "YYYY-MM-DD" days. Dates read « 12-Dis-2026 »: Malay month names (English ones too).
+pub fn esolat_days(v: &Value) -> BTreeMap<String, DayTimes> {
+    const MONTHS: [[&str; 2]; 12] = [
+        ["jan", "jan"], ["feb", "feb"], ["mac", "mar"], ["apr", "apr"], ["mei", "may"], ["jun", "jun"],
+        ["jul", "jul"], ["ogo", "aug"], ["sep", "sep"], ["okt", "oct"], ["nov", "nov"], ["dis", "dec"],
+    ];
+    let date = |s: &str| {
+        let mut p = s.split('-');
+        let (d, m, y) = (p.next()?.parse().ok()?, p.next()?.to_ascii_lowercase(), p.next()?.parse().ok()?);
+        let m = MONTHS.iter().position(|names| names.contains(&m.as_str()))? as u32 + 1;
+        NaiveDate::from_ymd_opt(y, m, d)
+    };
+    let mut days = BTreeMap::new();
+    for entry in v["prayerTime"].as_array().into_iter().flatten() {
+        let Some(d) = entry["date"].as_str().and_then(date) else { continue };
+        let times: Vec<String> = ["fajr", "syuruk", "dhuhr", "asr", "maghrib", "isha"].iter().map(|k| clean_time(entry[k].as_str().unwrap_or(""))).collect();
+        if times.iter().all(|t| !t.is_empty()) {
+            days.insert(d.format("%Y-%m-%d").to_string(), DayTimes { times, iqama: None });
+        }
+    }
+    days
+}
+
+// shortcut: the year's timetable only, so on 31 December tomorrow is missing until the new year's is out; fetch the
+// next year too if that last evening matters.
+async fn fetch_jakim(client: &Client, zone: &str) -> Result<BTreeMap<String, DayTimes>, String> {
+    let url = format!("https://www.e-solat.gov.my/index.php?r=esolatApi/takwimsolat&period=year&zone={zone}");
+    let resp = client.get(url).send().await.map_err(|e| format!("network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("e-Solat HTTP {}", resp.status().as_u16()));
+    }
+    let v: Value = resp.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
+    let days = esolat_days(&v);
+    if days.is_empty() { Err(format!("e-Solat has no timetable for {zone}")) } else { Ok(days) }
 }
 
 /// `https://mawaqit.net/fr/grande-mosquee-de-paris` (or the bare slug) -> `grande-mosquee-de-paris`.
@@ -202,6 +246,10 @@ pub async fn load(client: &Client, db: &Db, cfg: &PrayerConfig) -> Result<Option
     }
     let fetched = match cfg.source.as_str() {
         "mawaqit" => fetch_mawaqit(client, &cfg.mosque_slug).await,
+        _ if jakim_zone(cfg).is_some() => {
+            let zone = jakim_zone(cfg).unwrap_or_default();
+            fetch_jakim(client, zone).await.map(|days| (format!("JAKIM {zone}"), days))
+        }
         _ => fetch_aladhan(client, cfg).await.map(|days| (cfg.city.clone(), days)),
     };
     match fetched {
@@ -290,6 +338,26 @@ pub async fn mawaqit_today(client: &Client, slug: &str) -> Result<Value, String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn esolat_year_reads_malay_dates_and_needs_a_zone() {
+        let v = serde_json::json!({ "prayerTime": [
+            { "date": "12-Dis-2026", "fajr": "05:57:00", "syuruk": "07:07:00", "dhuhr": "13:10:00", "asr": "16:32:00", "maghrib": "19:07:00", "isha": "20:21:00" },
+            { "date": "01-Ogo-2026", "fajr": "05:50:00", "syuruk": "07:10:00", "dhuhr": "13:20:00", "asr": "16:45:00", "maghrib": "19:25:00", "isha": "20:38:00" },
+            { "date": "bad", "fajr": "05:50:00" }
+        ]});
+        let days = super::esolat_days(&v);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days["2026-12-12"].times, ["05:57", "07:07", "13:10", "16:32", "19:07", "20:21"]);
+        assert!(days.contains_key("2026-08-01"));
+        let mut cfg = crate::storage::settings::PrayerConfig { method: 17, jakim_zone: "SGR01".into(), ..Default::default() };
+        assert_eq!(super::config_key(&cfg).as_deref(), Some("jakim:SGR01"));
+        cfg.method = 3;
+        assert_eq!(super::jakim_zone(&cfg), None, "another method keeps Aladhan");
+        cfg.method = 17;
+        cfg.jakim_zone = "sgr1".into();
+        assert_eq!(super::jakim_zone(&cfg), None);
+    }
+
     use super::*;
 
     #[test]

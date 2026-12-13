@@ -14,7 +14,7 @@ use crate::ui::theme::{ink_on, with_alpha};
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     match id {
-        "clock" => Some(Box::new(Clock { timer: None, month: None })),
+        "clock" => Some(Box::new(Clock { timer: None, month: None, selected: None })),
         "world-clocks" => Some(Box::new(WorldClocks)),
         _ => None,
     }
@@ -88,6 +88,8 @@ struct Clock {
     timer: Option<Timer>,
     /// First day of the month the flyout's calendar shows (None = this month).
     month: Option<chrono::NaiveDate>,
+    /// The day clicked in that calendar: its date and first events show under it.
+    selected: Option<chrono::NaiveDate>,
 }
 
 impl Clock {
@@ -119,7 +121,8 @@ impl DockWidget for Clock {
         let big = if one { cx.size.font } else { cx.size.font + 4.0 };
         let small = cx.size.small;
         let time = format::time(cx.lang, &cx.settings.time_format, &cx.now);
-        let date = if one { format::numeric_date(cx.lang, cx.now.date_naive()) } else { format::medium_date(cx.lang, cx.now.date_naive()) };
+        let today = cx.now.date_naive();
+        let date = format::ordered_date(&cx.settings.date_format, today).unwrap_or_else(|| if one { format::numeric_date(cx.lang, today) } else { format::medium_date(cx.lang, today) });
         let gap = 1.0;
         let top = cy - (big * 1.2 + small * 1.2 + gap) / 2.0;
         ui.label_ltr(&time, big, 600, r[0] + 4.0, r[2] - 8.0, top + big * 0.6, Align::Center, cx.theme.text);
@@ -186,13 +189,41 @@ impl DockWidget for Clock {
                 let x = ui.at(r, col * cw, cw);
                 let c = (x + cw / 2.0, y + row * 34.0 + 15.0);
                 let in_month = day.month() == month.month();
+                let cell = [c.0 - 14.0, c.1 - 14.0, 28.0, 28.0];
                 if *day == today {
-                    ui.quad(Quad::new(c.0 - 14.0, c.1 - 14.0, 28.0, 28.0, accent).radius(14.0));
+                    ui.quad(Quad::new(cell[0], cell[1], 28.0, 28.0, accent).radius(14.0));
+                } else if ui.hovered(cell) {
+                    ui.quad(Quad::new(cell[0], cell[1], 28.0, 28.0, cx.theme.card_hover).radius(14.0));
+                }
+                if self.selected == Some(*day) {
+                    ui.quad(Quad::new(cell[0], cell[1], 28.0, 28.0, [0.0; 4]).radius(14.0).border(1.5, if *day == today { [1.0; 4] } else { accent }));
                 }
                 let ink = if *day == today { ink_on(accent) } else if in_month { text_c } else { faint };
                 ui.label_ltr(&day.day().to_string(), 12.0, if *day == today { 700 } else { 400 }, x, cw, c.1, Align::Center, ink);
+                if ui.clicked(cell) {
+                    self.selected = (self.selected != Some(*day)).then_some(*day);
+                }
             }
             y += (days.len() / 7) as f32 * 34.0 + 8.0;
+            // The clicked day: its date, then its first events from the Calendar feed (or that nothing is planned).
+            if let Some(day) = self.selected {
+                let v = super::provider::view(cx, "calendar");
+                let all = v.data.map(super::calendar::events).unwrap_or_default();
+                let refs: Vec<&super::calendar::Event> = all.iter().collect();
+                let on = super::calendar::events_on(&refs, day);
+                ui.label(&capitalize(&format::full_date(cx.lang, day)), 12.0, 600, r[0], r[2], y + 8.0, Align::Start, text_c);
+                y += 20.0;
+                if on.is_empty() {
+                    ui.label(cx.t("calendar.dayEmpty"), cx.size.small, 400, r[0], r[2], y + 8.0, Align::Start, muted);
+                    y += 18.0;
+                }
+                for e in on.iter().take(3) {
+                    let when = if e.all_day { cx.t("calendar.allDay").to_string() } else { format::time(cx.lang, &cx.settings.time_format, &e.start) };
+                    ui.label(&format!("{when}  {}", e.title), cx.size.small, 400, r[0], r[2], y + 8.0, Align::Start, muted);
+                    y += 18.0;
+                }
+                y += 6.0;
+            }
             ui.quad(Quad::new(r[0], y, r[2], 1.0, track));
             y += 12.0;
         }

@@ -188,7 +188,9 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     let spikes = musicCrest(x);
     let env = 0.15 + 0.85 * exp(-pow(abs(x) / (0.38 * hp.x), 2.0));
     let ends = smoothstep(hp.x, hp.x - 1.5 * hp.y, abs(x));
-    return amp * dpr * 30.0 * spikes * env * ends;
+    // Levels off at 18 px: the window has 23 px of room above the glass, and a louder song was cut flat at its top.
+    let raw = amp * 30.0 * spikes * env * ends;
+    return dpr * 18.0 * tanh(clamp(raw / 18.0, 0.0, 8.0));
 }
 
 // Keep both the cursor and strong beats away from visible text. Release the

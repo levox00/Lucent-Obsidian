@@ -195,9 +195,11 @@ fn clear_foreign_blur(hwnd: HWND) {
             let mut accent = [0u32; 4];
             let _ = set(hwnd, &mut Attribute { id: WCA_ACCENT_POLICY, data: accent.as_mut_ptr().cast(), size: std::mem::size_of_val(&accent) });
         }
-        // Refused before Windows 11 22H2, which has no such backdrop.
-        let none = DWMSBT_NONE;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const none).cast(), std::mem::size_of_val(&none) as u32);
+        // Refused before Windows 11 22H2 (build 22621), which has no such backdrop.
+        if lucent_core::win32::os::version().build >= 22621 {
+            let none = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const none).cast(), std::mem::size_of_val(&none) as u32);
+        }
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
         let _ = DwmEnableBlurBehindWindow(hwnd, &DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE, ..Default::default() });
     }
@@ -266,6 +268,13 @@ pub fn place(hwnd: HWND, r: RECT) {
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
         }
     }
+}
+
+/// Where the window really is (physical px): Windows moves top-level windows by itself on a resolution change.
+pub fn actual_rect(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+    let mut r = RECT::default();
+    (!unsafe { IsIconic(hwnd) }.as_bool() && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()).then_some(r)
 }
 
 /// (work area = the monitor minus the taskbar and appbars, the whole monitor), physical px.
@@ -337,7 +346,7 @@ pub fn is_click_through(hwnd: HWND) -> bool {
 pub fn set_focusable(hwnd: HWND, on: bool) {
     set_activation_style(hwnd, on);
     if on {
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        take_foreground(hwnd);
     }
 }
 
@@ -367,6 +376,29 @@ fn set_activation_style(hwnd: HWND, on: bool) {
         let wanted = if on { ex & !bit } else { ex | bit };
         if ex != wanted {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
+/// Windows refuses SetForegroundWindow when no click of ours came first (Start opened with the Windows key):
+/// the keys then go to the previous window, which beeps at each one. Sharing that window's input state for the
+/// call lets it through.
+pub fn take_foreground(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
+        let attached = them != 0 && them != me && AttachThreadInput(me, them, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(me, them, false);
         }
     }
 }

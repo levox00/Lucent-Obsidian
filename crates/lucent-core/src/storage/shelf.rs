@@ -132,14 +132,17 @@ pub fn remove(db: &Db, path: Option<&str>) -> Result<Vec<ShelfItem>, String> {
     save(db, &all)
 }
 
-/// Folder -> Explorer; programs / scripts -> revealed, never run; other files -> default app. Only a path on the
-/// shelf is opened. Blocking (shell).
+/// Folder -> Explorer; a program or a shortcut the user put there -> started (its open window comes forward); scripts
+/// and installers -> revealed, never run; other files -> default app. Only a path on the shelf is opened. Blocking.
 pub fn open(db: &Db, path: &str) -> Result<(), String> {
     if !paths(db).iter().any(|x| x.eq_ignore_ascii_case(path)) {
         return Err("this file is no longer on the shelf".into());
     }
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     if std::path::Path::new(path).is_dir() {
         apps_enum::shell_open("explorer.exe", Some(&format!("\"{path}\"")))
+    } else if ext == "exe" || ext == "lnk" {
+        apps_enum::launch(path)
     } else if recent::runs_code(path) {
         apps_enum::shell_open("explorer.exe", Some(&format!("/select,\"{path}\"")))
     } else {

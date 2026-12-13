@@ -21,16 +21,18 @@ pub fn locale(lang: Lang) -> &'static str {
         Lang::Pt => "pt-BR",
         Lang::It => "it-IT",
         Lang::Ru => "ru-RU",
+        Lang::Uk => "uk-UA",
         Lang::Ko => "ko-KR",
         Lang::Zh => "zh-CN",
         Lang::Nl => "nl-NL",
         Lang::Fa => "fa-IR",
+        Lang::Pl => "pl-PL",
     }
 }
 
 /// Languages that write `3,5` rather than `3.5`.
 fn comma(lang: Lang) -> bool {
-    matches!(lang, Lang::Fr | Lang::Es | Lang::De | Lang::Tr | Lang::Pt | Lang::It | Lang::Ru | Lang::Nl)
+    matches!(lang, Lang::Fr | Lang::Es | Lang::De | Lang::Tr | Lang::Pt | Lang::It | Lang::Ru | Lang::Uk | Lang::Nl | Lang::Pl)
 }
 
 /// `v` with exactly `digits` decimals, locale separator.
@@ -91,7 +93,7 @@ pub fn int(lang: Lang, v: f64) -> String {
     let digits = n.unsigned_abs().to_string();
     let sep = match lang {
         Lang::Fr => "\u{202F}",
-        Lang::Ru => "\u{00A0}",
+        Lang::Ru | Lang::Uk | Lang::Pl => "\u{00A0}",
         Lang::De | Lang::Es | Lang::It | Lang::Pt | Lang::Nl | Lang::Tr => ".",
         _ => ",",
     };
@@ -333,6 +335,16 @@ fn windows_date(lang: Lang, d: NaiveDate, flags: ENUM_DATE_FORMATS_FLAGS) -> Str
     if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { d.format("%Y-%m-%d").to_string() }
 }
 
+/// The date in the order picked in Settings (`date_format`); None = the language's own (`auto`).
+pub fn ordered_date(order: &str, d: NaiveDate) -> Option<String> {
+    Some(match order {
+        "dmy" => d.format("%d/%m/%Y").to_string(),
+        "mdy" => d.format("%m/%d/%Y").to_string(),
+        "ymd" => d.format("%Y-%m-%d").to_string(),
+        _ => return None,
+    })
+}
+
 /// `formatNumericDate`: the locale's short date ("05/12/2026", "12/5/2026").
 pub fn numeric_date(lang: Lang, d: NaiveDate) -> String {
     windows_date(lang, d, DATE_SHORTDATE)
@@ -388,7 +400,7 @@ fn ordered(lang: Lang, d: NaiveDate, wd: String, mo: String) -> String {
         Lang::De => format!("{wd}, {day}. {mo}"),
         Lang::Es => format!("{wd}, {day} de {mo}"),
         Lang::Pt => format!("{wd}, {day} de {mo}"),
-        Lang::Ru => format!("{wd}, {day} {mo}"),
+        Lang::Ru | Lang::Uk => format!("{wd}, {day} {mo}"),
         Lang::Tr => format!("{day} {mo} {wd}"),
         Lang::Ja | Lang::Zh => format!("{m}月{day}日{wd}"),
         Lang::Ko => format!("{m}월 {day}일 {wd}"),
@@ -399,6 +411,15 @@ fn ordered(lang: Lang, d: NaiveDate, wd: String, mo: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_date_follows_the_chosen_order() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        assert_eq!(super::ordered_date("dmy", d).as_deref(), Some("03/12/2026"));
+        assert_eq!(super::ordered_date("mdy", d).as_deref(), Some("12/03/2026"));
+        assert_eq!(super::ordered_date("ymd", d).as_deref(), Some("2026-12-03"));
+        assert_eq!(super::ordered_date("auto", d), None);
+    }
+
     use super::*;
 
     #[test]

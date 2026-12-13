@@ -250,8 +250,25 @@ fn pins(cx: &Cx) -> Vec<App> {
         .collect()
 }
 
+/// Tile colours offered for a Start pin (#41), in the order of the swatch row.
+const PIN_COLORS: [&str; 8] = ["#4f7cff", "#2bb39a", "#3fae5a", "#e0a030", "#e5673b", "#e04d6a", "#9a63e0", "#7d8590"];
+
+/// A Start pin's saved tile colour (`color` in its pin entry), as `#rrggbb`.
+fn pin_color(cx: &Cx, target: &str) -> Option<String> {
+    let l = cx.data.get("dock:pins");
+    let pin = l.as_array()?.iter().find(|p| text(p, "path").eq_ignore_ascii_case(target))?;
+    let c = text(pin, "color");
+    crate::ui::theme::hex(c).map(|_| c.to_string())
+}
+
 fn is_pinned(cx: &Cx, target: &str) -> bool {
     cx.data.get("dock:pins").as_array().is_some_and(|l| l.iter().any(|p| text(p, "path").eq_ignore_ascii_case(target)))
+}
+
+/// True for a target Explorer can show (`X:\…` or `\\?\…` paths), false for `shell:AppsFolder\…` ids and links.
+fn has_location(target: &str) -> bool {
+    let b = target.as_bytes();
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 fn hit(h: &Value) -> App {
@@ -579,44 +596,109 @@ impl StartMenu {
             return 28.0;
         }
         if let Some(app) = self.pin_bar.clone() {
+            // The grid shows Lucent's Start pins (or the dock pins until the user picks any): `is_pinned` reads it.
             let pinned = is_pinned(cx, &app.target);
-            let label = i18n::dock(cx.lang, if pinned { Dock::Unpin } else { Dock::Pin });
-            let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
-            let (b, go) = ui.pill_button(end, cy, label, 12.0, !cx.rtl);
-            // « Désinstaller », then « Oui, désinstaller X » on a second click.
-            let un_label = if self.uninstall_armed {
-                i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)])
-            } else {
-                i18n::ui(cx.lang, "apps.uninstall").to_string()
-            };
-            let next = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
-            // « Jeux » is part of Lucent: nothing to uninstall.
-            let own = app.target == super::act::GAMES_APP;
-            let (ub, un) = if own { ([next, cy, 0.0, 0.0], false) } else { ui.pill_button(next, cy, &un_label, 12.0, !cx.rtl) };
-            if !own {
-                ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 })));
-            }
-            if un {
-                if self.uninstall_armed {
-                    ui.act(Act::Uninstall(app.target.clone(), app.name.clone()));
-                    self.pin_bar = None;
-                    self.uninstall_armed = false;
-                    ui.close_flyout = true;
-                    return 28.0;
-                }
-                self.uninstall_armed = true;
-            }
-            let name_w = r[2] - b[2] - ub[2] - 48.0;
+            let games = app.target == super::act::GAMES_APP;
+            // First line: the app's name and ✕. The actions flow below it from the reading start and wrap, so no
+            // language or app name pushes them off the menu.
+            let name_w = r[2] - 32.0;
             ui.label(&app.name, 13.0, 600, ui.at(r, 0.0, name_w), name_w, cy, Align::Start, text_c);
             if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
                 self.pin_bar = None;
                 self.uninstall_armed = false;
+                return 28.0;
             }
-            if go {
-                ui.act(if pinned { Act::Unpin(app.target.clone()) } else { Act::Pin(app.target.clone(), app.name.clone()) });
-                self.pin_bar = None;
+            #[derive(PartialEq)]
+            enum A { Start, Dock, Admin, Location, Uninstall }
+            let mut acts: Vec<(A, String)> = vec![(A::Start, i18n::ui(cx.lang, if pinned { "menu.unpinStart" } else { "menu.pinStart" }).to_string())];
+            if !games {
+                acts.push((A::Dock, i18n::dock(cx.lang, Dock::Pin).to_string()));
+                acts.push((A::Admin, i18n::ui(cx.lang, "menu.runAsAdmin").to_string()));
             }
-            return 28.0;
+            // « Ouvrir l'emplacement du fichier »: a shortcut, exe, file or folder on disk (not a Store app id).
+            if has_location(&app.target) {
+                acts.push((A::Location, i18n::ui(cx.lang, "apps.openLocation").to_string()));
+            }
+            // « Jeux » is part of Lucent: nothing to uninstall. « Désinstaller », then « Oui, désinstaller X ».
+            if !games {
+                let label = if self.uninstall_armed { i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)]) } else { i18n::ui(cx.lang, "apps.uninstall").to_string() };
+                acts.push((A::Uninstall, label));
+            }
+            let (gap, row_h) = (6.0, 26.0);
+            let (mut x, mut ly) = (0.0_f32, cy + row_h);
+            let mut hit = None;
+            for (a, label) in &acts {
+                let w = ui.measure(label, 12.0, 600) + 16.0;
+                if x > 0.0 && x + w > r[2] {
+                    (x, ly) = (0.0, ly + row_h);
+                }
+                let (pb, go) = ui.pill_button(ui.at(r, x, w.min(r[2])), ly, label, 12.0, false);
+                if *a == A::Uninstall {
+                    ui.quad(lucent_render::Quad::new(pb[0], pb[1], pb[2], pb[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 })));
+                }
+                if go {
+                    hit = Some(a);
+                }
+                x += w + gap;
+            }
+            match hit {
+                Some(A::Start) => {
+                    ui.act(if pinned { Act::UnpinStart(app.target.clone()) } else { Act::PinStart(app.target.clone(), app.name.clone()) });
+                    self.pin_bar = None;
+                }
+                Some(A::Dock) => {
+                    ui.act(Act::Pin(app.target.clone(), app.name.clone()));
+                    self.pin_bar = None;
+                }
+                Some(A::Admin) => {
+                    ui.act(Act::RunAsAdmin(app.target.clone()));
+                    self.pin_bar = None;
+                    ui.close_flyout = true;
+                }
+                Some(A::Location) => {
+                    ui.act(Act::OpenPath(app.target.clone()));
+                    self.pin_bar = None;
+                    ui.close_flyout = true;
+                }
+                Some(A::Uninstall) if self.uninstall_armed => {
+                    ui.act(Act::Uninstall(app.target.clone(), app.name.clone()));
+                    self.pin_bar = None;
+                    self.uninstall_armed = false;
+                    ui.close_flyout = true;
+                }
+                Some(A::Uninstall) => self.uninstall_armed = true,
+                None => {}
+            }
+            if self.pin_bar.is_none() {
+                return 28.0;
+            }
+            let used = ly - cy + 14.0;
+            // Pinned: a second row of tile colours, then « none ».
+            if pinned {
+                let current = pin_color(cx, &app.target);
+                let sy = cy + used + 12.0;
+                for k in 0..=PIN_COLORS.len() {
+                    let x = ui.at(r, k as f32 * 26.0, 20.0);
+                    let sw = [x, sy - 10.0, 20.0, 20.0];
+                    let chosen = PIN_COLORS.get(k).map(|c| c.to_string());
+                    let on = current == chosen;
+                    let hover = ui.hovered(sw);
+                    match chosen.as_deref().and_then(crate::ui::theme::hex) {
+                        Some(c) => ui.quad(lucent_render::Quad::new(sw[0], sw[1], 20.0, 20.0, c).radius(10.0)),
+                        None => {
+                            ui.quad(lucent_render::Quad::new(sw[0], sw[1], 20.0, 20.0, [0.0; 4]).radius(10.0).border(1.0, muted));
+                            ui.glyph(glyph::CLOSE, 8.0, sw[0] + 10.0, sy, muted);
+                        }
+                    }
+                    if on || hover {
+                        ui.quad(lucent_render::Quad::new(sw[0] - 3.0, sw[1] - 3.0, 26.0, 26.0, [0.0; 4]).radius(13.0).border(if on { 2.0 } else { 1.0 }, text_c));
+                    }
+                    if !on && ui.clicked(sw) {
+                        ui.act(Act::StartPinColor(app.target.clone(), chosen.unwrap_or_default()));
+                    }
+                }
+            }
+            return if pinned { used + 40.0 } else { used + 14.0 };
         }
         let title = if self.all_apps && !searching {
             tr(cx.lang, Text::AllApps)
@@ -677,6 +759,10 @@ impl StartMenu {
                 }
                 if is_source(&self.drag, app) {
                     ui.alpha *= 0.3;
+                }
+                // A coloured pin sits on its own tile (#41), the concentric radius of the cell.
+                if let Some(c) = pin_color(cx, &app.target).as_deref().and_then(crate::ui::theme::hex) {
+                    ui.quad(lucent_render::Quad::new(b[0] + 4.0, b[1] + 4.0, b[2] - 8.0, b[3] - 8.0, with_alpha(c, 0.55)).radius(12.0));
                 }
                 // Pressed: the icon sinks a little.
                 let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
@@ -1130,8 +1216,10 @@ impl StartMenu {
         let p = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
         let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
         if ui.icon_button(p, glyph::POWER, 15.0, cx.theme.text, lit) {
-            self.power_open = !self.power_open;
+            // The dock's glass menu at the button, over the card: Lock · Sleep · Restart · Shut down.
+            self.power_open = false;
             self.armed = None;
+            ui.act(Act::PowerMenu);
         }
         let s = [ui.at(r, r[2] - 2.0 * QUICK - 4.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
         if ui.icon_button(s, '', 15.0, cx.theme.text, None) {
@@ -1459,5 +1547,17 @@ mod tests {
         assert_eq!(ordered(vec![a("a"), a("b"), a("c")], &order, &[]), [a("c"), a("a"), a("b")]);
         let old = vec!["app:x".to_string(), "app:a".to_string()];
         assert_eq!(new_order(&["app:a".into(), "app:b".into()], &old), ["app:a", "app:b", "app:x"]);
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    #[test]
+    fn only_disk_paths_have_a_file_location() {
+        assert!(super::has_location(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Steam.lnk"));
+        assert!(super::has_location("D:/Games"));
+        assert!(!super::has_location(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(!super::has_location("https://example.com"));
+        assert!(!super::has_location("C:"));
     }
 }

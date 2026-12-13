@@ -25,6 +25,21 @@ const ROOT: u16 = 0x0000;
 const NAME_TYPE: u16 = 0x0005;
 const BATTERY_STATUS: u16 = 0x1000;
 const UNIFIED_BATTERY: u16 = 0x1004;
+/// Battery voltage only: Logitech's wireless headsets (G733, G533, G935, PRO X Wireless).
+const ADC_MEASUREMENT: u16 = 0x1F20;
+
+/// A one-cell Li-ion headset battery: millivolts -> % (the discharge curve HeadsetControl and G HUB approximate).
+pub fn percent_from_mv(mv: u16) -> u8 {
+    const CURVE: [(u16, u8); 8] = [(3400, 0), (3600, 10), (3700, 30), (3800, 55), (3900, 75), (4000, 88), (4100, 97), (4200, 100)];
+    let mv = mv.clamp(CURVE[0].0, CURVE[CURVE.len() - 1].0);
+    for w in CURVE.windows(2) {
+        let ((v0, p0), (v1, p1)) = (w[0], w[1]);
+        if mv <= v1 {
+            return (p0 as f32 + (mv - v0) as f32 / (v1 - v0) as f32 * (p1 - p0) as f32).round() as u8;
+        }
+    }
+    100
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -138,10 +153,18 @@ impl Dev {
             let p = self.call(idx, f, 1, &[])?;
             // state of charge, level flags, charging status (1 charging, 2 slow, 3 full).
             (p[0], matches!(p[2], 1 | 2))
-        } else {
-            let f = self.feature(idx, BATTERY_STATUS)?;
+        } else if let Some(f) = self.feature(idx, BATTERY_STATUS) {
             let p = self.call(idx, f, 0, &[])?;
             (p[0], matches!(p[2], 1..=3))
+        } else {
+            let f = self.feature(idx, ADC_MEASUREMENT)?;
+            let p = self.call(idx, f, 0, &[])?;
+            // Voltage (mV, big endian), then the charge state (3 = charging). 0 mV: the headset is off.
+            let mv = u16::from_be_bytes([p[0], p[1]]);
+            if mv == 0 {
+                return None;
+            }
+            (percent_from_mv(mv), p[2] == 3)
         };
         let nt = self.feature(idx, NAME_TYPE);
         let name = nt.and_then(|f| self.name(idx, f)).unwrap_or_else(|| "Logitech".into());
@@ -223,6 +246,14 @@ pub fn batteries() -> Vec<HidBattery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headset_voltage_reads_as_a_charge() {
+        assert_eq!(percent_from_mv(3000), 0);
+        assert_eq!(percent_from_mv(3800), 55);
+        assert_eq!(percent_from_mv(3850), 65);
+        assert_eq!(percent_from_mv(4300), 100);
+    }
 
     #[test]
     fn device_types_map_to_icons() {

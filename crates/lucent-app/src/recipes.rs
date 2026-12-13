@@ -99,6 +99,8 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
             "lyricsStyle" => LYRICS_STYLES.contains(&text),
             "appsScope" => matches!(text, "all" | "monitor"),
             "windowOverlap" => matches!(text, "float" | "reserve"),
+            "dateFormat" => matches!(text, "auto" | "dmy" | "mdy" | "ymd"),
+            "minimizedOpacity" => range(0.2, 1.0),
             "timeFormat" => matches!(text, "auto" | "12h" | "24h"),
             "startButtonFit" => matches!(text, "cover" | "contain"),
             "glassFrostLevel" => range(0.0, 1.0),
@@ -127,6 +129,8 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
             | "barOutline"
             | "soundWave"
             | "appPreviewControls"
+            | "hideOnMaximized"
+            | "dimMinimized"
             | "hideOnFullscreen"
             | "fullscreenDwellReveal"
             | "keepOtherScreens"
@@ -376,7 +380,7 @@ mod tests {
         // Profiles carry machine configuration and app data separately.
         let local = [
             "monitor", "monitorPinned", "taskbarMode", "dockAllMonitors", "glassAllMonitors", "desktopFolderGrid",
-            "desktopFolderSpacing", "desktopFolderSize",
+            "desktopFolderSpacing", "desktopFolderSize", "lockBarSize", "gpuPreference",
             "macosWindowAnimation", "windowAnimationStyle", "hasCompletedSetup",
             "simulation", "doNotDisturb", "launchAtLogin", "settingsAlwaysOnTop", "ecoMode", "language",
             "gameMode", "appIcons", "captureVisible", "disabledModules", "appOrder", "winKeySearch",

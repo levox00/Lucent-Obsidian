@@ -81,6 +81,17 @@ impl Caret {
             KeyIn::End => self.go(n, false),
             KeyIn::SelHome => self.go(0, true),
             KeyIn::SelEnd => self.go(n, true),
+            KeyIn::WordLeft | KeyIn::WordRight | KeyIn::SelWordLeft | KeyIn::SelWordRight => {
+                let to_back = matches!(k, KeyIn::WordLeft | KeyIn::SelWordLeft) != rtl;
+                let to = if to_back { word_back(text, self.at) } else { word_forward(text, self.at) };
+                self.go(to, matches!(k, KeyIn::SelWordLeft | KeyIn::SelWordRight));
+            }
+            KeyIn::DeleteWordBack | KeyIn::DeleteWordForward => {
+                if self.selection().is_none() {
+                    self.anchor = Some(if *k == KeyIn::DeleteWordBack { word_back(text, self.at) } else { word_forward(text, self.at) });
+                }
+                self.replace(text, "");
+            }
             KeyIn::SelectAll => {
                 self.anchor = Some(0);
                 self.at = n;
@@ -105,6 +116,18 @@ impl Caret {
         self.at = i;
     }
 
+    /// Types `with` at the caret (over the selection), newlines kept: the multi-line Quick Notes editor.
+    pub(crate) fn insert(&mut self, text: &mut String, with: &str) {
+        self.sync(text);
+        self.replace(text, with);
+    }
+
+    /// Moves the caret to char `to` (`select`: the selection follows).
+    pub(crate) fn move_to(&mut self, text: &str, to: usize, select: bool) {
+        self.sync(text);
+        self.go(to.min(self.len), select);
+    }
+
     fn go(&mut self, to: usize, select: bool) {
         if select {
             self.anchor.get_or_insert(self.at);
@@ -120,6 +143,60 @@ impl Caret {
         self.at = a + with.chars().count();
         self.anchor = None;
         self.len = text.chars().count();
+    }
+}
+
+/// Start of the word before char `at` (spaces before it skipped), as Ctrl+Left / Ctrl+Backspace go.
+fn word_back(text: &str, at: usize) -> usize {
+    let c: Vec<char> = text.chars().collect();
+    let mut i = at.min(c.len());
+    while i > 0 && !c[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    while i > 0 && c[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    i
+}
+
+/// End of the word after char `at` (spaces after it skipped), as Ctrl+Right / Ctrl+Delete go.
+fn word_forward(text: &str, at: usize) -> usize {
+    let c: Vec<char> = text.chars().collect();
+    let mut i = at.min(c.len());
+    while i < c.len() && !c[i].is_alphanumeric() {
+        i += 1;
+    }
+    while i < c.len() && c[i].is_alphanumeric() {
+        i += 1;
+    }
+    i
+}
+
+/// Chars where the line holding char `at` starts and ends (its `\n` excluded).
+pub(crate) fn line_bounds(text: &str, at: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let at = at.min(chars.len());
+    let start = chars[..at].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let end = chars[at..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| at + i);
+    (start, end)
+}
+
+/// Char `at` moved one line up (`down` false) or down, at the same column or the end of a shorter line.
+pub(crate) fn vertical(text: &str, at: usize, down: bool) -> usize {
+    let (start, end) = line_bounds(text, at);
+    let col = at.min(end) - start;
+    if down {
+        if end >= text.chars().count() {
+            return end;
+        }
+        let (s, e) = line_bounds(text, end + 1);
+        (s + col).min(e)
+    } else {
+        if start == 0 {
+            return 0;
+        }
+        let (s, e) = line_bounds(text, start - 1);
+        (s + col).min(e)
     }
 }
 
@@ -153,6 +230,23 @@ mod tests {
     }
 
     #[test]
+    fn lines_move_up_and_down_by_column() {
+        let s = "abc\nd\nefgh";
+        assert_eq!(line_bounds(s, 0), (0, 3));
+        assert_eq!(line_bounds(s, 4), (4, 5));
+        assert_eq!(line_bounds(s, 9), (6, 10));
+        assert_eq!(vertical(s, 2, true), 5, "a shorter line: its end");
+        assert_eq!(vertical(s, 5, true), 7);
+        assert_eq!(vertical(s, 8, false), 5);
+        assert_eq!(vertical(s, 1, false), 0);
+        assert_eq!(vertical(s, 7, true), 10);
+        let (mut t, mut c) = (s.to_string(), Caret::default());
+        c.move_to(&t, 3, false);
+        c.insert(&mut t, "\nX");
+        assert_eq!((t.as_str(), c.at), ("abc\nX\nd\nefgh", 5));
+    }
+
+    #[test]
     fn types_and_deletes_at_the_caret() {
         // Starts at the end.
         assert_eq!(run("cpu", &[t("s")]).0, "cpus");
@@ -168,6 +262,11 @@ mod tests {
     fn select_all_then_type_replaces() {
         assert_eq!(run("musc", &[KeyIn::SelectAll, t("cpu")]).0, "cpu");
         assert_eq!(run("musc", &[KeyIn::SelectAll, KeyIn::Backspace]).0, "");
+        // Whole words, Cyrillic included.
+        assert_eq!(run("Поиск приложений", &[KeyIn::DeleteWordBack]).0, "Поиск ");
+        assert_eq!(run("open file now", &[KeyIn::WordLeft, KeyIn::DeleteWordBack]).0, "open now");
+        assert_eq!(run("open file", &[KeyIn::SelWordLeft, t("x")]).0, "open x");
+        assert_eq!(run("ab cd", &[KeyIn::Home, KeyIn::DeleteWordForward]).0, " cd");
         let (s, c) = run("hello", &[KeyIn::SelLeft, KeyIn::SelLeft]);
         assert_eq!((s.as_str(), c.selection()), ("hello", Some((3, 5))));
         assert_eq!(run("hello", &[KeyIn::Home, KeyIn::SelEnd, t("x")]).0, "x");

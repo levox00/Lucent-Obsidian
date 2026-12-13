@@ -62,6 +62,8 @@ pub enum SentinelEvent {
     SearchHotkey,
     /// Ctrl+Alt+Shift+B: snapshot Lucent's state, then open the bug report.
     BugReportHotkey,
+    /// The PC woke from sleep or hibernation.
+    Resumed,
 }
 
 type Callback = Box<dyn Fn(SentinelEvent) + Send + Sync>;
@@ -165,6 +167,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DEVICECHANGE if matches!(wparam.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
             dispatch(SentinelEvent::DevicesChanged);
+            LRESULT(1)
+        }
+        // PBT_APMRESUMEAUTOMATIC (0x12): every wake, with or without a user at the keyboard.
+        WM_POWERBROADCAST if wparam.0 as u32 == 0x12 => {
+            dispatch(SentinelEvent::Resumed);
             LRESULT(1)
         }
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 => {

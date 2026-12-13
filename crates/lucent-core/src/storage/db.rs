@@ -484,6 +484,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_pin_order_write_rolls_back_the_pin_list() {
+        let db = Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        db.kv_set("pinned_apps", "old pins").unwrap();
+        db.conn.lock().execute_batch(
+            "CREATE TRIGGER reject_settings BEFORE INSERT ON kv WHEN NEW.key = 'settings'
+             BEGIN SELECT RAISE(ABORT, 'settings could not be written'); END;",
+        ).unwrap();
+        assert!(db.kv_set_many(&[("pinned_apps", "new pins".into()), ("settings", "new settings".into())]).is_err());
+        assert_eq!(db.kv_get("pinned_apps").as_deref(), Some("old pins"));
+        assert!(db.kv_get("settings").is_none());
+    }
+
+    #[test]
     fn a_damaged_db_is_rebuilt_and_keeps_its_readable_rows() {
         let root = std::env::temp_dir().join(format!("lucent-damaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

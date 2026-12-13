@@ -331,19 +331,28 @@ pub fn window_title(hwnd: HWND) -> String {
     }
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+/// DWM_CLOAKED_* bits of a window (0 = drawn).
+fn cloak(hwnd: HWND) -> u32 {
     let mut cloaked: u32 = 0;
     unsafe {
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32)
-            .is_ok()
-            && cloaked != 0
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
     }
+    cloaked
+}
+
+/// DWM_CLOAKED_APP: the app cloaked the window itself.
+const CLOAKED_APP: u32 = 0x1;
+
+/// Hidden like Windows' taskbar hides it: cloaked by the shell (another virtual desktop) or through its owner. A window
+/// its own app cloaked stays listed, as on the taskbar: a browser window restored in the background, never opened yet.
+fn hidden_by_cloak(cloak: u32) -> bool {
+    cloak & !CLOAKED_APP != 0
 }
 
 /// Taskbar-eligible: visible, unowned (or WS_EX_APPWINDOW), not a tool window, not cloaked, titled.
 fn is_taskbar_window(hwnd: HWND) -> bool {
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
+        if !IsWindowVisible(hwnd).as_bool() || hidden_by_cloak(cloak(hwnd)) {
             return false;
         }
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -443,6 +452,10 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let mut pid = pid;
     let mut exe = process_image_path(pid).unwrap_or_default();
     if exe.to_ascii_lowercase().ends_with("applicationframehost.exe") {
+        // A cloaked UWP frame is a suspended or closed app (Settings, Calculator): the taskbar does not list it.
+        if cloak(hwnd) != 0 {
+            return BOOL(1);
+        }
         if let Some(real_pid) = resolve_uwp_pid(hwnd, pid) {
             if let Some(real) = process_image_path(real_pid) {
                 exe = real;
@@ -558,11 +571,28 @@ fn pinned_shortcuts() -> Vec<PinnedShortcut> {
     items.into_iter().map(|(path, name, target)| PinnedShortcut { path, name, target }).collect()
 }
 
+/// Last parts of a dotted exe name that say nothing about the app (`WhatsApp.Root`, `Foo.Desktop`).
+const GENERIC_PARTS: &[&str] = &["root", "main", "app", "desktop", "client", "shell", "host", "windows"];
+
+/// A file stem without a generic last part: `WhatsApp.Root` -> `WhatsApp`, `Foo.Desktop` -> `Foo`.
+pub fn tidy_stem(stem: &str) -> &str {
+    match stem.rsplit_once('.') {
+        Some((head, last)) if !head.is_empty() && GENERIC_PARTS.iter().any(|g| last.eq_ignore_ascii_case(g)) => head,
+        _ => stem,
+    }
+}
+
+/// `tidy_stem` for a name that looks like a file stem (one word): "WhatsApp.Root" -> "WhatsApp",
+/// "Google Chrome" stays as it is.
+pub fn tidy_name(name: &str) -> &str {
+    if name.contains(char::is_whitespace) { name } else { tidy_stem(name) }
+}
+
 pub fn display_name(exe: &str, fallback_title: &str) -> String {
     Path::new(exe)
         .file_stem()
         .map(|s| {
-            let mut name = s.to_string_lossy().to_string();
+            let mut name = tidy_stem(&s.to_string_lossy()).to_string();
             if let Some(first) = name.get_mut(0..1) {
                 first.make_ascii_uppercase();
             }
@@ -575,12 +605,13 @@ pub fn display_name(exe: &str, fallback_title: &str) -> String {
 static FRIENDLY_CACHE: Lazy<Mutex<LruCache<String>>> = Lazy::new(|| Mutex::new(LruCache::new(ICON_CACHE_CAPACITY)));
 
 /// The executable's own product name (version-info `FileDescription`, e.g. "Google Chrome"), falling
-/// back to the capitalized file stem. Cached in a bounded LRU.
+/// back to the capitalized file stem. A description that is just a dotted file name (WhatsApp's is
+/// "WhatsApp.Root") loses its generic last part too. Cached in a bounded LRU.
 pub fn friendly_name(exe: &str) -> String {
     if let Some(hit) = FRIENDLY_CACHE.lock().get(exe) {
         return hit;
     }
-    let name = version_description(exe).unwrap_or_else(|| display_name(exe, ""));
+    let name = version_description(exe).map(|d| tidy_name(&d).to_string()).unwrap_or_else(|| display_name(exe, ""));
     FRIENDLY_CACHE.lock().insert(exe.to_string(), name.clone());
     name
 }
@@ -787,7 +818,15 @@ fn pin_exe(pin: &Pin) -> Option<String> {
 
 #[cfg(test)]
 mod claim_tests {
-    use super::exe_matches;
+    use super::{exe_matches, hidden_by_cloak};
+
+    #[test]
+    fn only_shell_or_inherited_cloaking_hides_a_window() {
+        assert!(!hidden_by_cloak(0));
+        assert!(!hidden_by_cloak(0x1), "a window its app cloaked is still on the taskbar");
+        assert!(hidden_by_cloak(0x2), "another virtual desktop");
+        assert!(hidden_by_cloak(0x4) && hidden_by_cloak(0x3));
+    }
 
     #[test]
     fn squirrel_apps_match_their_versioned_exe_only() {
@@ -1479,6 +1518,24 @@ fn with_flag(args: &str, flag: &str) -> String {
     }
 }
 
+/// « Exécuter en tant qu'administrateur »: the `runas` verb (Windows shows its UAC prompt). `.exe` / `.lnk` targets,
+/// and Start entries of desktop apps (run through their executable); Store apps and web apps cannot be elevated.
+/// `target` is validated by the caller.
+pub fn launch_elevated(target: &str) -> Result<(), String> {
+    let target = target.to_string();
+    on_launch_thread(move || {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        let file = if target.starts_with(APPS_FOLDER_PREFIX) {
+            desktop_exe(&target).ok_or("Store apps cannot run as administrator")?
+        } else {
+            target
+        };
+        shell_exec("runas", &file, None, SW_SHOWNORMAL)
+    })
+}
+
 /// Runs an app's uninstaller (`uninstall::uninstall`), elevated for a machine-wide install. Brought to the
 /// front like any launch: the dock never activates, so its prompts would otherwise open behind the user's app.
 pub fn run_uninstaller(file: String, args: String, elevate: bool) -> Result<(), String> {
@@ -1728,6 +1785,36 @@ fn activate_packaged(aumid: &str) -> windows::core::Result<u32> {
 /// Restore + focus a visible top-level window whose process is `exe`. False when there is none, or
 /// when Windows refused to restore it (an elevated window): the caller then relaunches, and the
 /// app's own single-instance logic surfaces it.
+/// The media tile's « open the player ». SMTC names a desktop player by its bare exe (`Spotify.exe`), never a path, so
+/// the shell could not run it (« The system cannot find the file ») or started a second copy. Its own window by exe
+/// name, a packaged player by AUMID, else its running executable again (single-instance players show their window
+/// from the tray). A player that is not running is never started.
+pub fn show_player(source: &str) -> Result<(), String> {
+    use super::meter::{exe_key, same_app};
+    let source = source.to_string();
+    on_launch_thread(move || {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        if source.contains('!') {
+            return activate_packaged(&source).map(drop).map_err(|e| e.to_string());
+        }
+        let key = exe_key(&source);
+        if key.is_empty() {
+            return Ok(());
+        }
+        if let Some(w) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && same_app(&key, &exe_key(&w.exe))) {
+            if surface_existing(&w.exe) {
+                return Ok(());
+            }
+        }
+        match super::tray_icons::processes().into_iter().find(|(_, path)| same_app(&key, &exe_key(path))) {
+            Some((_, path)) => shell_open(&path, None),
+            None => Ok(()),
+        }
+    })
+}
+
 fn surface_existing(exe: &str) -> bool {
     // Every folder window is explorer.exe: "open File Explorer" must not just focus one of them.
     if Path::new(exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
@@ -1938,6 +2025,33 @@ mod tests {
         assert!(legacy_folder_candidates(&mut pins).next().is_none());
         assert!(pins[0].children[0].folder);
         assert!(!pins[0].children[1].folder && !pins[1].folder);
+    }
+
+    #[test]
+    fn a_generic_last_part_is_left_out_of_exe_names() {
+        assert_eq!(tidy_stem("WhatsApp.Root"), "WhatsApp");
+        assert_eq!(tidy_stem("Foo.Desktop"), "Foo");
+        assert_eq!(tidy_stem("Bar.APP"), "Bar");
+        assert_eq!(tidy_stem("Foo.Bar.App"), "Foo.Bar");
+        // Only one known generic part, and never the whole name.
+        assert_eq!(tidy_stem("Foo.Bar"), "Foo.Bar");
+        assert_eq!(tidy_stem("Flow.Launcher"), "Flow.Launcher");
+        assert_eq!(tidy_stem("Notepad++"), "Notepad++");
+        assert_eq!(tidy_stem("node.js"), "node.js");
+        assert_eq!(tidy_stem(".Root"), ".Root");
+        assert_eq!(tidy_stem(".app"), ".app");
+        assert_eq!(tidy_stem("WhatsApp.Root."), "WhatsApp.Root.");
+        assert_eq!(tidy_stem("App"), "App");
+        assert_eq!(tidy_stem(""), "");
+    }
+
+    #[test]
+    fn only_one_word_names_are_tidied() {
+        assert_eq!(tidy_name("WhatsApp.Root"), "WhatsApp");
+        assert_eq!(tidy_name("Google Chrome"), "Google Chrome");
+        assert_eq!(tidy_name("Contoso Host.App"), "Contoso Host.App");
+        assert_eq!(tidy_name("Foo.Bar"), "Foo.Bar");
+        assert_eq!(tidy_name(".Root"), ".Root");
     }
 
     #[test]

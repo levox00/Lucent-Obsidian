@@ -79,6 +79,9 @@ impl Source {
 }
 /// Its live-glass capture slot (`glass:frame` target).
 pub const LABEL: &str = "island";
+#[cfg(test)]
+use crate::lyrics::PauseFade;
+
 pub struct Island {
     pub panel: Panel,
     pub data: Data,
@@ -364,8 +367,8 @@ impl Island {
             self.line_prev.clear();
             self.line_at = None;
             self.lyrics_pause = Default::default();
-            let dur = (num(&m, "durationMs").unwrap_or(0.0) / 1000.0).round() as i64;
-            ask = Some(Act::Lyrics(text(&m, "artist").into(), text(&m, "title").into(), text(&m, "album").into(), dur));
+            let dur_ms = num(&m, "durationMs").unwrap_or(0.0).round() as i64;
+            ask = Some(Act::Lyrics(text(&m, "artist").into(), text(&m, "title").into(), text(&m, "album").into(), dur_ms, text(&m, "sourceApp").into()));
         }
         let lyrics = if show && key == self.asked { self.lyrics.as_slice() } else { &[] };
         let (lyric_alpha, lyric_wake) = if lyrics.is_empty() {
@@ -683,6 +686,18 @@ pub(crate) mod tests {
         assert_eq!(Source::restore(&detached.saved()), Some(detached));
     }
 
+    #[test]
+    fn lyrics_hold_for_half_a_second_before_fading_on_pause() {
+        let mut fade = PauseFade::default();
+        assert_eq!(fade.sample(true, 1_000, false), (1.0, Some(0.5)));
+        assert_eq!(fade.sample(true, 1_499, false).0, 1.0);
+        assert_eq!(fade.sample(true, 1_660, false).0, 0.5);
+        assert_eq!(fade.sample(true, 1_820, false), (0.0, None));
+        assert_eq!(fade.sample(false, 1_820, false).0, 0.0);
+        assert_eq!(fade.sample(false, 2_140, false), (1.0, None));
+        assert_eq!(fade.sample(true, 3_000, true).0, 1.0);
+        assert_eq!(fade.sample(true, 3_500, true), (0.0, None));
+    }
     #[test]
     fn a_saved_position_needs_both_coordinates() {
         assert_eq!(saved_pos(None), None);

@@ -386,7 +386,7 @@ impl Dock {
         let (x, y) = (cx - size * 0.5, cy - size * 0.5);
         let minimized = !app.windows.is_empty() && app.windows.iter().all(|w| w.is_minimized);
         match self.icons.peek(&app.icon_key) {
-            Some(layer) => Quad::new(x, y, size, size, [0.0; 4]).icon(layer).opacity(alpha * if minimized { 0.72 } else { 1.0 }),
+            Some(layer) => Quad::new(x, y, size, size, [0.0; 4]).icon(layer).opacity(alpha * if minimized && self.settings.dim_minimized { self.settings.minimized_opacity as f32 } else { 1.0 }),
             None => Quad::new(x, y, size, size, self.theme.track).radius(size * 0.22).opacity(alpha),
         }
     }

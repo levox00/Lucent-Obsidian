@@ -23,7 +23,8 @@ pub fn with_reduced_motion<T>(reduced: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// True when the user turned animations off: no magnification, bulge, genie, switch or scroll glide.
+/// True when the user turned animations off: no magnification, genie, switch or scroll glide
+/// (the glass bulge has its own switch).
 pub fn reduced() -> bool {
     #[cfg(test)]
     if let Some(value) = TEST_REDUCED.get() { return value; }

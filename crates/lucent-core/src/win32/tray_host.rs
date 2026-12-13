@@ -332,6 +332,45 @@ fn ask_for_icons(real: HWND) {
     }
 }
 
+/// Last time each process was asked again (`ask_again`).
+static ASKED: Lazy<Mutex<std::collections::HashMap<u32, Instant>>> = Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// A running app whose icon the host never heard (it missed the first ask, or was busy starting): its own windows are
+/// asked again, at most once a minute per process, so its right-click menu becomes reachable.
+pub fn ask_again(pids: &std::collections::HashSet<u32>) {
+    if HOST.load(Ordering::SeqCst) == 0 || pids.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let due: Vec<u32> = {
+        let mut asked = ASKED.lock();
+        asked.retain(|_, at| now.duration_since(*at).as_secs() < 60);
+        let due: Vec<u32> = pids.iter().copied().filter(|p| !asked.contains_key(p)).collect();
+        for p in &due {
+            asked.insert(*p, now);
+        }
+        due
+    };
+    if due.is_empty() {
+        return;
+    }
+    struct Ctx {
+        msg: u32,
+        pids: Vec<u32>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &*(lparam.0 as *const Ctx) };
+        if ctx.pids.contains(&apps_enum::window_pid(hwnd)) {
+            let _ = unsafe { SendNotifyMessageW(hwnd, ctx.msg, WPARAM(0), LPARAM(0)) };
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let ctx = Ctx { msg: RegisterWindowMessageW(w!("TaskbarCreated")), pids: due };
+        let _ = EnumWindows(Some(cb), LPARAM(&ctx as *const Ctx as isize));
+    }
+}
+
 fn create_host(real: HWND) {
     let rect = rect_of(real);
     let made = unsafe {

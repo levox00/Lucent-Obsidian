@@ -22,12 +22,14 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         "gpu" => metric(Kind::Gpu),
         "cpu-temp" => metric(Kind::Temp),
         "network" => metric(Kind::Network),
-        "battery" => metric(Kind::Battery),
+        // A desktop has none: the tile would read "Plugged in" forever, so it never exists there.
+        "battery" if lucent_core::win32::power::has_battery() => metric(Kind::Battery),
         "storage" => metric(Kind::Storage),
         "top-cpu" => Some(Box::new(Top { cpu: true, clear: ClearRam::default() })),
         "top-ram" => Some(Box::new(Top { cpu: false, clear: ClearRam::default() })),
         "keyboard" => Some(Box::new(Keyboard)),
         "quick-toggles" => Some(Box::new(Toggles::default())),
+        "wifi" => Some(Box::new(Wifi::default())),
         _ => None,
     }
 }
@@ -769,6 +771,105 @@ impl DockWidget for Toggles {
     }
 }
 
+// ---------------------------------------------------------------- Wi-Fi
+
+/// Wi-Fi on its own (#40): the network in use and its signal on the tile, the network list in the flyout.
+#[derive(Default)]
+struct Wifi {
+    /// A clicked switch position, held until a sample agrees or 15 s passed (as Quick Toggles).
+    held: Option<(bool, Instant)>,
+}
+
+impl Wifi {
+    fn on(&mut self, cx: &Cx) -> Option<bool> {
+        let real = cx.data.sample().and_then(|s| s.get("radios")).and_then(|r| r.get("wifi")).and_then(Value::as_bool);
+        match self.held {
+            Some((on, at)) if real != Some(on) && at.elapsed().as_secs() < 15 => Some(on),
+            _ => {
+                self.held = None;
+                real
+            }
+        }
+    }
+}
+
+/// Bars lit for a 0..=100 link quality (0..=4).
+fn wifi_bars(signal: f64) -> usize {
+    match signal {
+        s if s >= 75.0 => 4,
+        s if s >= 50.0 => 3,
+        s if s >= 25.0 => 2,
+        s if s > 0.0 => 1,
+        _ => 0,
+    }
+}
+
+impl DockWidget for Wifi {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        let cx = ui.cx;
+        if ui.card(r, true) {
+            ui.toggle_flyout = true;
+        }
+        let ethernet = cx.data.sample().is_some_and(|s| text(s, "networkType") == "ethernet");
+        let on = self.on(cx);
+        let net = cx.data.get("wifi");
+        let current = net.as_array().and_then(|l| l.iter().find(|n| flag(n, "connected")));
+        let signal = current.and_then(|n| num(n, "signal")).unwrap_or(0.0);
+        let lit = if on == Some(true) && current.is_some() { wifi_bars(signal) } else { 0 };
+        let color = if on == Some(false) && !ethernet { cx.theme.faint } else { cx.theme.text };
+        let cy = r[1] + r[3] / 2.0;
+        let one = span == Span::One;
+        let gx = if one { r[0] + r[2] / 2.0 } else { ui.at(r, 10.0, 18.0) + 9.0 };
+        ui.glyph(if ethernet { glyph::ETHERNET } else { glyph::WIFI }, 17.0, gx, if one { cy - crate::widgets::ls(4.0) } else { cy }, color);
+        // Four signal bars under the glyph (1x1) or after the text (wider).
+        if !ethernet {
+            let bx = if one { gx - 9.0 } else { ui.at(r, r[2] - 26.0, 18.0) };
+            let by = if one { cy + crate::widgets::ls(12.0) } else { cy + crate::widgets::ls(6.0) };
+            for k in 0..4 {
+                let h = 3.0 + k as f32 * 2.0;
+                let c = if k < lit { cx.theme.accent } else { cx.theme.track };
+                ui.quad(lucent_render::Quad::new(bx + k as f32 * 4.5, by - h, 3.0, h, c).radius(1.0));
+            }
+        }
+        if !one {
+            let title = if ethernet { "Ethernet".to_string() } else { current.map_or_else(|| cx.t("toggle.wifi").to_string(), |n| text(n, "ssid").to_string()) };
+            let sub = if ethernet {
+                cx.t("net.connectedShort").to_string()
+            } else if on == Some(false) {
+                cx.t("net.wifiOff").to_string()
+            } else if current.is_some() {
+                format!("{} %", signal.round())
+            } else {
+                cx.t("net.notConnected").to_string()
+            };
+            let x = 10.0 + 18.0 + 8.0;
+            super::utility::two_lines(ui, r, x, r[2] - x - 34.0, &title, &sub);
+        }
+    }
+
+    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
+        Some(320.0)
+    }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let on = self.on(cx);
+        ui.label(cx.t("toggle.wifi"), 13.0, 600, ui.at(r, 0.0, r[2] - 44.0), r[2] - 44.0, r[1] + 10.0, Align::Start, cx.theme.text);
+        if let Some(v) = on {
+            if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), r[1] + 10.0, v) {
+                self.held = Some((!v, Instant::now()));
+                ui.act(Act::Radio("wifi", !v));
+            }
+        }
+        radio_list(ui, r, r[1] + 28.0, 0, on) - r[1]
+    }
+
+    fn needs(&self, _open: bool) -> Vec<Need> {
+        // The list gives the network in use and its signal for the tile too.
+        vec![Need::Telemetry, Need::Wifi]
+    }
+}
+
 /// The Wi-Fi networks (`i` 0) or Bluetooth devices (1) from `start` down, then « More settings »; the bottom y.
 /// Shared by Quick Toggles and the Start menu's radio pills.
 pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Option<bool>) -> f32 {
@@ -829,7 +930,7 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
             ui.act(Act::Open(if i == 0 { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" }.into()));
             ui.close_flyout = true;
         }
-        let label = cx.t(if i == 0 { "sysmenu.openSettings" } else { "bt.manage" });
-        ui.label(label, 12.0, 600, more[0] + 8.0, more[2] - 16.0, more[1] + 14.0, Align::Start, cx.theme.accent);
+        let label = if i == 0 { cx.tf("sysmenu.openSettings", &[("label", "Wi-Fi")]) } else { cx.t("bt.manage").to_string() };
+        ui.label(&label, 12.0, 600, more[0] + 8.0, more[2] - 16.0, more[1] + 14.0, Align::Start, cx.theme.accent);
         y + 36.0
 }

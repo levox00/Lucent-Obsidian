@@ -86,6 +86,8 @@ fn source(lang: Lang) -> (&'static str, &'static str) {
         Lang::Zh => (include_str!("../../i18n/locales/zh.ts"), "= {"),
         Lang::Nl => (include_str!("../../i18n/locales/nl.ts"), "= {"),
         Lang::Fa => (include_str!("../../i18n/locales/fa.ts"), "= {"),
+        Lang::Uk => (include_str!("../../i18n/locales/uk.ts"), "= {"),
+        Lang::Pl => (include_str!("../../i18n/locales/pl.ts"), "= {"),
     }
 }
 
@@ -99,6 +101,16 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("ai.usageLimit", "Usage limit", "Limite d’utilisation"),
     ("ai.noUsageWindows", "No usage window reported", "Aucune période d’utilisation communiquée"),
     ("menu.pinStart", "Pin to Start menu", "Épingler au menu Démarrer"),
+    ("settings.hideMaximized", "Also hide over maximized windows", "Masquer aussi devant les fenêtres agrandies"),
+    ("menu.runAsAdmin", "Run as administrator", "Exécuter en tant qu'administrateur"),
+    ("menu.endTask", "End task", "Fin de tâche"),
+    ("prayer.jakimZone", "JAKIM zone", "Zone JAKIM"),
+    ("prayer.jakimZoneHint", "Official times from JAKIM e-Solat for your zone", "Horaires officiels JAKIM e-Solat de votre zone"),
+    ("widget.wifi.name", "Wi-Fi", "Wi-Fi"),
+    ("widget.wifi.desc", "The network in use, its signal, and the network list", "Le réseau utilisé, son signal et la liste des réseaux"),
+    ("net.notConnected", "Not connected", "Non connecté"),
+    ("net.connectedShort", "Connected", "Connecté"),
+    ("settings.thanks", "Thanks to everyone who reported bugs", "Merci à tous ceux qui ont signalé des bugs"),
     ("menu.unpinStart", "Unpin from Start menu", "Détacher du menu Démarrer"),
     ("menu.pinBoth", "Pin to dock and Start menu", "Épingler au dock et au menu Démarrer"),
     ("groups.createAppGroup", "Create app group", "Créer un groupe d’applications"),
@@ -153,6 +165,13 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
         "The bar shows only while the desktop and your wallpaper are in front. Any open app slides it away; the screen edge brings it back",
         "La barre ne s'affiche que lorsque le bureau est au premier plan, avec votre fond d'écran. Toute application ouverte la masque, le bord de l'écran la rappelle",
     ),
+    ("settings.gpu", "GPU", "GPU"),
+    ("settings.gpuHint", "Which processor draws the bar and its animations. The docks rebuild on it as soon as you pick another one.", "Quel processeur dessine la barre et ses animations. Les docks se reconstruisent dessus dès que vous en choisissez un autre"),
+    ("settings.gpuMode", "Processor", "Processeur"),
+    ("settings.gpuActive", "In use", "Utilisée"),
+    ("settings.gpuAuto", "Automatic", "Automatique"),
+    ("settings.gpuIntegrated", "Integrated (iGPU)", "Intégrée (iGPU)"),
+    ("settings.gpuDiscrete", "Discrete (dGPU)", "Dédiée (dGPU)"),
     ("settings.barAdaptive", "Adaptive", "Adaptative"),
     (
         "settings.barStyleHintAdaptive",
@@ -181,13 +200,17 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.dockAnimSpeedHint", "Speed of dock hide and reveal, and of window animations.", "Vitesse de masquage et d’affichage du dock, et des animations de fenêtres."),
     ("settings.keepOtherScreens", "Keep the bar on the other screens", "Garder la barre sur les autres écrans"),
     ("settings.keepOtherScreensHint", "Only the covered screen hides its bar. The screen edge reveals it over regular apps.", "Seul l’écran couvert masque sa barre. Le bord de l’écran permet de la réafficher devant les applications ordinaires."),
-    ("settings.hideExpandedApps", "Hide for maximized or fullscreen apps", "Masquer devant les applications agrandies ou en plein écran"),
-    ("settings.hideExpandedAppsHint", "Hides the Lucent bar while the app in front on this screen is maximized or fullscreen.", "Masque la barre Lucent lorsque l’application au premier plan sur cet écran est agrandie ou en plein écran."),
     ("setup.dock.visibilityTitle", "Dock size and visibility", "Taille et visibilité du dock"),
     ("setup.dock.visibilityHint", "Choose the bar size and when it is visible.", "Choisissez la taille de la barre et quand elle s’affiche."),
     ("settings.font", "Font", "Police"),
     ("settings.lockWidgets", "Lock widgets", "Verrouiller les widgets"),
     ("settings.unlockWidgets", "Unlock widgets", "Déverrouiller les widgets"),
+    ("widget.links.name", "Lucent links", "Liens Lucent"),
+    ("widget.links.desc", "The Lucent Discord server and GitHub page, one click away", "Le serveur Discord et la page GitHub de Lucent, à un clic"),
+    ("settings.dateFormat", "Date", "Date"),
+    ("settings.dateFormatHint", "The order of day, month and year on the clock. Automatic follows the language.", "L'ordre du jour, du mois et de l'année sur l'horloge. Automatique suit la langue."),
+    ("settings.lockBarSize", "Lock the bar size", "Verrouiller la taille de la barre"),
+    ("settings.lockBarSizeHint", "Dragging the ends or the edge of the bar no longer resizes it. The size slider still works.", "Tirer les bouts ou le bord de la barre ne la redimensionne plus. Le curseur de taille fonctionne toujours."),
     ("settings.lockWidgetsHint", "Widgets on the bar can no longer be moved, resized or removed by accident.", "Les widgets de la barre ne peuvent plus être déplacés, redimensionnés ou retirés par erreur."),
     ("settings.oldThemes", "Old themes", "Anciens thèmes"),
     ("settings.oldThemesHint", "The brighter colors and Start button from before Lucent Obsidian.", "Les couleurs plus vives et le bouton Démarrer d'avant Lucent Obsidian."),
@@ -228,11 +251,14 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("notifications.offHint", "Windows does not let apps read your notifications yet. In Windows settings, turn on notification access for this device, for apps, and for desktop apps. They stay on this PC.", "Windows ne laisse pas encore les applications lire vos notifications. Dans les paramètres Windows, activez l'accès aux notifications pour cet appareil, pour les applications et pour les applications de bureau. Elles restent sur ce PC."),
     ("notifications.allow", "Open Windows settings", "Ouvrir les paramètres Windows"),
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
+    ("settings.dimMinimized", "Dim minimized apps", "Atténuer les applications réduites"),
+    ("settings.dimMinimizedHint", "An app whose windows are all minimized shows a fainter icon.", "Une application dont toutes les fenêtres sont réduites affiche une icône plus pâle."),
+    ("settings.minimizedOpacity", "Visibility of minimized apps", "Visibilité des applications réduites"),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
 fn dictionary(lang: Lang) -> &'static Dict {
-    static DICTS: [OnceLock<Dict>; 14] = [const { OnceLock::new() }; 14];
+    static DICTS: [OnceLock<Dict>; 16] = [const { OnceLock::new() }; 16];
     DICTS[lang as usize].get_or_init(|| {
         let (src, start) = source(lang);
         let mut d: Dict = pairs(src, start).into_iter().map(|(k, v)| (&*Box::leak(k.into_boxed_str()), &*Box::leak(unescape(&v).into_boxed_str()))).collect();
@@ -251,7 +277,7 @@ fn dictionary(lang: Lang) -> &'static Dict {
 /// line per English text (English while a line is missing).
 pub fn bi(lang: Lang, fr: &'static str, en: &'static str) -> &'static str {
     static TABLE: OnceLock<HashMap<&str, Vec<&str>>> = OnceLock::new();
-    const COLUMNS: [Lang; 12] = [Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa];
+    const COLUMNS: [Lang; 14] = [Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa, Lang::Uk, Lang::Pl];
     let Some(col) = COLUMNS.iter().position(|&l| l == lang) else { return if lang == Lang::Fr { fr } else { en } };
     let table = TABLE.get_or_init(|| NATIVE_TABLE.lines().skip(1).map(|l| l.split('|')).filter_map(|mut f| Some((f.next()?, f.collect()))).collect());
     table.get(en).and_then(|row| row.get(col)).copied().unwrap_or(en)
@@ -288,7 +314,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for line in NATIVE_TABLE.lines() {
             let row: Vec<&str> = line.split('|').collect();
-            assert!(row.len() == 13 && row.iter().all(|c| !c.trim().is_empty() && braces(c) == braces(row[0])), "{line}");
+            assert!(row.len() == 15 && row.iter().all(|c| !c.trim().is_empty() && braces(c) == braces(row[0])), "{line}");
             assert!(seen.insert(row[0]), "twice: {}", row[0]);
         }
         for (key, en, _) in NATIVE {

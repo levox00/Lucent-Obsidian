@@ -159,8 +159,8 @@ impl Lyrics {
                 ..Self::default()
             };
             if text(lyrics, "key") != self.track {
-                let duration = (num(media, "durationMs").unwrap_or(0.0) / 1000.0).round() as i64;
-                acts.push(Act::Lyrics(artist.into(), title.into(), text(media, "album").into(), duration));
+                let duration_ms = num(media, "durationMs").unwrap_or(0.0).round() as i64;
+                acts.push(Act::Lyrics(artist.into(), title.into(), text(media, "album").into(), duration_ms, text(media, "sourceApp").into()));
             }
         }
         if self.lines.is_none() && text(lyrics, "key") == self.track {
@@ -687,12 +687,12 @@ mod tests {
     #[test]
     fn the_caption_keeps_time_with_playback_and_discards_other_tracks() {
         let mut data = Data::default();
-        let media = |title: &str| serde_json::json!({"title":title,"artist":"Artist","status":"Playing","positionMs":0,"durationMs":20000,"positionAt":1000});
+        let media = |title: &str| serde_json::json!({"title":title,"artist":"Artist","status":"Playing","positionMs":0,"durationMs":20000,"positionAt":1000,"sourceApp":"Spotify"});
         data.apply("media:state", media("Song"));
         let mut lyrics = Lyrics::default();
         let mut acts = Vec::new();
         assert_eq!(lyrics.step(&data, 1000, 0.016, &mut acts), None);
-        assert!(matches!(acts.as_slice(), [Act::Lyrics(_, song, _, 20)] if song == "Song"));
+        assert!(matches!(acts.as_slice(), [Act::Lyrics(_, song, _, 20_000, source)] if song == "Song" && source == "Spotify"));
 
         data.apply(
             "lyrics",

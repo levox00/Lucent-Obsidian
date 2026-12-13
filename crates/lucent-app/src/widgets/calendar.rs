@@ -63,7 +63,7 @@ pub fn day_start(d: NaiveDate) -> DateTime<Local> {
 }
 
 /// Events overlapping the local day, all-day ones first (all-day ends are exclusive midnights).
-fn events_on<'e, 'a>(events: &'e [&'e Event<'a>], day: NaiveDate) -> Vec<&'e Event<'a>> {
+pub(crate) fn events_on<'e, 'a>(events: &'e [&'e Event<'a>], day: NaiveDate) -> Vec<&'e Event<'a>> {
     let (from, to) = (day_start(day), day_start(day + Duration::days(1)));
     let mut v: Vec<&Event> = events.iter().copied().filter(|e| e.start < to && e.end > from).collect();
     v.sort_by(|a, b| b.all_day.cmp(&a.all_day).then(a.start.cmp(&b.start)));

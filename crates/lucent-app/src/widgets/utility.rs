@@ -28,7 +28,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
 }
 
 /// A two-line tile body (title + muted line) after a glyph, as most utility tiles draw it.
-fn two_lines(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, title: &str, sub: &str) {
+pub(super) fn two_lines(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, title: &str, sub: &str) {
     let cx = ui.cx;
     let cy = r[1] + r[3] / 2.0;
     ui.label(title, cx.size.font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
@@ -376,6 +376,10 @@ struct Notes {
     text: Option<String>,
     /// Last keystroke not yet saved.
     dirty: Option<Instant>,
+    caret: Caret,
+    /// How far the text is scrolled (px), and the caret it was last scrolled to.
+    scroll: f32,
+    seen_at: Option<usize>,
 }
 
 /// Saved 400 ms after the last keystroke (and when the flyout closes), as the WebView's debounce.
@@ -427,6 +431,9 @@ impl DockWidget for Notes {
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
         self.text = None;
+        // At the end of the note, scrolled to it.
+        self.caret = Caret::default();
+        self.seen_at = None;
     }
 
     fn wants_focus(&self) -> bool {
@@ -438,20 +445,35 @@ impl DockWidget for Notes {
         let keys = ui.keys();
         if !keys.is_empty() {
             let mut t = self.text.take().unwrap_or_else(|| Self::stored(cx).to_string());
+            let before = t.clone();
+            let c = &mut self.caret;
             for k in keys {
                 match k {
-                    KeyIn::Text(s) => t.push_str(&s),
-                    KeyIn::Enter => t.push('\n'),
-                    KeyIn::Tab => t.push_str("    "),
-                    KeyIn::Backspace => {
-                        t.pop();
-                    }
+                    KeyIn::Text(s) => c.insert(&mut t, &s.replace("\r\n", "\n").replace('\r', "\n")),
+                    KeyIn::Enter => c.insert(&mut t, "\n"),
+                    KeyIn::Tab => c.insert(&mut t, "    "),
                     KeyIn::Escape => ui.close_flyout = true,
-                    _ => {}
+                    KeyIn::Up | KeyIn::Down => {
+                        c.sync(&t);
+                        let to = super::caret::vertical(&t, c.at, k == KeyIn::Down);
+                        c.move_to(&t, to, false);
+                    }
+                    // Home / End: the line's ends, as in a text editor.
+                    KeyIn::Home | KeyIn::End | KeyIn::SelHome | KeyIn::SelEnd => {
+                        c.sync(&t);
+                        let (s, e) = super::caret::line_bounds(&t, c.at);
+                        let to = if matches!(k, KeyIn::Home | KeyIn::SelHome) { s } else { e };
+                        c.move_to(&t, to, matches!(k, KeyIn::SelHome | KeyIn::SelEnd));
+                    }
+                    k => {
+                        c.key(&mut t, &k);
+                    }
                 }
             }
+            if t != before {
+                self.dirty = Some(Instant::now());
+            }
             self.text = Some(t);
-            self.dirty = Some(Instant::now());
         }
         if let Some(at) = self.dirty {
             let left = NOTE_DEBOUNCE.saturating_sub(at.elapsed());
@@ -469,27 +491,77 @@ impl DockWidget for Notes {
         let area = [r[0], r[1] + 24.0, r[2], 220.0];
         let (card, accent) = (cx.theme.card, cx.theme.accent);
         ui.quad(Quad::new(area[0], area[1], area[2], area[3], card).radius(8.0).border(1.0, with(accent, 0.6)));
-        // shortcut: lines are not word-wrapped (each is ellipsized) and the caret sits at the end of the text;
-        // add a wrapping text layout to the painter if long paragraphs become common.
-        let lh = 18.0;
-        let lines: Vec<&str> = if body.is_empty() { Vec::new() } else { body.split('\n').collect() };
+        // shortcut: lines are not word-wrapped (each is ellipsized) and a line in right-to-left text places its
+        // caret from the right edge by logical order; add a wrapping text layout to the painter if long paragraphs
+        // become common.
+        let (lh, size) = (18.0, 12.5);
+        let lines: Vec<&str> = body.split('\n').collect();
+        let starts: Vec<usize> = lines.iter().scan(0, |n, l| { let s = *n; *n += l.chars().count() + 1; Some(s) }).collect();
         let inner = [area[0] + 8.0, area[1] + 6.0, area[2] - 16.0, area[3] - 12.0];
-        let content = lines.len().max(1) as f32 * lh;
-        // Keep the end (where typing happens) in view.
-        let off = (content - inner[3]).max(0.0);
+        let max_scroll = (lines.len() as f32 * lh - inner[3]).max(0.0);
+        let rtl = cx.rtl;
+        let off_in = |ui: &mut Ui, l: &str, i: usize| if i == 0 { 0.0 } else { ui.measure(&l[..super::caret::byte(l, i)], size, 400) };
+        // Pointer: a press places the caret, holding it down drags the selection's end.
+        let press = ui.input.press.filter(|&(x, y, b)| ui.enabled && b == crate::dock::Button::Left && super::ui::inside(inner, (x, y)));
+        let drag = press.is_none() && ui.enabled && ui.input.down && ui.input.press_at.is_some_and(|(x, y, b)| b == crate::dock::Button::Left && super::ui::inside(inner, (x, y)));
+        if let Some((px, py)) = press.map(|p| (p.0, p.1)).or(drag.then_some(ui.input.cursor)) {
+            let i = (((py - inner[1] + self.scroll) / lh).floor().max(0.0) as usize).min(lines.len() - 1);
+            let l = lines[i];
+            let target = if rtl { inner[0] + inner[2] - px } else { px - inner[0] };
+            let n = l.chars().count();
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if off_in(ui, l, mid) < target { lo = mid + 1 } else { hi = mid }
+            }
+            if lo > 0 && target - off_in(ui, l, lo - 1) < off_in(ui, l, lo) - target {
+                lo -= 1;
+            }
+            self.caret.sync(&body);
+            self.caret.point(starts[i] + lo, drag);
+            if self.text.is_none() {
+                self.text = Some(body.clone());
+            }
+        }
+        self.caret.sync(&body);
+        let at = self.caret.at;
+        let line_of = |c: usize| starts.iter().rposition(|&s| s <= c).unwrap_or(0);
+        let cl = line_of(at);
+        // The wheel scrolls; a caret that moved is brought back into view.
+        self.scroll -= ui.wheel(inner) * lh * 3.0;
+        if self.seen_at != Some(at) {
+            self.seen_at = Some(at);
+            let top = cl as f32 * lh;
+            self.scroll = self.scroll.min(top).max(top + lh - inner[3]);
+        }
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        let (scroll, sel) = (self.scroll, self.caret.selection());
         ui.clipped(inner, |ui| {
-            if lines.is_empty() {
-                ui.label(cx.t("notes.placeholder"), 12.5, 400, inner[0], inner[2], inner[1] + lh / 2.0, Align::Start, faint);
+            if body.is_empty() {
+                ui.label(cx.t("notes.placeholder"), size, 400, inner[0], inner[2], inner[1] + lh / 2.0, Align::Start, faint);
             }
-            let mut end_w = 0.0;
+            let x_at = |ui: &mut Ui, l: &str, i: usize| {
+                let o = off_in(ui, l, i);
+                if rtl { inner[0] + inner[2] - o } else { inner[0] + o }
+            };
             for (i, l) in lines.iter().enumerate() {
-                let cy = inner[1] - off + i as f32 * lh + lh / 2.0;
-                end_w = ui.label(l, 12.5, 400, inner[0], inner[2], cy, Align::Start, text_c);
+                let cy = inner[1] - scroll + i as f32 * lh + lh / 2.0;
+                if cy + lh < inner[1] || cy - lh > inner[1] + inner[3] {
+                    continue;
+                }
+                let (s, n) = (starts[i], l.chars().count());
+                if let Some((a, b)) = sel.filter(|&(a, b)| a <= s + n && b >= s) {
+                    let (xa, xb) = (x_at(ui, l, a.max(s) - s), x_at(ui, l, b.min(s + n) - s));
+                    // A selected line break shows as a little extra width.
+                    let extra = if b > s + n { 4.0 } else { 0.0 };
+                    ui.quad(Quad::new(xa.min(xb) - if rtl { extra } else { 0.0 }, cy - lh / 2.0 + 1.0, (xa - xb).abs() + extra, lh - 2.0, with(accent, 0.35)).radius(2.0));
+                }
+                ui.label(l, size, 400, inner[0], inner[2], cy, Align::Start, text_c);
+                if i == cl {
+                    let x = x_at(ui, l, at - s).clamp(inner[0], inner[0] + inner[2] - 1.5);
+                    ui.quad(Quad::new(x, cy - crate::widgets::ls(7.5), 1.5, 15.0, accent));
+                }
             }
-            let n = lines.len().max(1) as f32;
-            let cy = inner[1] - off + (n - 1.0) * lh + lh / 2.0;
-            let x = if cx.rtl { inner[0] + inner[2] - end_w - 2.0 } else { inner[0] + end_w + 1.0 };
-            ui.quad(Quad::new(x, cy - crate::widgets::ls(7.5), 1.5, 15.0, accent));
         });
         24.0 + 220.0
     }

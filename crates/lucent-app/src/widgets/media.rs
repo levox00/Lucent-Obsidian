@@ -41,7 +41,7 @@ pub(crate) use lucent_core::win32::meter::{exe_key, same_app};
 fn source_name(aumid: &str) -> String {
     // The players people use most, by name (Deezer's AUMID ends in « Music », browsers in their exe).
     let low = aumid.to_ascii_lowercase();
-    for (needle, name) in [("liner", "Liner"), ("spotify", "Spotify"), ("deezer", "Deezer"), ("zunemusic", "Media Player"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("opera", "Opera"), ("brave", "Brave")] {
+    for (needle, name) in [("liner", "Liner"), ("spotifast", "Spotifast"), ("spotify", "Spotify"), ("deezer", "Deezer"), ("zunemusic", "Media Player"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("opera", "Opera"), ("brave", "Brave")] {
         if low.contains(needle) {
             return name.into();
         }
@@ -60,9 +60,7 @@ pub(crate) fn open_source(ui: &mut Ui, b: [f32; 4], m: &Value, color: lucent_ren
         return;
     }
     if ui.icon_button(b, '\u{E8A7}', 10.0, color, None) {
-        // Packaged apps (Spotify Store, Media Player) by AUMID; desktop apps by exe (an open window is restored).
-        let target = if aumid.contains('!') { format!(r"shell:AppsFolder\{aumid}") } else { aumid.to_string() };
-        ui.act(Act::LaunchGame(target, String::new()));
+        ui.act(Act::ShowPlayer(aumid.to_string()));
     }
 }
 
@@ -332,8 +330,11 @@ impl DockWidget for Media {
         }
         let (ink, ink2) = if on_cover { ([1.0; 4], [1.0, 1.0, 1.0, 0.72]) } else { (text_c, muted_c) };
         let corner = [ui.at(r, r[2] - 20.0, 16.0), r[1] + 3.0, 16.0, 16.0];
+        // The corner button only shows under the pointer: always there, it was clicked by mistake.
         let hit = self.transport(ui, r, m, full, on_cover) | ui.hovered(corner);
-        open_source(ui, corner, m, ui.media_ink(ink));
+        if ui.hovered(r) {
+            open_source(ui, corner, m, ui.media_ink(ink));
+        }
         let lift = if seek { 3.0 } else { 0.0 };
         let x = if on_cover { 12.0 } else { art_side + 12.0 };
         let tw = if full { 24.0 * 2.0 + 28.0 + 16.0 + 16.0 } else { 28.0 + 16.0 };
@@ -682,6 +683,7 @@ mod tests {
         assert_eq!(exe_key("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "spotify");
         assert_eq!(exe_key(r"C:\Apps\MSEdge.exe"), "msedge");
         assert_eq!(source_name("Spotify.exe"), "Spotify");
+        assert_eq!(source_name("spotifast.exe"), "Spotifast");
         assert_eq!(source_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player");
         assert_eq!(source_name("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music"), "Deezer");
         assert_eq!(source_name("Vlc.exe"), "Vlc");

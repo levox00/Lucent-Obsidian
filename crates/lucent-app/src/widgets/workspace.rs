@@ -198,7 +198,17 @@ impl DockWidget for Shelf {
         }
         ui.glyph(glyph::INBOX, 17.0, ui.at(r, 10.0, 17.0) + 8.5, cy, accent);
         let x = 10.0 + 17.0 + 8.0;
-        let w = r[2] - x - 10.0;
+        // The first files' own icons at the far end, so the tile shows what it keeps.
+        let items = cx.data.get("shelf").as_array().map_or(&[][..], Vec::as_slice);
+        let side = (r[3] - 16.0).clamp(14.0, 22.0);
+        let shown = items.len().min(((r[2] - x - 70.0) / (side + 3.0)).max(0.0) as usize).min(3);
+        let mut end = r[2] - 10.0;
+        for item in items.iter().take(shown) {
+            end -= side;
+            ui.loaded_icon(text(item, "path"), [ui.at(r, end, side), cy - side / 2.0, side, side]);
+            end -= 3.0;
+        }
+        let w = end - x - 4.0;
         ui.label(cx.t("widget.shelf.name"), cx.size.font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, text_c);
         ui.label(&label, cx.size.small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0), Align::Start, muted);
     }
@@ -284,8 +294,11 @@ impl DockWidget for Shelf {
                         ui.quad(Quad::new(row[0], row[1], row[2], row[3], cx.theme.card_hover).radius(8.0));
                     }
                     let dir = flag(item, "isDir");
-                    ui.glyph(if dir { glyph::FOLDER } else { glyph::DOC }, 15.0, ui.at(row, 8.0, 15.0) + 7.5, rcy, if dir { AMBER } else { accent });
                     let path = text(item, "path");
+                    // The file's own icon (an app's, a picture type's), the glyph until it is loaded.
+                    if !ui.loaded_icon(path, [ui.at(row, 6.0, 20.0), rcy - 10.0, 20.0, 20.0]) {
+                        ui.glyph(if dir { glyph::FOLDER } else { glyph::DOC }, 15.0, ui.at(row, 8.0, 15.0) + 7.5, rcy, if dir { AMBER } else { accent });
+                    }
                     // « ⋯ »: the right-click menu, for the keyboard too.
                     let more = [ui.at(row, row[2] - 28.0, 24.0), rcy - 12.0, 24.0, 24.0];
                     let nw = row[2] - 28.0 - 32.0 - 4.0;

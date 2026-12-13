@@ -1,6 +1,7 @@
 //! « Onde sonore »: the level of the app that plays the current media (its own audio sessions'
 //! `IAudioMeterInformation`, no capture stream opened), never the whole output. Sampled ~60 times a second on its
-//! own MTA thread while the dock asks for it; the dock turns it into the glass bulge.
+//! own MTA thread while the dock asks for it; the dock turns it into the glass bulge. When no session of the player
+//! is found the whole output's meter stands in.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +76,13 @@ fn meters(source: &str) -> Vec<IAudioMeterInformation> {
                 if let Ok(m) = control.cast::<IAudioMeterInformation>() {
                     out.push(m);
                 }
+            }
+        }
+        // No session of the player on this output (a browser or Store player whose SMTC id is not its exe, a player
+        // routed through another process): follow the output itself rather than show no bulge at all.
+        if out.is_empty() {
+            if let Ok(m) = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) {
+                out.push(m);
             }
         }
     }

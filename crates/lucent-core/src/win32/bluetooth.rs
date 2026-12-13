@@ -193,14 +193,15 @@ pub fn connected_with_battery() -> Vec<BtDevice> {
     out
 }
 
-/// Wireless Xbox pads (adapter or Bluetooth): Windows only tells empty / low / medium / full.
+/// Wireless XInput pads (Xbox, and third-party pads on their own 2.4 GHz dongle such as GameSir, which report an
+/// "unknown" battery type): Windows only tells empty / low / medium / full.
 pub fn xbox_pads() -> Vec<u8> {
-    use windows::Win32::UI::Input::XboxController::{BATTERY_DEVTYPE_GAMEPAD, BATTERY_TYPE_ALKALINE, BATTERY_TYPE_NIMH, XINPUT_BATTERY_INFORMATION, XInputGetBatteryInformation};
+    use windows::Win32::UI::Input::XboxController::{BATTERY_DEVTYPE_GAMEPAD, BATTERY_TYPE_DISCONNECTED, BATTERY_TYPE_WIRED, XINPUT_BATTERY_INFORMATION, XInputGetBatteryInformation};
     (0..4)
         .filter_map(|i| {
             let mut b = XINPUT_BATTERY_INFORMATION::default();
             let ok = unsafe { XInputGetBatteryInformation(i, BATTERY_DEVTYPE_GAMEPAD, &mut b) } == 0;
-            (ok && (b.BatteryType == BATTERY_TYPE_ALKALINE || b.BatteryType == BATTERY_TYPE_NIMH)).then(|| [5, 35, 70, 100][b.BatteryLevel.0.min(3) as usize])
+            (ok && b.BatteryType != BATTERY_TYPE_DISCONNECTED && b.BatteryType != BATTERY_TYPE_WIRED).then(|| [5, 35, 70, 100][b.BatteryLevel.0.min(3) as usize])
         })
         .collect()
 }

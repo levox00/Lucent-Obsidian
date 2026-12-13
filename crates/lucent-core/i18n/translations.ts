@@ -9,15 +9,17 @@ import { ja } from "./locales/ja";
 import { pt } from "./locales/pt";
 import { it } from "./locales/it";
 import { ru } from "./locales/ru";
+import { uk } from "./locales/uk";
 import { ko } from "./locales/ko";
 import { zh } from "./locales/zh";
 import { nl } from "./locales/nl";
 import { fa } from "./locales/fa";
+import { pl } from "./locales/pl";
 
 // Placeholders use `{name}` and are filled by `translate()` in ./index.tsx.
 // Backend-side strings (tray menu, native toasts) live in src-tauri/src/i18n.rs.
 
-export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa";
+export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa" | "uk" | "pl";
 
 export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "fr", label: "Français", locale: "fr-FR" },
@@ -30,11 +32,13 @@ export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "pt", label: "Português", locale: "pt-BR" },
   { id: "it", label: "Italiano", locale: "it-IT" },
   { id: "ru", label: "Русский", locale: "ru-RU" },
+  { id: "uk", label: "Українська", locale: "uk-UA" },
   { id: "ko", label: "한국어", locale: "ko-KR" },
   { id: "zh", label: "简体中文", locale: "zh-CN" },
   { id: "nl", label: "Nederlands", locale: "nl-NL" },
   // Gregorian calendar: Intl defaults fa to the Solar Hijri one, which the month grid does not use.
   { id: "fa", label: "فارسی", locale: "fa-IR-u-ca-gregory" },
+  { id: "pl", label: "Polski", locale: "pl-PL" },
 ];
 
 export const DEFAULT_LANG: Lang = "fr";
@@ -2120,4 +2124,4 @@ const fr: Dictionary = {
   "island.usbRemoved": "Clé USB retirée",
 };
 
-export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa };
+export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa, uk, pl };

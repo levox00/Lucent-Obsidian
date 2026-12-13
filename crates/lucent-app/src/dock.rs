@@ -98,6 +98,7 @@ pub enum Command {
     Launch(String),
     LaunchDirect(String),
     NewWindow(String),
+    RunAsAdmin(String),
     /// Taskbar semantics on this window: focus, minimize when focused, restore when minimized.
     Activate(i64),
     /// From a preview card: bring that window to the front (restoring it).
@@ -461,6 +462,8 @@ pub struct Dock {
     pub placed: f32,
     /// A second command an action asked for (Â« Ã‰pingler au dock et au menu DÃ©marrer Â»).
     pub pending_cmd: Option<Command>,
+    /// Widget side effects chosen in the dock's own menu (hidden icons, Start power): sent with the next frame.
+    pending_acts: Vec<Act>,
 }
 
 fn approach(v: &mut f32, target: f32, k: f32, eps: f32) -> bool {
@@ -616,6 +619,7 @@ impl Dock {
             start_list: None,
             placed: 0.0,
             pending_cmd: None,
+            pending_acts: Vec::new(),
             fold: None,
             scroll: [0.0; 2],
             views: [None, None],
@@ -905,6 +909,11 @@ impl Dock {
     }
 
     /// The capsule as drawn now.
+    /// Auto-hide progress, 0 = at rest, 1 = fully away (the perf log and the tests read it).
+    pub fn slide_amount(&self) -> f32 {
+        self.slide
+    }
+
     pub fn pill(&self) -> [f32; 4] {
         self.pill_of(self.pill_w)
     }
@@ -1481,15 +1490,13 @@ impl Dock {
             // Hover: a white lift whatever the theme (its own hover colour over the cover read pink).
             t.card_hover = [1.0, 1.0, 1.0, 0.2];
             t.track[3] *= 0.5;
-            // A dark cover: white type on it.
-            let p = self.ambient.unwrap_or([[1.0; 3]; 3]);
-            let lum = p.iter().map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).sum::<f32>() / 3.0;
-            if lum < 0.45 {
+            // The cover is dimmed (`cover_frame`): white type on it, whatever the cover.
+            {
                 t.text = [1.0, 1.0, 1.0, 1.0];
                 t.muted = [1.0, 1.0, 1.0, 0.9];
                 t.faint = [1.0, 1.0, 1.0, 0.72];
                 // A faint smoke under the tiles so the type holds over the cover's bright patches.
-                t.card = [0.0, 0.0, 0.0, 0.16];
+                t.card = [0.0, 0.0, 0.0, 0.24];
                 // Menus and flyouts keep their own background: a dark one under the white type, never white on white.
                 t.menu = [0.09, 0.09, 0.1, 0.94];
             }
@@ -1692,7 +1699,7 @@ impl Dock {
         let over = in_capsule(pill, self.radius(), self.cursor);
         let slots: Vec<(usize, f32, f32)> = self.layout.slots();
         let strip: Vec<(f32, f32)> = slots.iter().map(|&(i, _, w)| (pill[2] / 2.0 + self.pos.get(&self.key(Node::App(i))).copied().unwrap_or(0.0) - w / 2.0, w)).collect();
-        let bulge = if self.settings.glass_bulge && !crate::motion::reduced() { magnify::GLASS_BULGE } else { 0.0 };
+        let bulge = if self.settings.glass_bulge { magnify::GLASS_BULGE } else { 0.0 };
         let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
         let km = 1.0 - (-dt * magnify::SPRING).exp();
         let calm = self.drag.is_none() && self.pin_slot.is_none() && !self.groups.busy() && !self.folders.busy() && self.wdrag.is_none() && self.menu.is_none();
@@ -1867,7 +1874,15 @@ impl Dock {
         let inline_lyric = if inline { self.lyrics.inline_line(&self.widgets.data, lyric_now) } else { None };
         let mut wf = widgets::Frame { painter: &mut p, inline_lyric, backdrop: None, tooltip: None, acts, moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
-        let (acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
+        let (mut acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
+        // A widget asked for the glass menu (a hidden icon's right click, Start's power button): opened at the cursor.
+        if let Some(req) = acts.iter().position(|a| matches!(a, Act::TrayMenu(..) | Act::PowerMenu)).map(|i| acts.remove(i)) {
+            self.open_popup(req, m, s);
+            // One more frame: its icons load on this one.
+            moving = true;
+        }
+        acts.retain(|a| !matches!(a, Act::TrayMenu(..) | Act::PowerMenu));
+        acts.append(&mut self.pending_acts);
         moving |= wmoving;
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
@@ -2466,7 +2481,8 @@ impl Dock {
             let media = self.widgets.items.get(*k).is_some_and(|it| it.widget == "media");
             let dy = if self.top() { p.1 - at.1 } else { at.1 - p.1 };
             let outward = dy > 12.0 && (dy > (p.0 - at.0).abs() || self.side());
-            if self.widgets.input.active.is_none() && self.wdrag.is_none() && outward && (media || (!locked && !self.side())) {
+            if self.widgets.input.active.is_none() && outward && (media || (!locked && !self.side())) {
+                self.wdrag = None;
                 self.pull = Some(Pull { k: *k, at: *at, out: away > PULL_OUT });
                 self.widgets.close();
                 return;
@@ -2622,7 +2638,7 @@ impl Dock {
             let edge = if self.rtl() { r[0] } else { r[0] + r[2] };
             (p.0 - edge).abs() <= EDGE && p.1 >= r[1] && p.1 <= r[1] + r[3]
         };
-        if let Some(node) = self.layout.get(Node::Start) {
+        if let Some(node) = self.layout.get(Node::Start).filter(|_| !self.settings.lock_bar_size) {
             if near(self.rect_of(&Key::Start, node.w)) {
                 return Some(Resize { tiles: self.settings.start_button_width as f32, x: p.0, frame: None, widget: None, bar: None });
             }
@@ -2644,7 +2660,7 @@ impl Dock {
     /// A handle that resizes the whole bar: either end or the inner rim of the resting capsule (the bulge and the
     /// magnified icons move the drawn one, so the resting shape is used, with a generous band on both sides).
     fn bar_handle(&self, p: (f32, f32)) -> Option<Resize> {
-        if self.settings.side() || self.settings.full_bar() {
+        if self.settings.side() || self.settings.full_bar() || self.settings.lock_bar_size {
             return None;
         }
         let r = self.target_pill();
@@ -2844,6 +2860,15 @@ impl Dock {
                     }
                     return None;
                 }
+                // Restart / Shut down: the row asks first (« Restart now? »), the menu stays open.
+                if matches!(action, Action::Restart | Action::Shutdown) {
+                    let label = Self::confirm_label(self.lang, action);
+                    if let Some(m) = self.menu.as_mut() {
+                        m.entries[row].action = if action == Action::Restart { Action::RestartConfirm } else { Action::ShutdownConfirm };
+                        m.entries[row].label = label;
+                    }
+                    return None;
+                }
                 self.menu = None;
                 return self.act(target, action);
             }
@@ -2878,7 +2903,7 @@ impl Dock {
                     (!a.windows.is_empty()).then(|| Command::Kill(a.windows.iter().map(|w| w.hwnd).collect()))
                 }
                 // Middle click on a widget: it melts out of the bar, like « Retirer ».
-                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) => self.remove_widget(k),
+                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) && !self.settings.lock_widgets => self.remove_widget(k),
                 _ => None,
             },
         }
@@ -3010,6 +3035,47 @@ impl Dock {
         // The launcher reads the held keys itself. Start the configured target even when it has a window open.
         self.last_modified_click = Some(LastModifiedClick { id, modifiers: click.modifiers, at, time: now });
         Some(Command::LaunchDirect(target))
+    }
+
+    /// The glass menu for a widget's own popup (`Act::TrayMenu`, `Act::PowerMenu`), at the cursor, over its flyout.
+    fn open_popup(&mut self, req: Act, m: &mut dyn Measure, s: f32) {
+        let ui = |key: &'static str| i18n::ui(self.lang, key);
+        let e = |action: Action, label: &'static str, sep: bool| menu::Entry { action, label, icon: ' ', enabled: true, separator_before: sep };
+        let (target, entries, extra) = match req {
+            Act::TrayMenu(id, pin, pinned, has_menu) => {
+                let mut v = vec![if pinned { e(Action::Unpin, ui("tray.unpin"), false) } else { e(Action::Pin, ui("tray.pin"), false) }];
+                if has_menu {
+                    v.push(e(Action::AppMenu, ui("tray.appMenu"), true));
+                }
+                v.push(e(Action::Open, ui("tray.open"), !has_menu));
+                v.push(e(Action::Settings, ui("tray.settings"), false));
+                v.push(e(Action::Quit, ui("tray.quit"), true));
+                (Target::Tray { id, pin }, v, Vec::new())
+            }
+            Act::PowerMenu => {
+                let v = vec![
+                    e(Action::Lock, ui("sysmenu.lock"), false),
+                    e(Action::Sleep, ui("sysmenu.sleep"), false),
+                    e(Action::Restart, ui("sysmenu.restart"), true),
+                    e(Action::Shutdown, ui("sysmenu.shutdown"), false),
+                ];
+                (Target::Power, v, vec![Self::confirm_label(self.lang, Action::Restart), Self::confirm_label(self.lang, Action::Shutdown)])
+            }
+            _ => return,
+        };
+        self.close_preview();
+        let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
+        let label_w = entries.iter().map(|e| e.label).chain(extra).map(|l| m.measure(l, style)[0] / s).fold(0.0, f32::max);
+        self.menu = Some(Menu::placed(target, entries, label_w, self.cursor, self.window, self.rtl(), self.top()));
+    }
+
+    /// The question a Restart / Shut down row turns into: « Restart now? » (the first sentence of the confirmation).
+    fn confirm_label(lang: Lang, action: Action) -> &'static str {
+        let full = i18n::ui(lang, if action == Action::Restart { "sysmenu.confirmRestart" } else { "sysmenu.confirmShutdown" });
+        match full.find(['?', '？', '؟']) {
+            Some(i) => menu::intern(full[..i + full[i..].chars().next().map_or(1, char::len_utf8)].to_string()),
+            None => full,
+        }
     }
 
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {
@@ -3168,6 +3234,39 @@ impl Dock {
     }
 
     fn act(&mut self, target: Target, action: Action) -> Option<Command> {
+        // A hidden icon's menu: run by the widgets' side effects, never the dock's own Open / Settings / Quit.
+        if let Target::Tray { id, pin } = &target {
+            use lucent_core::win32::tray_icons::Action as T;
+            let act = match action {
+                Action::Pin => Act::TrayPin(pin.clone(), true),
+                Action::Unpin => Act::TrayPin(pin.clone(), false),
+                Action::AppMenu => Act::Tray(id.clone(), T::Menu),
+                Action::Open => Act::Tray(id.clone(), T::Open),
+                Action::Settings => Act::Tray(id.clone(), T::Settings),
+                Action::Quit => Act::Tray(id.clone(), T::Quit),
+                _ => return None,
+            };
+            // The card stays open under the app's own menu (it closes with the next click elsewhere, as any menu), and
+            // after Quit (several apps can be quit in a row) or a pin change; Open / Settings are done with it.
+            if matches!(action, Action::Open | Action::Settings) {
+                self.widgets.close();
+            }
+            self.pending_acts.push(act);
+            return None;
+        }
+        if target == Target::Power {
+            use lucent_core::win32::power::PowerAction as P;
+            let a = match action {
+                Action::Lock => P::Lock,
+                Action::Sleep => P::Sleep,
+                Action::RestartConfirm => P::Restart,
+                Action::ShutdownConfirm => P::Shutdown,
+                _ => return None,
+            };
+            self.widgets.close();
+            self.pending_acts.push(Act::Power(a));
+            return None;
+        }
         match (&target, action) {
             (Target::App(id), Action::CreateGroup) => {
                 self.widgets.close();
@@ -3226,6 +3325,7 @@ impl Dock {
             (Action::Open, Some(a)) if a.is_folder => a.folder_path().map(|path| Command::LaunchDirect(path.to_owned())),
             (Action::Open, Some(a)) => a.launch_path.clone().map(Command::Launch),
             (Action::NewWindow, Some(a)) => a.launch_path.clone().map(Command::NewWindow),
+            (Action::RunAsAdmin, Some(a)) => a.launch_path.clone().map(Command::RunAsAdmin),
             (Action::Close, Some(a)) => Some(Command::Close(a.windows.iter().map(|w| w.hwnd).collect())),
             (Action::EndTask, Some(a)) if !a.windows.is_empty() => Some(Command::Kill(a.windows.iter().map(|w| w.hwnd).collect())),
             (Action::Pin, Some(a)) => a.launch_path.clone().map(|target| Command::Pin { target, name: a.name.clone(), icon_key: a.icon_key.clone() }),
@@ -3648,6 +3748,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sideways_drag_lets_go_when_the_widget_is_pulled_off_the_bar() {
+        let mut d = dock(Lang::En);
+        // The default layout is all auto-width; make the first tile a widget that can stand alone.
+        d.widgets.items[0].span = Span::One;
+        d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        let k = 0;
+        let p = d.target_pill();
+        let at = (p[0] + p[2] / 2.0, p[1] + p[3] / 2.0);
+        d.press = Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left, app_click: None });
+        // Along the bar first, then up and out: the pull takes over from the sideways drag.
+        d.pointer_move((at.0 + 40.0, at.1));
+        assert!(d.wdrag.is_some(), "the sideways drag starts");
+        d.pointer_move((at.0 + 40.0, at.1 - 100.0));
+        assert!(d.pull.is_some(), "dragging up pulls the widget off");
+        d.pointer_move((at.0 + 40.0, at.1 - 400.0));
+        assert!(d.pull.as_ref().is_some_and(|pl| pl.out), "past the rim it leaves the bar");
+        assert!(d.tear_off().is_some(), "the widget floats");
+        assert!(d.wdrag.is_none(), "the sideways drag went with it, it cannot keep the next widget");
+        assert!(!d.holds_pointer(), "nothing holds the bar open");
+    }
+
+    #[test]
     fn the_stone_covers_the_button_without_stretching() {
         for aspect in [1.0, 2.5, 20.0, 30.0] {
             let [u0, v0, u1, v1] = stone_uv(aspect);
@@ -3662,6 +3784,23 @@ mod tests {
         for id in ["beige", "obsidian", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "black", "liquid-glass"] {
             let m = crate::ui::icons::load_media(widgets::brand::stone_image(id).unwrap(), 128).unwrap();
             assert!((m.w as f32 / m.h as f32 - STONE_ASPECT).abs() < 0.01, "{id}");
+        }
+    }
+
+    #[test]
+    fn weather_follows_the_dock_palette_when_switching_themes() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "weather".into(), widget: "weather".into(), span: Span::Two }]);
+        d.widgets.data.apply("provider:update", serde_json::json!({
+            "id": "weather", "status": "ok", "data": {"current": 23, "city": "Oslo", "isDay": true}
+        }));
+        for theme in ["frost", "obsidian", "liquid-glass"] {
+            d.apply_settings(Settings { theme: theme.into(), ..d.settings.clone() }, Lang::En);
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            for (label, color) in [("23°", d.theme.text), ("Oslo", d.theme.muted)] {
+                let t = frame.texts.iter().find(|t| t.text.contains(label)).expect("weather label");
+                assert_eq!(&t.color[..3], &color[..3], "{theme} {label}");
+            }
         }
     }
 
@@ -3796,12 +3935,13 @@ mod tests {
         assert_eq!({ let p = centre(&d, "c"); click(&mut d, Button::Right, p) }, None);
         let menu = d.menu.clone().expect("open");
         assert_eq!(d.frame(1.0 / 60.0, &mut Fixed, 1.0).context_menu, Some(menu.rect));
-        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::CreateGroup, Action::AppIcon, Action::Uninstall]);
-        let row = menu.rows[1];
+        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::CreateGroup, Action::AppIcon, Action::Uninstall]);
+        let row = menu.rows[2];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
         assert!(d.menu.is_none());
         { let p = centre(&d, "c"); click(&mut d, Button::Right, p) };
-        let row = d.menu.as_ref().unwrap().rows[2];
+        let menu = d.menu.as_ref().unwrap();
+        let row = menu.rows[menu.entries.iter().position(|e| e.action == Action::EndTask).unwrap()];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Kill(vec![8, 9])));
         assert!(d.menu.is_none());
         // Start button menu: its picture, then the dock entries (Â« Add Widgetsâ€¦ Â», Â« Restore and quit Â»).
@@ -4136,7 +4276,11 @@ mod tests {
         }
         let frame = d.frame(1.0, &mut Fixed, 1.0);
         let card = frame.flyout_backdrop.unwrap().rect;
-        assert_eq!([card[2], card[3]], [236.0, 52.0]);
+        // Five scaled cells, four gaps and the card padding, without a second header.
+        let cell = d.size.icon * 0.933;
+        let gap = d.size.icon * 0.25;
+        assert!((card[2] - (5.0 * cell + 4.0 * gap + 56.0)).abs() < 0.01);
+        assert!((card[3] - (cell + 24.0)).abs() < 0.01);
         assert!(frame.tooltip.is_none());
         let glyph = widgets::ui::glyph::LAYERS.to_string();
         let icon = frame.texts.iter().find(|t| t.text == glyph).unwrap();
@@ -4159,7 +4303,8 @@ mod tests {
             d.frame(1.0, &mut Fixed, 1.0);
         }
         let [_, _, w, h] = d.frame(1.0, &mut Fixed, 1.0).flyout_backdrop.unwrap().rect;
-        assert_eq!([w, h], [236.0, 90.0]);
+        assert_eq!(w, card[2]);
+        assert!((h - card[3] - cell - gap).abs() < 0.01);
     }
 
     #[test]

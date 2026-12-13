@@ -8,7 +8,10 @@ use lucent_core::i18n::{self, Dock, Lang};
 pub enum Action {
     Open,
     NewWindow,
+    /// « Exécuter en tant qu'administrateur » (Windows asks through its UAC prompt).
+    RunAsAdmin,
     Close,
+    /// « Fin de tâche »: ends the app's processes, like Task Manager (the middle click does the same).
     EndTask,
     Pin,
     Unpin,
@@ -59,6 +62,15 @@ pub enum Action {
     PosTop,
     PosLeft,
     PosRight,
+    /// A background app's own right-click menu (hidden icons).
+    AppMenu,
+    /// Start menu power choices; Restart / Shut down ask once more in place (the row becomes the question).
+    Lock,
+    Sleep,
+    Restart,
+    Shutdown,
+    RestartConfirm,
+    ShutdownConfirm,
 }
 
 /// The four edges for the bar's own menu, the current one checked; `position` is `Settings::position`.
@@ -89,6 +101,10 @@ pub enum Target {
     /// The Start button.
     Start,
     Dock,
+    /// A hidden icon (notification area app): its tray id and its pin name.
+    Tray { id: String, pin: String },
+    /// The Start menu's power button.
+    Power,
 }
 
 pub const ROW_H: f32 = 32.0;
@@ -114,8 +130,9 @@ impl Action {
         Some(match self {
             Action::Open => "external-link",
             Action::NewWindow => "app-window",
+            Action::RunAsAdmin => "shield",
             Action::Close => "x",
-            Action::EndTask => "power",
+            Action::EndTask => "circle-x",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
             Action::CreateGroup => "layers",
@@ -138,6 +155,11 @@ impl Action {
             Action::AppIconReset => "image",
             Action::TaskManager => "activity",
             Action::Undo => "undo-2",
+            Action::AppMenu => "list",
+            Action::Lock => "lock",
+            Action::Sleep => "moon",
+            Action::Restart | Action::RestartConfirm => "rotate-cw",
+            Action::Shutdown | Action::ShutdownConfirm => "power",
             Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight | Action::StartSquare | Action::StartCircle | Action::StartOval => return None,
         })
     }
@@ -160,10 +182,13 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
     } else {
         entry(Action::Open, i18n::dock(lang, Dock::Open), '\u{E8A7}', can_launch, false)
     }];
+    if can_launch {
+        e.push(entry(Action::RunAsAdmin, i18n::ui(lang, "menu.runAsAdmin"), '\u{E7EF}', true, false));
+    }
     if windows > 0 {
         let label = i18n::dock(lang, if windows == 1 { Dock::CloseWindow } else { Dock::CloseWindows });
         e.push(entry(Action::Close, label, '\u{E711}', true, false));
-        e.push(entry(Action::EndTask, i18n::bi(lang, "Fin de tâche", "End Task"), '\u{E7E8}', true, false));
+        e.push(entry(Action::EndTask, i18n::ui(lang, "menu.endTask"), '\u{E74D}', true, false));
     }
     e.push(if pinned {
         entry(Action::Unpin, i18n::dock(lang, Dock::Unpin), '\u{E77A}', true, true)
@@ -338,11 +363,12 @@ mod tests {
     #[test]
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
-        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::Pin, Action::CreateGroup, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::EndTask, Action::Unpin, Action::CreateGroup, Action::Uninstall]);
-        assert_eq!(app_entries(Lang::En, 2, true, true)[1].label, "Close all windows");
+        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::CreateGroup, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::CreateGroup, Action::Uninstall]);
+        assert_eq!(app_entries(Lang::En, 2, true, true)[2].label, "Close all windows");
         let german = app_entries(Lang::De, 1, false, false);
-        assert_eq!((german[2].label, german[2].enabled), ("Task beenden", true));
+        let end_task = german.iter().find(|e| e.action == Action::EndTask).unwrap();
+        assert_eq!((end_task.label, end_task.enabled), ("Task beenden", true));
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));

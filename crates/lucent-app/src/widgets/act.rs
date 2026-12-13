@@ -58,6 +58,10 @@ pub enum Act {
     Tray(String, tray_icons::Action),
     /// Keep a hidden icon on the bar, or not (`tray_pinned` name).
     TrayPin(String, bool),
+    /// Not run: the dock opens its glass menu for this hidden icon, at the cursor (id, pin name, pinned, own menu).
+    TrayMenu(String, String, bool, bool),
+    /// Not run: the dock opens its glass menu with the power choices, at the cursor.
+    PowerMenu,
     /// Windows' notification center: one gone, all gone.
     NoteDismiss(u32),
     NotesClear,
@@ -71,6 +75,8 @@ pub enum Act {
     Open(String),
     /// A typed local path (folder -> Explorer, file -> revealed).
     OpenPath(String),
+    /// « Exécuter en tant qu'administrateur » (Windows asks through its UAC prompt).
+    RunAsAdmin(String),
     OpenRecent(String),
     Desktop(usize),
     NewDesktop,
@@ -88,8 +94,8 @@ pub enum Act {
     Rates,
     /// Windows' dark mode on / off (Quick Toggles).
     DarkMode(bool),
-    /// Gaming Hub: a URI, shortcut or program, with the arguments some launchers need (Riot).
-    LaunchGame(String, String),
+    /// The media tile's corner button: the playing app's window (its SMTC source id).
+    ShowPlayer(String),
     /// The launcher: an app of the index added (path, name), Windows' Open dialog for a program or shortcut (owner,
     /// title), an added app taken out.
     GameAdd(String, String),
@@ -107,8 +113,8 @@ pub enum Act {
     AppIconReset(String),
     /// Put one more widget of this kind at the end of the dock (main.rs, topic `widget:add`).
     AddWidget(&'static str),
-    /// Synced lyrics of a track (artist, title, album, duration in s): answers `lyrics` with `{ key, lines }`.
-    Lyrics(String, String, String, i64),
+    /// Synced lyrics of a track (artist, title, album, duration in ms, sourceApp): answers `lyrics` with `{ key, lines }`.
+    Lyrics(String, String, String, i64, String),
     /// Todos of one list (the widget instance); every change answers with `todos:<list>`.
     LoadTodos(String),
     TodoAdd(String, String),
@@ -157,9 +163,13 @@ pub enum Act {
     LoadNote(String),
     /// Every indexed app, A to Z (`apps:all`, the Start menu list).
     AllApps,
-    /// Pin (target, name) / unpin an app on the dock. main.rs runs these: the app list refreshes after.
+    /// Pin (target, name) an app on the dock. main.rs runs it: the app list refreshes after.
     Pin(String, String),
-    Unpin(String),
+    /// Pin (target, name) / unpin on the Start menu's « Pinned » grid only (any app, file or folder). main.rs runs these.
+    PinStart(String, String),
+    UnpinStart(String),
+    /// A Start pin's tile colour (target, `#rrggbb`, or "" for none). main.rs saves it in the pin list.
+    StartPinColor(String, String),
     /// Run an app's uninstaller (launch target, name); a Store app is removed.
     Uninstall(String, String),
     /// Profiles: an operation (main.rs), or a read into `profiles` ({ active, names, changed }).
@@ -257,7 +267,8 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::Recent => value(&recent::list(12)),
         Need::Games => value(&games::launcher(host.db())),
         Need::KeyboardLayouts => value(&telemetry::keyboard_layouts()),
-        Need::Wifi => wifi::list(false).map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
+        // The list is read while someone looks at it: a fresh scan at most every 20 s (results land a few seconds later).
+        Need::Wifi => wifi::list(wifi::scan_due()).map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
         Need::Bluetooth => bluetooth::devices().map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
         Need::Batteries => {
             // A device that tells no charge is listed too (`battery` null): the flyout says so.
@@ -266,7 +277,7 @@ fn fetch(need: Need, host: &HostRef) -> Value {
             // An Xbox pad over Bluetooth is already there, with its exact charge.
             if !l.iter().any(|d| d["kind"] == "controller" && d["battery"].is_number()) {
                 l.retain(|d| d["kind"] != "controller" || !d["name"].as_str().is_some_and(|n| n.to_lowercase().contains("xbox")));
-                l.extend(bluetooth::xbox_pads().into_iter().map(|b| serde_json::json!({ "name": "Xbox Controller", "kind": "controller", "battery": b, "charging": false, "about": true })));
+                l.extend(bluetooth::xbox_pads().into_iter().map(|b| serde_json::json!({ "name": "Controller", "kind": "controller", "battery": b, "charging": false, "about": true })));
             }
             // Known charges first: the tile shows the first ones.
             l.sort_by_key(|d| d["battery"].is_null());
@@ -586,7 +597,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ClipPin(id, p) => emit("clipboard:changed", value(&clipboard::set_pinned(id, p))),
         Act::ClipDelete(id) => emit("clipboard:changed", value(&clipboard::delete(id))),
         Act::ClipClear => emit("clipboard:changed", value(&clipboard::clear())),
-        Act::Lyrics(artist, title, album, dur) => {
+        Act::Lyrics(artist, title, album, dur_ms, source) => {
             let key = lyrics_key(&artist, &title);
             if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
                 emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
@@ -594,7 +605,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             }
             let host = host.clone();
             rt.spawn(async move {
-                let lines = match lucent_core::providers::lyrics::fetch(&artist, &title, &album, dur).await {
+                let lines = match lucent_core::providers::lyrics::fetch_for(&source, &artist, &title, &album, dur_ms).await {
                     Ok(l) => l,
                     Err(e) => {
                         // Offline or LRCLIB down: no line, retried on the next track.
@@ -602,13 +613,17 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                         return;
                     }
                 };
+                let is_spotifast = lucent_core::providers::spotifast::is_spotifast_aumid(&source);
+                let cacheable = !lines.is_empty() || !is_spotifast;
                 let lines = value(&lines);
-                if let Ok(mut c) = LYRICS.lock() {
-                    // A small cache: the same tracks come back, the rest is cheap to ask again.
-                    if c.len() >= 64 {
-                        c.clear();
+                if cacheable {
+                    if let Ok(mut c) = LYRICS.lock() {
+                        // A small cache: the same tracks come back, the rest is cheap to ask again.
+                        if c.len() >= 64 {
+                            c.clear();
+                        }
+                        c.insert(key.clone(), lines.clone());
                     }
-                    c.insert(key.clone(), lines.clone());
                 }
                 host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
             });
@@ -750,6 +765,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Usb);
             })
         }
+        Act::TrayMenu(..) | Act::PowerMenu => {}
         Act::Tray(id, action) => {
             let poller = poller.clone();
             slow("tray", move || {
@@ -775,6 +791,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Launch(t) => slow("launch", move || report("launch", apps_enum::launch(&t))),
         Act::BatterySaver(on) => slow("saver", move || report("battery saver", lucent_core::win32::power::set_battery_saver(on))),
         Act::Open(t) => slow("open", move || report("open", apps_enum::shell_open(&t, None))),
+        Act::RunAsAdmin(t) => slow("launch", move || report("run as administrator", apps_enum::launch_elevated(&t))),
         Act::OpenPath(p) => slow("open", move || report("open path", app_search::open_path(&p))),
         Act::OpenRecent(p) => slow("recent", move || report("recent", recent::open(&p))),
         Act::Desktop(i) => {
@@ -813,7 +830,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names(), "changed": changed }));
         }
         Act::Profile(_) => {}
-        Act::Pin(..) | Act::Unpin(_) | Act::LucentSettings | Act::Toast(_) => {}
+        Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
         Act::Secret(name, v) => {
             report("secret", secrets::set(host.db(), name, &v));
             emit("secrets", value(&secrets::names(host.db())));
@@ -890,7 +907,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 report("launch game", open_game(&target, &args));
             })
         }
-        Act::LaunchGame(target, args) => slow("game", move || report("launch game", open_game(&target, &args))),
+        Act::ShowPlayer(source) => slow("player", move || report("show player", apps_enum::show_player(&source))),
         Act::DarkMode(on) => slow("dark mode", move || report("dark mode", lucent_core::win32::color_mode::set_dark(on))),
         Act::AppIconReset(id) => {
             if let Some(name) = host.settings().app_icons.get(&id).cloned() {
