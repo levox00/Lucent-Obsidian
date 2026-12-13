@@ -63,7 +63,7 @@ struct Tray {
 }
 
 /// `C:\…\UniKeyNT.exe` -> `unikeynt`, as `tray_pinned` stores it.
-fn pin_name(icon: &Value) -> String {
+pub(crate) fn pin_name(icon: &Value) -> String {
     let exe = text(icon, "exe").to_lowercase();
     let file = exe.rsplit(['\\', '/']).next().unwrap_or_default();
     file.strip_suffix(".exe").unwrap_or(file).to_string()
@@ -76,9 +76,13 @@ fn kept<'a>(cx: &Cx<'a>) -> Vec<&'a Value> {
 }
 
 /// What the app shows now, else the picture of the last listing.
+pub(crate) fn picture<'a>(data: &'a super::data::Data, icon: &'a Value) -> Option<&'a str> {
+    let live = data.get(&format!("tray:icon:{}", text(icon, "exe").to_ascii_lowercase()));
+    live.as_str().or_else(|| icon.get("iconPng").and_then(Value::as_str))
+}
+
 fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {
-    let live = ui.cx.data.get(&format!("tray:icon:{}", text(icon, "exe").to_lowercase()));
-    let png = live.as_str().or_else(|| icon.get("iconPng").and_then(Value::as_str));
+    let png = picture(ui.cx.data, icon);
     if !png.is_some_and(|png| ui.native_png_icon(png, r)) {
         let muted = ui.t().muted;
         ui.glyph(glyph::LAYERS, r[2] * 0.68, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, muted);
@@ -141,6 +145,41 @@ fn eject_status(ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
     18.0
 }
 
+pub(crate) fn click_action(last: &mut Option<(String, std::time::Instant)>, icon: &Value) -> Act {
+    let id = text(icon, "id").to_owned();
+    let double = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+    let again = flag(icon, "hasMenu") && last.take().is_some_and(|(c, at)| c == id && at.elapsed() < double);
+    if !again {
+        *last = Some((id.clone(), std::time::Instant::now()));
+    }
+    Act::Tray(id, if again { Action::DoubleClick } else { Action::Click })
+}
+
+fn grid_cell(size: &Size, rtl: bool, r: [f32; 4], i: usize) -> [f32; 4] {
+    let (col, row) = (i % COLUMNS, i / COLUMNS);
+    let col = if rtl { COLUMNS - 1 - col } else { col };
+    let x = r[0] + (r[2] - grid_w(size)) / 2.0;
+    let stride = cell(size) + gap(size);
+    [x + col as f32 * stride, r[1] + row as f32 * stride, cell(size), cell(size)]
+}
+
+pub(crate) fn icons(data: &super::data::Data) -> impl Iterator<Item = &Value> {
+    data.get("tray").as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf"))
+}
+
+/// The pointer is already unfolded into the same virtual space as the card.
+pub(crate) fn hit(widgets: &super::Widgets, size: &Size, rtl: bool, p: (f32, f32)) -> Option<String> {
+    let f = widgets.flyout.as_ref()?;
+    if f.closing || f.alpha <= 0.5 || widgets.items.get(f.index)?.widget != "hidden-tray" || !super::ui::inside(f.rect, p) {
+        return None;
+    }
+    let mut r = f.rect;
+    r[1] += super::FLYOUT_PAD;
+    let (_, icon) = icons(&widgets.data).enumerate().find(|(i, _)| super::ui::inside(grid_cell(size, rtl, r, *i), p))?;
+    let id = text(icon, "id");
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 /// Size of a kept icon and its slot.
 fn pin_size(size: &Size) -> (f32, f32) {
     let icon = (size.icon * 0.72).round();
@@ -174,12 +213,7 @@ impl DockWidget for Tray {
                 }
             }
             if ui.clicked(b) {
-                let double = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
-                let again = flag(icon, "hasMenu") && self.clicked.take().is_some_and(|(c, at)| c == id && at.elapsed() < double);
-                if !again {
-                    self.clicked = Some((id.clone(), std::time::Instant::now()));
-                }
-                ui.act(Act::Tray(id, if again { Action::DoubleClick } else { Action::Click }));
+                ui.act(click_action(&mut self.clicked, icon));
             }
         }
         let r = [ui.at(r, r[2] - chevron, chevron), r[1], chevron, r[3]];
@@ -200,7 +234,7 @@ impl DockWidget for Tray {
         let cx = ui.cx;
         let (muted_c, hover_c) = (cx.theme.muted, cx.theme.card_hover);
         let tray = cx.data.get("tray");
-        let icons: Vec<&Value> = tray.as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf")).collect();
+        let icons: Vec<&Value> = icons(cx.data).collect();
         let mut y = r[1];
         let (cell, gap, u) = (cell(&cx.size), gap(&cx.size), unit(&cx.size));
         if icons.is_empty() {
@@ -208,12 +242,8 @@ impl DockWidget for Tray {
             y += 24.0 * u;
         }
         // The dock renders the hovered name in a separate tooltip above the grid.
-        let gx = r[0] + (r[2] - grid_w(&cx.size)) / 2.0;
         for (i, icon) in icons.iter().enumerate() {
-            let (col, row) = (i % COLUMNS, i / COLUMNS);
-            // Reading order: the first icon at the reading start.
-            let col = if cx.rtl { COLUMNS - 1 - col } else { col };
-            let b = [gx + col as f32 * (cell + gap), y + row as f32 * (cell + gap), cell, cell];
+            let b = grid_cell(cx.size, cx.rtl, r, i);
             let id = text(icon, "id").to_string();
             if ui.hovered(b) {
                 ui.quad(Quad::new(b[0] - 3.0 * u, b[1] - 3.0 * u, b[2] + 6.0 * u, b[3] + 6.0 * u, hover_c).radius(8.0 * u));

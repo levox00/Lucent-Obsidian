@@ -17,6 +17,7 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 - **Music on the bar.** The bar takes the colours of the cover and moves with the sound. Drag the media widget from the bar onto the desktop to place the floating player. Locked widgets stay on the bar. You can also turn on **Settings → Music → Floating player** without a media widget. Enable **Show lyrics** for synced lines in the player when available. Right-click the player to close it and return any detached widget to the bar.
 - **Volume by scrolling.** Turn the wheel over an app's icon or over the music to change that app's volume only.
 - **Pin by dragging.** Drag shortcuts (`.lnk` or `.url`), programs (`.exe`) or folders from the desktop or Explorer onto the bar. Release at the insertion marker to pin them. Keep the originals in place so the pins can open them.
+- **Tray icons.** Open Hidden icons and drag an icon between apps on the dock. Release at the insertion line, or press Esc to cancel. Drag it again to reorder it. Clicks still go to the tray app. Right-click for its menu or choose **Remove from the bar**. If the icon goes offline, its position is saved until it returns. For a compact icon beside the chevron, right-click an unpinned icon in Hidden icons and choose **Keep on the bar**.
 - **Live folders.** Drag a folder from Explorer or right-click the bar and choose “Pin folder…”. Click its icon to browse the latest files and subfolders, sorted by modification time. Scroll for older items, click a file to open it or drag it to another app to copy it. “Open in Explorer” opens the current directory. Folder shortcuts still open in Explorer.
 - **Desktop folders.** Pull a pinned directory away from the bar to place a tile on your desktop. Tiles stay behind your apps and leave the keyboard focus where it is. Each tile follows the theme of the dock on that screen and previews up to four recent items. Click to browse subfolders and open files or apps. Opening another tile, clicking ×, pressing Esc or clicking outside folds the first one back up. Game mode hides the tiles and releases their previews until you return.
   - Right-click to switch between **Content preview** and **Folder icon** or choose **Remove from desktop**. The original folder and dock pin stay intact. **Liquid Glass → Icons grow on hover** controls both dock icons and individual folder previews.
@@ -40,7 +41,7 @@ Run the fork installer above. Lucent Obsidian takes the place of the old app and
 
 If you installed Lucent with the `.msi` file, Windows asks for administrator rights to remove it.
 
-Not in Lucent Obsidian yet: tray icons kept on the bar and custom CSS. [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6) stays available if you need them.
+Custom CSS is still available in [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6).
 
 ## Good to know
 

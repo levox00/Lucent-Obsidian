@@ -31,6 +31,7 @@ use crate::group_pins::Edit;
 
 mod groups;
 mod live_folders;
+pub(crate) mod tray_pins;
 pub(crate) use live_folders::desktop;
 
 /// Transparent canvas around the pill (`MAG_HEADROOM` + the pill's 1 px border, as around the WebGL canvas).
@@ -111,6 +112,7 @@ pub enum Command {
     Unpin(String),
     /// The new `appOrder`.
     SaveOrder(Vec<String>),
+    TrayOrder { order: Vec<String>, compact: String },
     Settings,
     /// Undo the last change to the bar (main.rs keeps the history).
     Undo,
@@ -411,6 +413,8 @@ pub struct Dock {
     press: Option<Press>,
     last_modified_click: Option<LastModifiedClick>,
     drag: Option<Drag>,
+    tray_press: Option<tray_pins::TrayPress>,
+    last_tray_click: Option<(String, Instant)>,
     /// Gap in the app strip for an incoming Explorer drop.
     pin_slot: Option<usize>,
     groups: groups::Groups,
@@ -601,6 +605,8 @@ impl Dock {
             press: None,
             last_modified_click: None,
             drag: None,
+            tray_press: None,
+            last_tray_click: None,
             pin_slot: None,
             groups: groups::Groups::default(),
             folders: live_folders::Folders::default(),
@@ -951,7 +957,7 @@ impl Dock {
 
     /// A press or a drag holds the mouse whatever is under it.
     pub fn holds_pointer(&self) -> bool {
-        self.folders.pressed() || self.groups.pressed() || self.sbar.is_some() || self.press.is_some() || self.drag.is_some() || self.preview_press.is_some() || self.widgets.input.active.is_some() || self.grab.is_some() || self.resize.is_some() || self.pull.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some()
+        self.tray_press.is_some() || self.folders.pressed() || self.groups.pressed() || self.sbar.is_some() || self.press.is_some() || self.drag.is_some() || self.preview_press.is_some() || self.widgets.input.active.is_some() || self.grab.is_some() || self.resize.is_some() || self.pull.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some()
     }
 
     /// Something open keeps an auto-hiding dock on screen: a menu, a preview card, a press or a drag.
@@ -1317,7 +1323,7 @@ impl Dock {
 
     /// Apply a fresh app list (saved order first); returns the icon keys the loader must fetch.
     pub fn set_apps(&mut self, list: Vec<AppEntry>) -> Vec<String> {
-        if self.drag.is_some() || self.groups.dragged().is_some() {
+        if self.drag.is_some() || self.tray_press.is_some() || self.groups.dragged().is_some() {
             self.pending = Some(list);
             return Vec::new();
         }
@@ -1993,7 +1999,7 @@ impl Dock {
         let group = self.groups.panel.or(self.folders.panel);
         quads.append(&mut group_painter.quads);
         texts.append(&mut group_painter.texts);
-        if shows_lyrics && !inline && !self.groups.busy() && !self.folders.busy() && self.pin_slot.is_none() && self.drag.is_none() {
+        if shows_lyrics && !inline && !self.tray_dragging() && !self.groups.busy() && !self.folders.busy() && self.pin_slot.is_none() && self.drag.is_none() {
             // Menus, previews, and app names have priority over the caption on the same part of the screen.
             if self.menu.is_none() && self.preview.is_none() && self.widgets.flyout.is_none() && self.label < 0.02 && self.slide < 0.98 {
                 let edge = lucent_core::win32::dock::DockEdge::parse(&self.settings.position);
@@ -2021,7 +2027,14 @@ impl Dock {
             backdrop.rect = self.to_window(backdrop.rect)?;
             Some(backdrop)
         });
-        let tooltip = if self.menu.is_none() && self.preview.is_none() {
+        let tooltip = if self.tray_dragging() {
+            // Side docks have already folded. Paint the drag feedback in actual window coordinates.
+            let mut overlay = Painter::new(s, self.screen);
+            self.paint_tray_drag(&mut overlay, m);
+            quads.append(&mut overlay.quads);
+            texts.append(&mut overlay.texts);
+            None
+        } else if self.menu.is_none() && self.preview.is_none() {
             let mut overlay = Painter::new(s, self.screen);
             let top = if self.folders.busy() {
                 self.folder_tooltip(&mut overlay, m)
@@ -2204,7 +2217,11 @@ impl Dock {
                     quads.push(self.app_icon(child, x, y, size * 0.46, a));
                 }
             } else if let Some(single) = shown.next() {
-                quads.push(self.app_icon(single, icx, icy, size, a));
+                if single.id.starts_with(tray_pins::PREFIX) && self.icons.peek(&single.icon_key).is_none() {
+                    p.glyph(m, widgets::ui::glyph::LAYERS, size * 0.72, icx, icy, with_alpha(t.text, a));
+                } else {
+                    quads.push(self.app_icon(single, icx, icy, size, a));
+                }
             }
             // Running / focused indicator under the icon, with a soft accent glow on the focused app.
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
@@ -2459,6 +2476,11 @@ impl Dock {
 
     pub fn pointer_move(&mut self, p: (f32, f32)) {
         self.groups.cursor = p;
+        if self.move_tray(p) {
+            self.cursor = self.unfold(p);
+            self.widgets.input.cursor = self.cursor;
+            return;
+        }
         self.groups.move_editor(p);
         self.move_folder_item(p);
         self.move_member(p);
@@ -2669,6 +2691,9 @@ impl Dock {
         }
         if let Some(r) = self.widgets.flyout_rect() {
             if inside(r, p) {
+                if button == Button::Left && self.press_tray(p) {
+                    return;
+                }
                 self.widgets.input.pointer_down(button, p);
                 return;
             }
@@ -2798,6 +2823,9 @@ impl Dock {
 
     pub fn pointer_up(&mut self, button: Button, p: (f32, f32), m: &mut dyn Measure, s: f32) -> Option<Command> {
         self.groups.cursor = p;
+        if button == Button::Left && self.tray_press.is_some() {
+            return self.release_tray(p);
+        }
         if self.folders.pressed() {
             return self.folder_release(button, p);
         }
@@ -2984,7 +3012,7 @@ impl Dock {
     /// Open or close the Start menu (Start button, Win key); true = now open.
     pub fn toggle_start(&mut self) -> bool {
         self.folders.close();
-        if self.groups.dragged().is_some() {
+        if self.tray_press.take().is_some() || self.groups.dragged().is_some() {
             self.finish_app_drag();
         }
         self.groups.close();
@@ -3004,6 +3032,7 @@ impl Dock {
     pub fn dismiss(&mut self) -> bool {
         self.press = None;
         let dragging = self.drag.take().is_some();
+        let tray = self.tray_press.take().is_some();
         self.finish_app_drag();
         let group = self.groups.close();
         let folder = self.folders.close();
@@ -3018,7 +3047,7 @@ impl Dock {
         self.close_preview();
         let flyout = self.widgets.close();
         self.widgets.input.active = None;
-        self.menu.take().is_some() || had || flyout || group || folder || dragging
+        self.menu.take().is_some() || had || flyout || group || folder || dragging || tray
     }
 
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
@@ -3034,7 +3063,8 @@ impl Dock {
         let slot = slot?;
         let to = slot - usize::from(slot > d.from);
         let ids: Vec<String> = self.apps.iter().map(|a| a.id.clone()).collect();
-        let order = drag::move_id(&ids, d.from, to);
+        let mut order = drag::move_id(&ids, d.from, to);
+        self.preserve_tray_slots(&mut order);
         self.settings.app_order = order.clone();
         let apps = std::mem::take(&mut self.apps);
         self.apps = drag::order_by(apps, |a| a.id.as_str(), &order, 0);
@@ -3055,6 +3085,9 @@ impl Dock {
                     }
                     let (anchor, incoming) = if target.is_group() { (id, anchor) } else { (anchor, id) };
                     return Some(Command::Group(Edit::Combine { anchor, incoming }));
+                }
+                if self.click_tray(&id) {
+                    return None;
                 }
                 let app = self.apps.iter().find(|a| a.id == id)?;
                 if let Some(path) = app.folder_path() {
@@ -3115,6 +3148,7 @@ impl Dock {
         let e = |action: Action, label: &'static str, sep: bool| menu::Entry { action, label, icon: ' ', enabled: true, separator_before: sep };
         let (target, entries, extra) = match req {
             Act::TrayMenu(id, pin, pinned, has_menu) => {
+                let pinned = pinned || self.tray_on_strip(&id);
                 let mut v = vec![if pinned { e(Action::Unpin, ui("tray.unpin"), false) } else { e(Action::Pin, ui("tray.pin"), false) }];
                 if has_menu {
                     v.push(e(Action::AppMenu, ui("tray.appMenu"), true));
@@ -3152,6 +3186,11 @@ impl Dock {
 
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {
         self.close_preview();
+        if let Some(Key::App(id)) = &key {
+            if self.tray_menu(id, m, s) {
+                return;
+            }
+        }
         let app = key.as_ref().and_then(|k| if let Key::App(id) = k { self.apps.iter().find(|a| &a.id == id) } else { None });
         let (target, mut entries) = match (app, &key) {
             (Some(app), _) if app.is_group() => (Target::Group(app.id.clone()), menu::group_entries(self.lang)),
@@ -3311,6 +3350,7 @@ impl Dock {
             use lucent_core::win32::tray_icons::Action as T;
             let act = match action {
                 Action::Pin => Act::TrayPin(pin.clone(), true),
+                Action::Unpin if self.tray_on_strip(id) => return Some(self.unpin_tray(id, pin)),
                 Action::Unpin => Act::TrayPin(pin.clone(), false),
                 Action::AppMenu => Act::Tray(id.clone(), T::Menu),
                 Action::Open => Act::Tray(id.clone(), T::Open),
@@ -3557,6 +3597,7 @@ mod tests {
     use lucent_core::win32::apps_enum::AppWindow;
     mod member_drag;
     mod pin_views;
+    mod tray_drag;
 
     struct Fixed;
     impl Measure for Fixed {

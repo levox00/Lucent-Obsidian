@@ -154,7 +154,7 @@ impl Groups {
 
 impl Dock {
     pub fn can_cancel_app_gesture(&self) -> bool {
-        self.folders.busy() || self.groups.select.is_some() || self.drag.is_some() || self.groups.dragged().is_some()
+        self.tray_press.is_some() || self.folders.busy() || self.groups.select.is_some() || self.drag.is_some() || self.groups.dragged().is_some()
             || self.pulled_group(self.groups.cursor).is_some()
     }
 
