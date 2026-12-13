@@ -977,6 +977,16 @@ mod tests {
     }
 
     #[test]
+    fn capture_visibility_survives_reloading_settings() {
+        for capture_visible in [true, false] {
+            let settings = Settings { capture_visible, ..Settings::default() };
+            let json = serde_json::to_string(&settings).expect("serialize");
+            let (reloaded, _) = Settings::parse(&json);
+            assert_eq!(reloaded.capture_visible, capture_visible);
+        }
+    }
+
+    #[test]
     fn language_round_trips_in_camel_case() {
         let mut s = Settings::default();
         s.language = "en".into();

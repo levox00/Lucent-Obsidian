@@ -31,7 +31,7 @@ const NEAR_PX: i32 = 240;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// Dock `index` is hidden for an app on its monitor, or can show again.
-    Fullscreen(usize, Fullscreen),
+    Fullscreen(usize, isize, Fullscreen),
     AutoHide(usize, AutoHideEffect),
     /// Whatever keeps dock `index` open was left behind (`StaleHold`): close it.
     ReleaseHolds(usize),
@@ -150,7 +150,8 @@ pub fn start<E: From<Event> + Send + 'static + std::fmt::Debug>(proxy: EventLoop
 #[derive(Default)]
 struct PerDock {
     hwnd: isize,
-    fullscreen: Fullscreen,
+    // None until the first decision, including Clear on a free monitor.
+    fullscreen: Option<Fullscreen>,
     /// The window that covers this screen (`keep_others`), 0 when none.
     cover: isize,
     cover_blocks_reveal: bool,
@@ -160,6 +161,12 @@ struct PerDock {
     peek: bool,
     dwell: EdgeDwell,
     stale: StaleHold,
+}
+
+impl PerDock {
+    fn visibility_event(&mut self, index: usize, state: Fullscreen) -> Option<Event> {
+        (self.fullscreen.replace(state) != Some(state)).then_some(Event::Fullscreen(index, self.hwnd, state))
+    }
 }
 
 fn reconcile_docks(per: &mut Vec<PerDock>, docks: &[Dock]) {
@@ -304,13 +311,12 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 Fullscreen::Peek
             } else if !full {
                 Fullscreen::Clear
-            } else if !blocks_reveal && (was_peeking || st.fullscreen == Fullscreen::Rehide) {
+            } else if !blocks_reveal && (was_peeking || st.fullscreen == Some(Fullscreen::Rehide)) {
                 Fullscreen::Rehide
             } else {
                 Fullscreen::Hidden
             };
-            if fullscreen != st.fullscreen {
-                st.fullscreen = fullscreen;
+            if let Some(event) = st.visibility_event(i, fullscreen) {
                 if full && st.auto.is_leaving() {
                     st.auto.settle();
                     // Finish the interrupted slide in the UI too, so both sides agree when the app leaves.
@@ -318,7 +324,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                         return;
                     }
                 }
-                if !send(Event::Fullscreen(i, fullscreen)) {
+                if !send(event) {
                     return;
                 }
             }
@@ -460,11 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn startup_announces_the_free_screen_even_when_the_game_hides_the_primary() {
+        let mut per = Vec::new();
+        let docks = [1, 2].map(|hwnd| Dock { hwnd, ..Dock::default() });
+        reconcile_docks(&mut per, &docks);
+        assert_eq!(per[0].visibility_event(0, Fullscreen::Hidden), Some(Event::Fullscreen(0, 1, Fullscreen::Hidden)));
+        assert_eq!(per[1].visibility_event(1, Fullscreen::Clear), Some(Event::Fullscreen(1, 2, Fullscreen::Clear)));
+        reconcile_docks(&mut per, &docks);
+        assert_eq!(per[1].visibility_event(1, Fullscreen::Clear), None);
+        assert_eq!(per[0].visibility_event(0, Fullscreen::Clear), Some(Event::Fullscreen(0, 1, Fullscreen::Clear)));
+    }
+
+    #[test]
     fn changing_visibility_rules_keeps_the_last_state_of_live_docks() {
-        let mut per = vec![PerDock { hwnd: 1, fullscreen: Fullscreen::Hidden, maximized: true, ..PerDock::default() }, PerDock { hwnd: 2, ..PerDock::default() }];
+        let mut per = vec![PerDock { hwnd: 1, fullscreen: Some(Fullscreen::Hidden), maximized: true, ..PerDock::default() }, PerDock { hwnd: 2, ..PerDock::default() }];
         let docks = [Dock { hwnd: 3, ..Dock::default() }, Dock { hwnd: 1, ..Dock::default() }];
         reconcile_docks(&mut per, &docks);
-        assert_eq!(per.iter().map(|state| (state.hwnd, state.fullscreen, state.maximized)).collect::<Vec<_>>(), [(3, Fullscreen::Clear, false), (1, Fullscreen::Hidden, true)]);
+        assert_eq!(per.iter().map(|state| (state.hwnd, state.fullscreen, state.maximized)).collect::<Vec<_>>(), [(3, None, false), (1, Some(Fullscreen::Hidden), true)]);
     }
 }
 

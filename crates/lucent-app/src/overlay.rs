@@ -52,6 +52,10 @@ pub fn prepare(hwnd: HWND, exclude_from_capture: bool, dock: bool) {
 pub fn show_no_activate(hwnd: HWND, topmost: bool) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // STARTF_USESHOWWINDOW can override the first ShowWindow on a hidden launch.
+        if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     set_topmost(hwnd, topmost);
 }
