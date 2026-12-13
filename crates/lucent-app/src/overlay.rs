@@ -60,6 +60,53 @@ pub fn set_topmost(hwnd: HWND, topmost: bool) {
     set_z_order(hwnd, if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST });
 }
 
+pub const DESKTOP_FOLDER: &str = "LucentDesktopFolder";
+
+/// Explorer may move its icon view between Progman and a WorkerW. Keep the tiles
+/// directly above the current icon host, below ordinary windows including Start.
+fn desktop_host() -> Option<HWND> {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    for class in [w!("Progman"), w!("WorkerW")] {
+        let mut after = None;
+        while let Ok(host) = unsafe { FindWindowExW(None, after, class, None) } {
+            if host.is_invalid() || Some(host) == after { break }
+            if unsafe { FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) }.is_ok() {
+                return Some(host);
+            }
+            after = Some(host);
+        }
+    }
+    None
+}
+
+/// A menu may cover other tiles but must never raise the entire group above apps.
+pub fn place_desktop(hwnd: HWND, show: bool, front: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_HWNDPREV, HWND_BOTTOM, SWP_NOOWNERZORDER, SWP_SHOWWINDOW};
+    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if show { flags |= SWP_SHOWWINDOW; }
+    let mut order = HWND_BOTTOM;
+    if let Some(host) = desktop_host() {
+        let mut below = host;
+        order = HWND_TOP;
+        // Walk only the contiguous band of our own folders. An existing tile in
+        // that band needs no move on a foreground notification.
+        while let Ok(prev) = unsafe { GetWindow(below, GW_HWNDPREV) } {
+            if prev.is_invalid() || prev == below { break }
+            if prev == hwnd {
+                if !front && !show { return }
+            } else if lucent_core::win32::dock::class_name(prev) != DESKTOP_FOLDER {
+                if unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize == 0 {
+                    order = prev;
+                }
+                break;
+            }
+            below = prev;
+        }
+    }
+    unsafe { let _ = SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, flags); }
+}
+
 /// Raise a window within its current z-order group, for an explicit request to reopen it.
 pub fn raise(hwnd: HWND) {
     let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
@@ -73,28 +120,6 @@ fn set_z_order(hwnd: HWND, order: HWND) {
     unsafe {
         let _ = SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-}
-
-/// Keep an independent tile immediately above Explorer's icon host. Sending it
-/// all the way to the bottom can put it *behind* the wallpaper after Win+D.
-pub fn above_desktop(hwnd: HWND) {
-    use windows::core::w;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindow, GW_HWNDPREV, HWND_BOTTOM};
-    for class in [w!("Progman"), w!("WorkerW")] {
-        let mut after = None;
-        while let Ok(host) = unsafe { FindWindowExW(None, after, class, None) } {
-            if host.is_invalid() || Some(host) == after { break }
-            after = Some(host);
-            if unsafe { FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) }.is_err() { continue }
-            let prev = unsafe { GetWindow(host, GW_HWNDPREV) }.unwrap_or(HWND_TOP);
-            if prev != hwnd {
-                let top = prev.is_invalid() || unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
-                set_z_order(hwnd, if top { HWND_TOP } else { prev });
-            }
-            return;
-        }
-    }
-    set_z_order(hwnd, HWND_BOTTOM);
 }
 
 /// Windows' own taskbar on Windows auto-hide (`--hide-taskbar` off) raises itself to the top of the topmost band
@@ -185,6 +210,9 @@ fn clear_foreign_blur(hwnd: HWND) {
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM, _id: usize, dock: usize) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Shell::DefSubclassProc;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetPropW, HTCLIENT, IsIconic, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, RemovePropW, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY};
+    if msg == WM_MOUSEACTIVATE && dock == 0 && lucent_core::win32::dock::class_name(hwnd) == DESKTOP_FOLDER {
+        return windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize);
+    }
     if dock != 0 && msg == WM_MOUSEACTIVATE {
         let target = HWND(unsafe { GetPropW(hwnd, DOCK_CLICK_WINDOW) }.0);
         let left_click = lparam.0 as u16 == HTCLIENT as u16 && (lparam.0 >> 16) as u16 == WM_LBUTTONDOWN as u16;
@@ -497,6 +525,29 @@ mod tests {
         // The style winit left on the live dock (measured: 0x16CB0000) becomes a bare visible popup.
         assert_eq!(overlay_style(0x16CB_0000), 0x9600_0000);
         assert_eq!(overlay_style(overlay_style(0x16CB_0000)), 0x9600_0000);
+    }
+
+    #[test]
+    #[ignore = "requires an Explorer desktop"]
+    fn desktop_tile_shows_behind_apps_without_activation() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindow, GW_HWNDNEXT, IsWindowVisible, WS_POPUP};
+        use windows::core::w;
+        let host = desktop_host().expect("Explorer icon host");
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!(""), WS_POPUP, -32000, -32000, 32, 32, None, None, None, None).unwrap();
+            let before = GetForegroundWindow();
+            place_desktop(hwnd, true, false);
+            let shown = IsWindowVisible(hwnd).as_bool();
+            let activated = GetForegroundWindow() != before;
+            let topmost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+            let mut next = GetWindow(hwnd, GW_HWNDNEXT).unwrap_or_default();
+            while !next.is_invalid() && lucent_core::win32::dock::class_name(next) == DESKTOP_FOLDER {
+                next = GetWindow(next, GW_HWNDNEXT).unwrap_or_default();
+            }
+            let _ = DestroyWindow(hwnd);
+            assert!(shown && !activated && !topmost);
+            assert_eq!(next, host);
+        }
     }
 
     #[test]

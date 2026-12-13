@@ -1,4 +1,4 @@
-//! A pinned directory opens on the dock's glass. Only an open view reads the directory.
+//! A pinned directory opens on the dock's glass. Desktop tiles keep a small sample.
 //! A slow drive must never delay painting, input, or closing a panel.
 
 pub(crate) mod desktop;
@@ -26,6 +26,11 @@ type Listing = std::io::Result<Vec<Entry>>;
 type Request = (PathBuf, Sender<Listing>);
 
 fn read(path: &Path) -> Listing {
+    read_entries(path, None)
+}
+
+fn read_entries(path: &Path, limit: Option<usize>) -> Listing {
+    let newest = |a: &Entry, b: &Entry| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name));
     let mut entries = Vec::new();
     for item in std::fs::read_dir(path)? {
         let item = item?;
@@ -36,9 +41,19 @@ fn read(path: &Path) -> Listing {
             continue;
         }
         let Ok(name) = item.file_name().into_string() else { continue };
-        entries.push(Entry { name, dir: attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0, modified: meta.modified().ok() });
+        let entry = Entry { name, dir: attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0, modified: meta.modified().ok() };
+        if let Some(limit) = limit {
+            // Match the first browser row without retaining or sorting the whole directory.
+            let i = entries.partition_point(|other| newest(other, &entry).is_lt());
+            if i < limit {
+                if entries.len() == limit { entries.pop(); }
+                entries.insert(i, entry);
+            }
+        } else {
+            entries.push(entry);
+        }
     }
-    entries.sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+    if limit.is_none() { entries.sort_unstable_by(newest); }
     Ok(entries)
 }
 
@@ -619,10 +634,17 @@ mod tests {
         std::fs::File::create(&old).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(946684800)).unwrap();
         std::fs::create_dir(&new).unwrap();
         let list = read(&dir).unwrap();
+        let more = ["C.txt", "D.png", "E.jpg", "F.mp4"].map(|name| dir.join(name));
+        for path in &more { std::fs::write(path, []).unwrap(); }
+        let cover = read_entries(&dir, Some(4)).unwrap();
+        let all = read(&dir).unwrap();
+        for path in more { std::fs::remove_file(path).unwrap(); }
         std::fs::remove_file(old).unwrap();
         std::fs::remove_dir(new).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert_eq!(list.len(), 2);
+        assert_eq!(cover.len(), 4);
+        assert!(cover.iter().map(|e| &e.name).eq(all.iter().take(4).map(|e| &e.name)));
         assert!(list[0].dir && list[0].name == "B" && list[1].name == "A.txt");
         assert_eq!(fitted_name("Bildschirmfoto.png", 9.0, |s| s.chars().count() as f32), "Bild….png");
     }

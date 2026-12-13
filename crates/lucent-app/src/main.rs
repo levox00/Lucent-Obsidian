@@ -632,6 +632,28 @@ fn backdrop_look(mut look: Look, opacity: f32, theme: &ui::theme::Theme, backdro
     look
 }
 
+/// The dock uses the album strip when available. Desktop tiles use the theme surface.
+#[derive(PartialEq)]
+enum DockFrame {
+    Solid([u8; 4]),
+    Cover(Arc<[u8]>),
+}
+
+impl DockFrame {
+    fn upload(&self, renderer: &mut GlassRenderer) -> (u32, u32) {
+        match self {
+            Self::Cover(pixels) => {
+                renderer.upload(ambiance::WIDTH, ambiance::HEIGHT, pixels);
+                (ambiance::WIDTH, ambiance::HEIGHT)
+            }
+            Self::Solid(pixel) => {
+                renderer.upload(32, 16, &pixel.repeat(32 * 16));
+                (32, 16)
+            }
+        }
+    }
+}
+
 impl Bar {
     fn main(&self) -> bool {
         self.label == MAIN
@@ -740,21 +762,25 @@ impl Bar {
     }
 
     /// Solid / pure themes and the frosted fallback: the glass refracts a flat frame of the surface colour.
-    fn upload_flat(&mut self) {
+    fn flat_frame(&self) -> DockFrame {
         // Under the cover backdrop the frame is the cover itself, stretched over the capsule: the glass blurs and refracts
         // it, and the bulge past the capsule shows the cover's own edges.
         if self.dock.has_music_backdrop() && !self.test_pill {
             if let Some(bgra) = &self.ambient_backdrop {
-                self.renderer.upload(ambiance::WIDTH, ambiance::HEIGHT, bgra);
-                self.frame_size = (ambiance::WIDTH, ambiance::HEIGHT);
-                return;
+                return DockFrame::Cover(bgra.clone());
             }
         }
+        self.surface_frame()
+    }
+
+    fn surface_frame(&self) -> DockFrame {
         let c = self.dock.theme.surface;
         let px = |v: f32| ((v * c[3] + 0.25 * (1.0 - c[3])).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let flat: Vec<u8> = if self.test_pill { [0x30u8, 0x80, 0xF0, 0xFF] } else { [px(c[2]), px(c[1]), px(c[0]), 0xFF] }.repeat(32 * 16);
-        self.renderer.upload(32, 16, &flat);
-        self.frame_size = (32, 16);
+        DockFrame::Solid(if self.test_pill { [0x30, 0x80, 0xF0, 0xFF] } else { [px(c[2]), px(c[1]), px(c[0]), 0xFF] })
+    }
+
+    fn upload_flat(&mut self) {
+        self.frame_size = self.flat_frame().upload(&mut self.renderer);
     }
 
     fn on_frame(&mut self) {
@@ -783,16 +809,19 @@ impl Bar {
     }
 
     fn look(&self) -> Look {
-        let d = &self.dock;
+        Self::dock_look(&self.dock, self.body, self.scale as f32, self.lum, self.test_pill)
+    }
+
+    fn dock_look(d: &Dock, material: Body, scale: f32, lum: f32, test_pill: bool) -> Look {
         let t = &d.theme;
         let mut frost = frost_preset(&t.id, d.settings.glass_frost_level as f32);
         frost.refraction *= d.settings.glass_refraction as f32;
-        let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.lum)).round() / 10.0);
+        let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, lum)).round() / 10.0);
         let mut body = [0.0; 3];
-        if self.test_pill {
+        if test_pill {
             frost.pure = 1.0;
             body = [0.94, 0.5, 0.19];
-        } else if self.body == Body::Pure {
+        } else if material == Body::Pure {
             frost.pure = 1.0;
             body = [t.surface[0], t.surface[1], t.surface[2]];
         }
@@ -804,13 +833,13 @@ impl Bar {
             frost.rim *= 0.3;
         }
         // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only.
-        let tint = if self.live() { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
+        let tint = if material == Body::Live { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
         Look {
             frost,
             radius: d.radius(),
             pad: PAD,
-            dpr: self.scale as f32,
-            lum: self.lum.max(0.0),
+            dpr: scale,
+            lum: lum.max(0.0),
             body,
             bulge: if d.settings.glass_bulge && !crate::motion::reduced() { 1.0 } else { 0.0 },
             edge_dir: if d.top() { -1.0 } else { 1.0 },
@@ -1063,6 +1092,8 @@ struct App {
     /// The LiveIsland, made on the first track; when it wants its next frame.
     island: Option<island::Island>,
     island_wake: Option<Instant>,
+    /// Next pointer sample while a drag that began on a dock owns the mouse.
+    player_drag: Option<Instant>,
     /// The toast overlay; when its next timer runs out.
     toasts: toast::Toasts,
     toast_due: Option<Instant>,
@@ -1123,6 +1154,7 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.sound_wave = from.sound_wave;
     to.music_bulge = from.music_bulge;
     to.glass_bulge = from.glass_bulge;
+    to.icon_magnify = from.icon_magnify;
     to.bar_outline = from.bar_outline;
     to.dock_radius = from.dock_radius;
     to.glass_refraction = from.glass_refraction;
@@ -1160,12 +1192,10 @@ fn follow_layout(own: &mut Vec<widgets::Item>, old: &[widgets::Item], new: &[wid
     }
 }
 
-/// A bar's body: the shared one, unless its own look asks for a flat one (live glass needs the shared capture).
-fn own_body(shared: Body, own: &Settings) -> Body {
-    match dock::body_of(own, shared == Body::Live) {
-        Body::Live => shared,
-        b => b,
-    }
+/// Each bar uses its own theme. Capture visibility changes how often we read
+/// the desktop, never the material or its Music Ambiance palette.
+fn monitor_body(index: usize, own: &Settings, capture_supported: bool) -> Body {
+    dock::body_of(own, capture_supported && (index == 0 || own.glass_all_monitors))
 }
 
 /// What « Annuler » puts back.
@@ -1334,12 +1364,13 @@ impl App {
     }
 
     /// « Mode jeu »: a game came to the front or left it.
-    fn set_gaming(&mut self, on: bool) {
+    fn set_gaming(&mut self, event_loop: &ActiveEventLoop, on: bool) {
         if on == self.gaming.is_some() {
             return;
         }
         // The first trim comes once the docks are hidden and the polls stopped; then every 20 s (see Tick).
         self.gaming = on.then(|| Instant::now() + Duration::from_millis(1500));
+        self.sync_group_game_mode(event_loop, on);
         if let Some(is) = &mut self.island {
             is.suppressed = on;
             is.sync_visible();
@@ -1541,9 +1572,7 @@ impl App {
             return Err("not a Win32 window".into());
         };
         let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-        // Extra docks get live glass of their own only with « Verre liquide sur tous les écrans ».
-        let shared = if index > 0 && self.body == Body::Live && (self.snapshot() || !self.settings.glass_all_monitors) { Body::Solid } else { self.body };
-        let body = own_body(shared, &dock.settings);
+        let body = monitor_body(index, &dock.settings, !self.options.test_pill && dxgi_capture::live_supported());
         let capture_visible = self.snapshot();
         overlay::prepare(hwnd, !capture_visible && dxgi_capture::live_supported(), true);
 
@@ -1791,11 +1820,11 @@ impl App {
     fn configure_capture(&mut self) {
         let Some(main) = self.bars.first() else { return };
         let snapshot = self.snapshot();
-        if self.body == Body::Live && !self.capture_started {
+        let extras = self.bars.iter().skip(1).any(Bar::live);
+        if (main.live() || extras || self.body == Body::Live) && !self.capture_started {
             self.capture_started = true;
             graphics::start(self.sink.clone());
         }
-        let extras = self.body == Body::Live && self.bars.len() > 1 && !snapshot && self.settings.glass_all_monitors;
         graphics::set_paused(!main.visible());
         graphics::configure(Some(main.hwnd.0 as isize), main.live(), snapshot, extras);
         dxgi_capture::verify_affinity();
@@ -2173,7 +2202,7 @@ impl App {
                 }
             }
             watch::Event::Game(on) => {
-                self.set_gaming(on);
+                self.set_gaming(event_loop, on);
                 let mut pid = 0;
                 unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
                 // Once per game, and not again for one just started from the launcher.
@@ -2193,8 +2222,6 @@ impl App {
     fn open_player(&mut self, event_loop: &ActiveEventLoop, source: island::Source) {
         let _ = self.host.db().kv_set(KV_ISLAND, &source.saved());
         self.island_source = Some(source);
-        self.island = None;
-        self.island_wake = None;
         self.sync_demand();
         // A running session may not send another event until the next track.
         let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
@@ -2204,6 +2231,7 @@ impl App {
     }
 
     fn close_player(&mut self) {
+        self.player_drag = None;
         self.island = None;
         self.island_wake = None;
         let _ = self.host.db().kv_set(KV_ISLAND, "");
@@ -2220,16 +2248,21 @@ impl App {
     /// A media event for the LiveIsland, made the first time a track shows up.
     fn island_data(&mut self, event_loop: &ActiveEventLoop, topic: &str, v: serde_json::Value) {
         let has_track = v.get("available").and_then(serde_json::Value::as_bool) == Some(true) && v.get("title").and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty());
-        if self.island.is_none() && has_track && self.island_source.is_some() {
+        if self.island.is_none() && (has_track || self.player_drag.is_some()) && self.island_source.is_some() {
             // The first media state can come before the docks exist: placed from the primary monitor, not a dock.
             let Some(monitor) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) else { return };
             let Some((work, _)) = overlay::areas(hmonitor(&monitor)) else { return };
-            let pos = island::saved_pos(self.host.db().kv_get(island::KV_POS).as_deref()).unwrap_or_else(|| island::default_pos(work, monitor.scale_factor()));
+            let pos = self.player_drag.and_then(|_| overlay::cursor())
+                .or_else(|| island::saved_pos(self.host.db().kv_get(island::KV_POS).as_deref()))
+                .unwrap_or_else(|| island::default_pos(work, monitor.scale_factor()));
             let exclude = self.panels_excluded();
             match island::Island::new(event_loop, &mut self.gpus, self.lang, pos, exclude) {
                 Ok(mut is) => {
                     // Shown over fullscreen apps (always on top), not over a game in « Mode jeu ».
                     is.suppressed = self.gaming.is_some();
+                    if self.settings.show_lyrics && let Some(bar) = self.bars.first() {
+                        is.prime_lyrics(&v, bar.dock.widgets.data.get("lyrics"));
+                    }
                     self.island = Some(is);
                     self.apply_ambient();
                 }
@@ -2400,17 +2433,66 @@ impl App {
     /// A widget dropped off the bar at `at` (CSS px in dock `i`): it leaves the layout and floats there.
     fn float_widget(&mut self, event_loop: &ActiveEventLoop, i: usize, item: widgets::Item, at: (f32, f32)) {
         let Some(bar) = self.bars.get(i) else { return };
+        if item.widget == "media" {
+            let locked = bar.dock.settings.lock_widgets;
+            self.player_drag = Some(Instant::now());
+            if !locked {
+                // There is only one player. Return any previously detached widget before replacing it.
+                if let Some(island::Source::Detached(old)) = self.island_source.take() {
+                    self.dock_widget_back(old);
+                }
+                let items: Vec<_> = self.edit_layout().into_iter().filter(|it| it.instance != item.instance).collect();
+                self.apply_layout(&items);
+                self.open_player(event_loop, island::Source::Detached(item));
+            } else if self.island_source.is_none() {
+                self.open_player(event_loop, island::Source::Settings);
+            } else if self.island.is_none() {
+                let state = self.bars[i].dock.widgets.data.get("media:state").clone();
+                self.island_data(event_loop, "media:state", state);
+            }
+            if self.island.is_none() {
+                self.close_player();
+                return;
+            }
+            return self.tick_player_drag(Instant::now());
+        }
         let r = bar.to_screen([at.0, at.1, 0.0, 0.0]);
         let pos = (r[0] as i32, r[1] as i32);
         let items: Vec<widgets::Item> = self.edit_layout().into_iter().filter(|it| it.instance != item.instance).collect();
         self.apply_layout(&items);
-        if item.widget == "media" {
-            let _ = self.host.db().kv_set(island::KV_POS, &serde_json::json!({ "x": pos.0, "y": pos.1 }).to_string());
-            self.open_player(event_loop, island::Source::Detached(item));
+        self.open_pinned(event_loop, &pinned::Saved { item, pos });
+        self.save_pinned();
+        self.sync_demand();
+    }
+
+    // The dock still has mouse capture. Follow the screen cursor without activating
+    // the floating window or starting a second Windows move loop.
+    fn tick_player_drag(&mut self, now: Instant) {
+        if !self.player_drag.is_some_and(|due| now >= due) { return }
+        let held = key_down(VK_LBUTTON.0);
+        let cursor = overlay::cursor();
+        self.player_drag = held.then(|| now + Duration::from_millis(8));
+        if !held && cursor.is_some_and(|(x, y)| self.point_over_dock((x as f32, y as f32))) {
+            return self.close_player();
+        }
+        let Some(is) = &mut self.island else {
+            self.player_drag = None;
+            return;
+        };
+        is.save_at = None;
+        if let Some(cursor) = cursor {
+            is.carry(cursor);
+        }
+        if held && !is.suppressed {
+            is.panel.show();
         } else {
-            self.open_pinned(event_loop, &pinned::Saved { item, pos });
-            self.save_pinned();
-            self.sync_demand();
+            is.sync_visible();
+        }
+        if !held {
+            if let Err(e) = self.host.db().kv_set(island::KV_POS, &is.pos_json()) {
+                eprintln!("lucent-obsidian: island position: {e}");
+            }
+            self.update_lures();
         }
     }
 
@@ -2454,6 +2536,10 @@ impl App {
     fn over_dock(&self, p: &panel::Panel) -> bool {
         let s = p.scale as f32;
         let c = (p.pos.0 as f32 + p.card.0 * s / 2.0, p.pos.1 as f32 + p.card.1 * s / 2.0);
+        self.point_over_dock(c)
+    }
+
+    fn point_over_dock(&self, c: (f32, f32)) -> bool {
         self.bars.iter().filter(|b| b.visible()).any(|b| {
             let r = b.to_screen(b.dock.screen_pill());
             let pad = 24.0 * b.scale as f32;
@@ -2955,16 +3041,14 @@ impl App {
             }
         } else {
             let apps = new.apps_max != old.apps_max || new.app_order != old.app_order || new.apps_scope != old.apps_scope;
-            let snapshot = self.snapshot();
+            let capture_supported = !self.options.test_pill && dxgi_capture::live_supported();
             let mut capture_changed = body != self.body || new.capture_visible != old.capture_visible;
             self.body = body;
             for i in 0..self.bars.len() {
                 let own = self.settings_for(&self.bars[i].monitor);
                 let bar = &mut self.bars[i];
-                // A screen with its own look may need another body (a matte theme over live glass).
-                let shared = if i > 0 && body == Body::Live && (snapshot || !new.glass_all_monitors) { Body::Solid } else { body };
                 let was = bar.body;
-                bar.body = own_body(shared, &own);
+                bar.body = monitor_body(i, &own, capture_supported);
                 capture_changed |= (was == Body::Live) != bar.live();
                 if i > 0 && was == Body::Live && !bar.live() {
                     dxgi_capture::clear_overlay(&bar.label);
@@ -3060,6 +3144,7 @@ impl App {
         for pin in &self.pinned {
             pin.panel.redraw();
         }
+        self.layout_desktop_folders(!old.desktop_folder_grid || new.desktop_folder_spacing != old.desktop_folder_spacing);
         self.floating_groups.redraw();
         if let Some(island) = &self.island {
             island.panel.redraw();
@@ -4028,6 +4113,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.tick_floating_groups(now);
+        self.tick_player_drag(now);
         if self.ambient_cover_due.is_some_and(|due| now >= due) {
             self.ambient_cover_due = None;
             self.ambiance = Default::default();
@@ -4156,7 +4242,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.floating_groups.next()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
-        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
+        let next = next.into_iter().chain(self.player_drag).chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -4463,6 +4549,7 @@ fn main() {
         mods: ModifiersState::default(),
         island: None,
         island_wake: None,
+        player_drag: None,
         island_source: db_island,
         toasts: toast::Toasts::default(),
         toast_due: None,
@@ -4532,6 +4619,45 @@ mod tests {
         let (pins, order) = insert_pins(vec![], vec![folder], &[], &apps, 1).unwrap();
         assert!(pins[0].folder);
         assert_eq!(order, ["c", "z"]);
+    }
+
+    #[test]
+    fn desktop_grid_is_global_and_magnification_follows_the_monitor() {
+        let mut settings = Settings::default();
+        let screen = Settings { icon_magnify: false, desktop_folder_grid: true, ..Default::default() };
+        assert!(settings.icon_magnify);
+        copy_look(&mut settings, &screen);
+        assert!(!settings.icon_magnify && !settings.desktop_folder_grid);
+    }
+
+    #[test]
+    fn music_ambiance_follows_both_glass_bars_and_restores_each_tint() {
+        let palette = [[0.8, 0.1, 0.2], [0.1, 0.8, 0.4], [0.2, 0.1, 0.8]];
+        for capture_visible in [true, false] {
+            for (index, tint) in ["clear", "mint"].into_iter().enumerate() {
+                let mut s = Settings {
+                    theme: "liquid-glass".into(), glass_tint: tint.into(),
+                    glass_all_monitors: true, capture_visible, ..Default::default()
+                };
+                let body = monitor_body(index, &s, true);
+                assert_eq!(body, Body::Live);
+                let mut dock = Dock::new(s.clone(), Lang::En);
+                let look = |dock: &Dock| Bar::dock_look(dock, body, 1.0, 0.4, false);
+                let initial = look(&dock);
+                dock.ambient = Some(palette);
+                assert_eq!(look(&dock).ambient, palette);
+                assert_eq!(look(&dock).tint_fill, 1.0);
+                dock.ambient = None;
+                assert_eq!(look(&dock).ambient, initial.ambient);
+                assert_eq!(look(&dock).tint_fill, initial.tint_fill);
+                assert_eq!(monitor_body(index, &s, false), Body::Solid);
+                s.glass_all_monitors = false;
+                assert_eq!(monitor_body(index, &s, true), if index == 0 { Body::Live } else { Body::Solid });
+                s.glass_all_monitors = true;
+                s.theme = "black".into();
+                assert_eq!(monitor_body(index, &s, true), Body::Pure);
+            }
+        }
     }
 
     #[test]

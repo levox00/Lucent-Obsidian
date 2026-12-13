@@ -278,6 +278,14 @@ pub struct Settings {
     pub lyrics_outline_thickness: f64,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
     pub glass_bulge: bool,
+    /// Scale dock icons and the desktop folder previews on this screen.
+    pub icon_magnify: bool,
+    /// Snap unlocked desktop folders to free cells in each monitor's work area.
+    pub desktop_folder_grid: bool,
+    pub desktop_folder_spacing: String,
+    /// Global tile width in logical pixels (also the percentage of the original 100 px).
+    /// Zero follows the dock on each monitor.
+    pub desktop_folder_size: u16,
     /// Show the dock in screenshots and recordings. Liquid glass uses a still backdrop in this mode.
     pub capture_visible: bool,
     /// Module Manager: widget modules switched off (their tiles leave the dock and the picker, layout kept).
@@ -407,6 +415,10 @@ impl Default for Settings {
             lyrics_outline: true,
             lyrics_outline_thickness: 1.0,
             glass_bulge: true,
+            icon_magnify: true,
+            desktop_folder_grid: false,
+            desktop_folder_spacing: "standard".into(),
+            desktop_folder_size: 0,
             capture_visible: false,
             disabled_modules: Vec::new(),
             apps_scope: "all".into(),

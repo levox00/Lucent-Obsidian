@@ -118,6 +118,7 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
                 items.len() <= known.len() && items.iter().all(|item| item.as_str().is_some_and(|id| known.contains(&id)))
             }),
             "glassBulge"
+            | "iconMagnify"
             | "clearMode"
             | "musicAmbiance"
             | "autoHideDock"
@@ -374,7 +375,8 @@ mod tests {
         // A new Settings field needs a portable validator or an explicit local-only decision.
         // Profiles carry machine configuration and app data separately.
         let local = [
-            "monitor", "monitorPinned", "taskbarMode", "dockAllMonitors", "glassAllMonitors",
+            "monitor", "monitorPinned", "taskbarMode", "dockAllMonitors", "glassAllMonitors", "desktopFolderGrid",
+            "desktopFolderSpacing", "desktopFolderSize",
             "macosWindowAnimation", "windowAnimationStyle", "hasCompletedSetup",
             "simulation", "doNotDisturb", "launchAtLogin", "settingsAlwaysOnTop", "ecoMode", "language",
             "gameMode", "appIcons", "captureVisible", "disabledModules", "appOrder", "winKeySearch",

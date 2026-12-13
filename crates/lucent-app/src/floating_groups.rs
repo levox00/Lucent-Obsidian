@@ -1,5 +1,5 @@
-//! A floating group or desktop folder is a second view of a dock pin. Only its id and screen position are
-//! persisted, so renaming it, moving members and undoing edits use the same source of truth.
+//! A floating group or desktop folder is a second view of a dock pin. Only the id,
+//! position and tile style are saved. The pin owns the name and contents.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use winit::window::WindowId;
 
 use crate::dock::{Button, Command, Dock, desktop};
 mod expand;
+mod grid;
 use crate::panel::{Panel, Style};
 use crate::ui::{drag, menu::inside, paint::Align};
 use crate::widgets::ui::{Ui, glyph};
@@ -33,6 +34,10 @@ struct Saved {
     id: String,
     /// Top left of the card in physical screen pixels.
     pos: (i32, i32),
+    #[serde(default)]
+    icon_only: bool,
+    #[serde(default)]
+    locked: bool,
 }
 
 fn pin<'a>(apps: &'a [AppEntry], id: &str) -> Option<&'a AppEntry> {
@@ -76,22 +81,81 @@ fn placement(event_loop: &ActiveEventLoop, at: (i32, i32), size: (f32, f32), cen
     fit(pos, size, scale, work)
 }
 
+enum Drag {
+    Native,
+    /// Pointer offset in logical pixels. A native move loop can activate or raise a tile.
+    Desktop(f64, f64),
+}
+
 struct Card {
     panel: Panel,
     folder: bool,
+    /// Closed dimensions in logical pixels, independent of the current menu or browser.
+    tile: (f32, f32),
+    locked: bool,
+    cover: Option<desktop::Cover>,
+    cover_wake: Option<Instant>,
     open: Option<expand::Expansion>,
     waiting: HashSet<String>,
     save_at: Option<Instant>,
-    dragging: bool,
+    drag: Option<Drag>,
 }
 
 impl Card {
+    fn new(panel: Panel, folder: bool) -> Self {
+        Self {
+            tile: panel.card, panel, folder, locked: false, cover: folder.then(desktop::Cover::default), cover_wake: None,
+            open: None, waiting: HashSet::new(), save_at: None, drag: None,
+        }
+    }
+
+    fn set_preview(&mut self, enabled: bool) {
+        if self.folder && enabled != self.cover.is_some() {
+            self.cover = enabled.then(desktop::Cover::default);
+            self.cover_wake = None;
+            self.panel.redraw();
+        }
+    }
+
+    fn set_tile_size(&mut self, tile: (f32, f32)) {
+        if self.tile == tile { return }
+        self.tile = tile;
+        if self.open.is_none() {
+            self.panel.resize(tile);
+            self.keep_visible();
+        }
+        self.panel.redraw();
+    }
+
     fn start_drag(&mut self) {
-        if self.folder { self.panel.set_topmost(true); }
+        let press = self.panel.input.press_at;
         self.panel.input.cancel_press();
-        self.dragging = true;
+        if self.locked { return }
+        if self.folder {
+            let (dx, dy) = if let Some((x, y, _)) = press {
+                ((x - crate::dock::PAD) as f64, (y - crate::dock::PAD) as f64)
+            } else {
+                // A fresh tear-off starts centred under the dock's pointer.
+                (self.tile.0 as f64 * 0.5, self.tile.1 as f64 * 0.5)
+            };
+            self.drag = Some(Drag::Desktop(dx, dy));
+            self.save_at = Some(Instant::now());
+            return;
+        }
+        self.drag = Some(Drag::Native);
         self.save_at = Some(Instant::now() + SAVE_DELAY);
         overlay::drag_keeping_clip(&self.panel.window);
+    }
+
+    fn move_tile(&mut self, (x, y): (i32, i32)) {
+        let Some(Drag::Desktop(dx, dy)) = self.drag else { return };
+        let scale = self.panel.scale;
+        let at = (x - (dx * scale).round() as i32, y - (dy * scale).round() as i32);
+        if self.panel.pos != at {
+            // Panel::place uses SWP_NOACTIVATE | SWP_NOZORDER even during a drag.
+            self.panel.place(at);
+            self.panel.redraw();
+        }
     }
 
     fn keep_visible(&mut self) {
@@ -105,15 +169,62 @@ impl Card {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum Layout {
+    #[default]
+    WaitingForPins,
+    Active,
+    Suspended,
+}
+
 #[derive(Default)]
 pub struct Groups {
     cards: Vec<Card>,
-    restored: bool,
+    layout: Layout,
 }
 
 impl Groups {
+    /// None means some but not all desktop folders are locked. App groups do not count.
+    fn all_locked(&self) -> Option<bool> {
+        let mut locks = self.cards.iter().filter(|c| c.folder).map(|c| c.locked);
+        let first = locks.next().unwrap_or(false);
+        locks.all(|v| v == first).then_some(first)
+    }
+
+    fn toggle_lock(&mut self, index: usize, all: bool) {
+        let locked = if all { self.all_locked() != Some(true) } else { !self.cards[index].locked };
+        for (i, card) in self.cards.iter_mut().enumerate() {
+            if card.folder && (all || i == index) {
+                card.locked = locked;
+                card.panel.redraw();
+            }
+        }
+    }
+
+    fn saved(&self) -> Vec<Saved> {
+        self.cards.iter().map(|card| Saved {
+            id: card.panel.instance.clone(),
+            pos: card.open.as_ref().map_or(card.panel.pos, |o| o.anchor),
+            icon_only: card.folder && card.cover.is_none(),
+            locked: card.locked,
+        }).collect()
+    }
+
+    fn suspend(&mut self) {
+        // Drop the surfaces, capture subscriptions and readers before the working-set trim.
+        self.cards = Vec::new();
+        self.layout = Layout::Suspended;
+    }
+
+    fn open_folder(&mut self, index: usize, path: Option<&str>) {
+        for (i, card) in self.cards.iter_mut().enumerate() {
+            if i != index { card.collapse(); }
+        }
+        self.cards[index].expand(path);
+    }
+
     pub fn panels(&self) -> impl Iterator<Item = &Panel> {
-        self.cards.iter().filter(|c| c.panel.shown && c.dragging).map(|c| &c.panel)
+        self.cards.iter().filter(|c| c.panel.shown && c.drag.is_some()).map(|c| &c.panel)
     }
 
     pub fn next(&self) -> Option<Instant> {
@@ -213,10 +324,22 @@ fn draw(ui: &mut Ui, r: [f32; 4], app: &AppEntry) -> Option<Action> {
 }
 
 impl App {
+    pub(super) fn layout_desktop_folders(&mut self, force_grid: bool) {
+        let mut resized = false;
+        for card in self.floating_groups.cards.iter_mut().filter(|c| c.folder && c.drag.is_none()) {
+            let screen = card.panel.window.current_monitor();
+            let bar = self.bars.iter().find(|b| screen.as_ref() == Some(&b.monitor)).or_else(|| self.bars.first());
+            let size = desktop::tile_size(bar.map_or(&self.settings, |b| &b.dock.settings));
+            resized |= card.tile != size;
+            card.set_tile_size(size);
+        }
+        if self.settings.desktop_folder_grid && (resized || force_grid) {
+            self.floating_groups.align_folders(None, &self.settings.desktop_folder_spacing);
+        }
+    }
+
     fn save_floating_groups(&self) {
-        let list: Vec<_> = self.floating_groups.cards.iter().map(|card| Saved {
-            id: card.panel.instance.clone(), pos: card.open.as_ref().map_or(card.panel.pos, |o| o.anchor),
-        }).collect();
+        let list = self.floating_groups.saved();
         if let Ok(json) = serde_json::to_string(&list) {
             if let Err(e) = self.host.db().kv_set(KV, &json) {
                 eprintln!("lucent-obsidian: floating groups not saved: {e}");
@@ -227,19 +350,29 @@ impl App {
     fn open_group_card(&mut self, event_loop: &ActiveEventLoop, id: String, at: (i32, i32), centered: bool) -> Option<&mut Card> {
         let app = pin(&self.apps, &id)?;
         let folder = app.folder_path().is_some();
-        let size = if folder { desktop::TILE } else { card_size(app.children.len()) };
+        let size = if folder {
+            let bar = self.bars.iter().find(|b| {
+                let p = b.monitor.position();
+                let s = b.monitor.size();
+                (p.x..p.x + s.width as i32).contains(&at.0) && (p.y..p.y + s.height as i32).contains(&at.1)
+            }).or_else(|| self.bars.first());
+            desktop::tile_size(bar.map_or(&self.settings, |b| &b.dock.settings))
+        } else { card_size(app.children.len()) };
         let pos = placement(event_loop, at, size, centered);
         if let Some(i) = self.floating_groups.cards.iter().position(|c| c.panel.instance == id) {
             let card = &mut self.floating_groups.cards[i];
+            if card.locked { return None }
             card.collapse();
+            if folder { card.set_tile_size(size); }
             card.panel.place(pos);
-            overlay::raise(card.panel.hwnd);
-            card.lower();
+            if folder { overlay::place_desktop(card.panel.hwnd, false, false); }
+            else { overlay::raise(card.panel.hwnd); }
             card.panel.redraw();
             return Some(card);
         }
         let exclude = self.panels_excluded();
-        let mut panel = match Panel::new(event_loop, &mut self.gpus, pos, size, 20.0, self.lang, "LucentObsidianGroup", exclude) {
+        let class = if folder { overlay::DESKTOP_FOLDER } else { "LucentObsidianGroup" };
+        let mut panel = match Panel::new(event_loop, &mut self.gpus, pos, size, 20.0, self.lang, class, exclude) {
             Ok(panel) => panel,
             Err(e) => {
                 eprintln!("lucent-obsidian: floating group: {e}");
@@ -248,20 +381,16 @@ impl App {
         };
         panel.instance = id;
         panel.dock_material = true;
-        if folder { panel.set_topmost(false); }
-        if self.gaming.is_none() {
-            panel.show();
-        }
+        panel.show();
         let cards = &mut self.floating_groups.cards;
-        let card = Card { panel, folder, open: None, waiting: HashSet::new(), save_at: None, dragging: false };
-        card.lower();
-        cards.push(card);
+        cards.push(Card::new(panel, folder));
         cards.last_mut()
     }
 
     pub(super) fn float_group(&mut self, event_loop: &ActiveEventLoop, id: String, center: (i32, i32)) {
+        if self.gaming.is_some() { return }
         let pulling = key_down(VK_LBUTTON.0);
-        let Some(card) = self.open_group_card(event_loop, id, center, true) else { return };
+        let Some(card) = self.open_group_card(event_loop, id.clone(), center, true) else { return };
         if pulling && card.panel.shown {
             // The first renderer can take long enough for a quick drag to finish while it loads.
             if let Some(at) = overlay::cursor().filter(|p| *p != center) {
@@ -271,18 +400,39 @@ impl App {
                 card.start_drag();
             }
         }
+        if self.settings.desktop_folder_grid {
+            let i = self.floating_groups.cards.iter().position(|c| c.panel.instance == id);
+            if let Some(i) = i { self.floating_groups.align_folders(Some(i), &self.settings.desktop_folder_spacing); }
+        }
         self.save_floating_groups();
+    }
+
+    pub(super) fn sync_group_game_mode(&mut self, event_loop: &ActiveEventLoop, on: bool) {
+        if on && self.floating_groups.layout == Layout::Active {
+            self.close_floating_groups();
+            self.update_lures();
+        } else if !on && self.floating_groups.layout == Layout::Suspended {
+            self.sync_floating_groups(event_loop);
+        }
     }
 
     /// Restore only after the app thread has supplied the actual list of live group ids.
     pub(super) fn sync_floating_groups(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.floating_groups.restored {
-            self.floating_groups.restored = true;
+        if self.gaming.is_some() {
+            self.floating_groups.layout = Layout::Suspended;
+            return;
+        }
+        if self.floating_groups.layout != Layout::Active {
+            self.floating_groups.layout = Layout::Active;
             if let Some(raw) = self.host.db().kv_get(KV) {
                 for saved in restore(&raw, &self.apps) {
-                    self.open_group_card(event_loop, saved.id, saved.pos, false);
+                    if let Some(card) = self.open_group_card(event_loop, saved.id, saved.pos, false) {
+                        card.set_preview(!saved.icon_only);
+                        card.locked = card.folder && saved.locked;
+                    }
                 }
             }
+            self.layout_desktop_folders(true);
         }
         let cards = &mut self.floating_groups.cards;
         let before = cards.len();
@@ -304,21 +454,22 @@ impl App {
     }
 
     pub(super) fn close_floating_groups(&mut self) {
-        if self.floating_groups.next().is_some() {
+        if self.floating_groups.cards.iter().any(|c| c.save_at.is_some()) {
             self.save_floating_groups();
         }
-        self.floating_groups.cards.clear();
+        self.floating_groups.suspend();
     }
 
     pub(super) fn floating_group_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: &WindowEvent) -> bool {
         let Some(i) = self.floating_groups.cards.iter().position(|c| c.panel.window.id() == id) else { return false };
+        let all_locked = self.floating_groups.all_locked();
         let card = &mut self.floating_groups.cards[i];
         match event {
             // External WM_CLOSE (installer, taskkill) must not clear the user's saved layout.
             WindowEvent::CloseRequested => {}
             WindowEvent::Moved(p) => {
                 card.panel.moved((p.x, p.y));
-                if card.open.is_none() { card.save_at = Some(Instant::now() + SAVE_DELAY); }
+                if card.open.is_none() && card.drag.is_none() { card.save_at = Some(Instant::now() + SAVE_DELAY); }
                 self.update_lures();
             }
             WindowEvent::RedrawRequested if card.panel.shown => {
@@ -326,15 +477,18 @@ impl App {
                 let screen = card.panel.window.current_monitor();
                 let index = self.bars.iter().position(|b| Some(&b.monitor) == screen.as_ref()).unwrap_or(0);
                 let Some(bar) = self.bars.get(index) else { return true };
-                let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
+                // Folder glass retains its theme's own ink throughout a track transition.
+                let music = (!card.folder).then(|| bar.dock.music_theme()).flatten();
+                let theme = music.as_ref().unwrap_or(&bar.dock.theme);
                 card.panel.ambient = bar.dock.ambient;
                 if bar.live() != card.panel.live.is_some() {
                     card.panel.set_live(bar.live().then(|| format!("pin-{:x}", card.panel.hwnd.0 as usize)));
                 }
-                let style = Style { settings: &bar.dock.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
+                if card.folder { card.panel.follow_dock(bar, card.menu_open()); }
+                let style = Style { settings: &bar.dock.settings, theme, size: &bar.dock.size, lang: self.lang };
                 let data = &bar.dock.widgets.data;
                 let (frame, action) = if card.folder {
-                    let (frame, action) = card.draw_folder(&style, data, app);
+                    let (frame, action) = card.draw_folder(&style, data, app, all_locked);
                     (frame, action.map(Action::Folder))
                 } else {
                     let mut action = None;
@@ -364,7 +518,30 @@ impl App {
                         self.save_floating_groups();
                     }
                     Some(Action::Folder(desktop::Action::Expand)) => {
-                        if let Some(path) = app.folder_path() { card.expand(path); }
+                        if let Some(path) = app.folder_path() { self.floating_groups.open_folder(i, Some(path)); }
+                    }
+                    Some(Action::Folder(desktop::Action::Menu)) => self.floating_groups.open_folder(i, None),
+                    Some(Action::Folder(desktop::Action::ToggleLock { all })) => {
+                        self.floating_groups.toggle_lock(i, all);
+                        self.save_floating_groups();
+                    }
+                    Some(Action::Folder(change @ (desktop::Action::ToggleGrid | desktop::Action::SetSpacing(_) | desktop::Action::SetSize(_)))) => {
+                        let mut settings = self.settings.clone();
+                        match change {
+                            desktop::Action::ToggleGrid => settings.desktop_folder_grid = !settings.desktop_folder_grid,
+                            desktop::Action::SetSpacing(preset) => {
+                                settings.desktop_folder_grid = true;
+                                settings.desktop_folder_spacing = preset.into();
+                            }
+                            desktop::Action::SetSize(value) => settings.desktop_folder_size = value,
+                            _ => unreachable!(),
+                        }
+                        self.apply_settings(event_loop, settings, true);
+                    }
+                    Some(Action::Folder(desktop::Action::SetPreview(enabled))) => {
+                        card.set_preview(enabled);
+                        card.fold();
+                        self.save_floating_groups();
                     }
                     Some(Action::Folder(desktop::Action::Fold)) => card.fold(),
                     Some(Action::Folder(desktop::Action::Launch(cmd))) => {
@@ -397,27 +574,18 @@ impl App {
         let mut changed = false;
         for i in (0..self.floating_groups.cards.len()).rev() {
             let card = &mut self.floating_groups.cards[i];
-            if self.gaming.is_some() {
-                card.collapse();
-                card.panel.hide();
-            } else {
-                let hidden = !card.panel.shown;
-                card.panel.show();
-                if hidden { card.lower(); }
-                card.tick_browser(now);
-            }
+            card.tick_browser(now);
             if !card.save_at.is_some_and(|due| now >= due) { continue }
-            if card.dragging && key_down(VK_LBUTTON.0) {
-                card.save_at = Some(now + Duration::from_millis(40));
+            if matches!(card.drag, Some(Drag::Desktop(..))) && let Some(at) = overlay::cursor() {
+                card.move_tile(at);
+            }
+            if card.drag.is_some() && key_down(VK_LBUTTON.0) {
+                card.save_at = Some(now + Duration::from_millis(if card.folder { 10 } else { 40 }));
                 continue;
             }
             card.save_at = None;
             changed = true;
-            let dragged = std::mem::take(&mut card.dragging);
-            if dragged && card.folder {
-                card.panel.set_topmost(false);
-                card.lower();
-            }
+            let dragged = card.drag.take().is_some();
             // A large card can be held by its header. Dropping that handle also returns the card.
             if dragged && (self.over_dock(&self.floating_groups.cards[i].panel) || overlay::cursor().is_some_and(|(x, y)| {
                 self.bars.iter().any(|b| b.visible() && inside(b.to_screen(b.dock.screen_pill()), (x as f32, y as f32)))
@@ -425,6 +593,13 @@ impl App {
                 self.floating_groups.cards.remove(i);
             } else {
                 self.floating_groups.cards[i].keep_visible();
+                if dragged && self.floating_groups.cards[i].folder {
+                    overlay::place_desktop(self.floating_groups.cards[i].panel.hwnd, false, false);
+                    self.layout_desktop_folders(false);
+                    if self.settings.desktop_folder_grid {
+                        self.floating_groups.align_folders(Some(i), &self.settings.desktop_folder_spacing);
+                    }
+                }
             }
         }
         if changed {
@@ -459,7 +634,7 @@ mod tests {
     #[test]
     fn restore_keeps_only_one_live_card_per_group_even_after_rename() {
         let mut apps = [pair(), app("not-a-group")];
-        let saved = vec![Saved { id: apps[0].id.clone(), pos: (-1560, 144) }];
+        let saved = vec![Saved { id: apps[0].id.clone(), pos: (-1560, 144), icon_only: false, locked: false }];
         let raw = serde_json::to_string(&saved).unwrap();
         apps[0].name = "Design".into();
         assert_eq!(restore(&raw, &apps), saved);
@@ -469,6 +644,17 @@ mod tests {
         ]"#, &apps), saved);
         assert!(restore(&raw, &apps[1..]).is_empty());
         assert!(restore("broken", &apps).is_empty());
+    }
+
+    #[test]
+    fn existing_folders_default_to_previews_and_keep_independent_choices() {
+        let folders = [r"C:\One", r"C:\Two"].map(|id| AppEntry { is_folder: true, ..app(id) });
+        let raw = r#"[{"id":"C:\\One","pos":[15,20]},{"id":"C:\\Two","pos":[40,80],"icon_only":true}]"#;
+        let saved = restore(raw, &folders);
+        assert_eq!(saved.len(), 2);
+        assert!(!saved[0].icon_only && saved[1].icon_only);
+        assert!(saved.iter().all(|s| !s.locked));
+        assert_eq!(restore(&serde_json::to_string(&saved).unwrap(), &folders), saved);
     }
 
     #[test]
@@ -565,6 +751,7 @@ mod tests {
                 assert_eq!(action, Some(Action::Click(Command::LaunchDirect("A.lnk".into()))));
                 assert_eq!(panel.window.is_visible(), Some(false));
                 expand::tests::check_folder(events, &mut gpus);
+                crate::island::tests::check_player(events, &mut gpus);
                 self.0 = true;
                 events.exit();
             }

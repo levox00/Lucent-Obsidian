@@ -796,6 +796,13 @@ fn build() -> Table {
 
     b.sec(K("settings.taskbar"), Some("settings.taskbarDesc"));
     b.row(K("settings.appPreviewControls"), Some("settings.appPreviewControlsHint"), toggle!(app_preview_controls));
+    b.row(K("settings.folderGrid"), Some("settings.folderGridHint"), toggle!(desktop_folder_grid));
+    b.row(K("liveFolder.spacing"), None, seg(
+        crate::dock::desktop::SPACINGS,
+        |s| s.desktop_folder_spacing.clone(),
+        |s, v| s.desktop_folder_spacing = v.into(),
+        |l, v| crate::dock::desktop::spacing_name(l, v).into(),
+    )).show = |s| s.desktop_folder_grid;
     b.row(
         K("settings.nativeTaskbar"),
         None,
@@ -914,6 +921,7 @@ fn build() -> Table {
     );
     b.row(K("settings.dockHeight"), None, dock_height);
     b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
+    b.row(K("settings.iconMagnify"), Some("settings.iconMagnifyHint"), toggle!(icon_magnify));
     b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
     b.row(K("settings.barOutline"), None, toggle!(bar_outline));
     b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));

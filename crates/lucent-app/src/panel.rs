@@ -62,6 +62,7 @@ pub struct Panel {
     pub scale: f64,
     pub shown: bool,
     topmost: bool,
+    desktop_folder: bool,
     pub input: Input,
     pub icons: Layers,
     pub pictures: Pictures,
@@ -87,17 +88,20 @@ pub struct Panel {
     pub matte: bool,
     /// Floating widgets use the dock's refraction, glass tint and transparent material.
     pub dock_material: bool,
+    dock_look: Option<Look>,
+    dock_frame: Option<crate::DockFrame>,
 }
 
 impl Panel {
     /// A hidden panel with its card's top-left at `pos` (screen px).
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, pos: (i32, i32), card: (f32, f32), radius: f32, lang: Lang, class: &str, exclude: bool) -> Result<Panel, String> {
+        let desktop_folder = class == overlay::DESKTOP_FOLDER;
         let attrs = Window::default_attributes()
             .with_title("Lucent Obsidian")
             .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_window_level(if desktop_folder { WindowLevel::Normal } else { WindowLevel::AlwaysOnTop })
             .with_visible(false)
             .with_active(false)
             .with_position(PhysicalPosition::new(pos.0, pos.1))
@@ -125,6 +129,8 @@ impl Panel {
         let mut panel = Panel {
             matte: false,
             dock_material: false,
+            dock_look: None,
+            dock_frame: None,
             scale: window.scale_factor(),
             window,
             hwnd,
@@ -133,7 +139,8 @@ impl Panel {
             radius,
             pos,
             shown: false,
-            topmost: true,
+            topmost: !desktop_folder,
+            desktop_folder,
             input: Input::default(),
             icons: Layers::default(),
             pictures: Pictures::default(),
@@ -282,7 +289,11 @@ impl Panel {
     pub fn show(&mut self) {
         if !self.shown {
             self.shown = true;
-            overlay::show_no_activate(self.hwnd, self.topmost);
+            if self.desktop_folder {
+                overlay::place_desktop(self.hwnd, true, false);
+            } else {
+                overlay::show_no_activate(self.hwnd, self.topmost);
+            }
             self.dirty = true;
             self.window.request_redraw();
         }
@@ -397,6 +408,11 @@ impl Panel {
         let mut p = Painter::new(s, win);
         let card = shape.unwrap_or_else(|| self.card_rect());
         self.region_for(card);
+        let mut look = self.look(style);
+        if self.dock_look.is_some() && let Some(palette) = self.ambient
+            && !style.settings.clear_mode && style.theme.id != "transparent" {
+            folder_wash(&mut p, &mut look, card, style.theme, palette);
+        }
         // Controls inside the card are concentric with it (`concentric(radius, padding)`).
         let parts = CxParts {
             settings: style.settings,
@@ -429,7 +445,6 @@ impl Panel {
         self.input.end_frame();
         out.icons.retain(|k| self.icons.peek(k).is_none() && self.icons.should_load(k));
         out.pictures.retain(|(k, src)| !src.is_empty() && self.pictures.layers.peek(k).is_none() && self.pictures.layers.should_load(k));
-        let mut look = self.look(style);
         look.radius *= self.zoom;
         let (vw, vh) = (win.0 * s * self.zoom, win.1 * s * self.zoom);
         let viewport = [(win.0 * s - vw) / 2.0, (win.1 * s - vh) / 2.0, vw, vh];
@@ -451,8 +466,31 @@ impl Panel {
         out
     }
 
+    /// Use the monitor's actual material but keep the tile independent of dock motion and auto-hide.
+    pub fn follow_dock(&mut self, bar: &crate::Bar, menu: bool) {
+        if bar.live() {
+            self.dock_frame = None;
+        } else {
+            // The bar's 128×32 album strip distorts on a square tile. Keep a stable
+            // surface here and let the existing cover palette crossfade above it.
+            let frame = bar.surface_frame();
+            if self.dock_frame.as_ref() != Some(&frame) {
+                let (w, h) = frame.upload(&mut self.renderer);
+                self.inner = [0.0, 0.0, w as f32, h as f32];
+                self.dock_frame = Some(frame);
+                self.dirty = true;
+            }
+        }
+        let lum = if bar.live() { self.lum } else { bar.lum };
+        let dock = crate::Bar::dock_look(&bar.dock, bar.body, self.scale as f32, lum, bar.test_pill);
+        let look = folder_look(dock, &bar.dock, &bar.dock.theme, self.card_rect(), menu);
+        self.radius = look.radius;
+        self.dock_look = Some(look);
+    }
+
     /// The dock's frosted fallback look (« Verre dépoli »): the theme surface, blurred, with the glass rim.
     fn look(&self, style: &Style) -> Look {
+        if let Some(look) = self.dock_look { return look }
         let t = style.theme;
         let live = self.is_live();
         let frost = if self.matte && live {
@@ -499,12 +537,130 @@ impl Panel {
     }
 }
 
+/// A broad diagonal wash keeps the primary colour at the top and the label on a
+/// quieter part of the glass. Both layers sit underneath icons, thumbnails and text.
+fn folder_wash(p: &mut Painter, look: &mut Look, [x, y, w, h]: [f32; 4], theme: &Theme, palette: [[f32; 3]; 3]) {
+    use lucent_render::Quad;
+    // Scale the wash with the animated shape, not the preallocated window.
+    let expanded = crate::smoothstep(crate::dock::desktop::MAX_SIZE, 300.0, w);
+    // The full dock shader places three separate lights across its width.
+    // Keep only a trace on the rim, then paint the cover colours below.
+    look.ambient = palette;
+    look.ambient_mix = 0.12;
+    look.tint_fill = 0.0;
+    look.frost.vibrancy = look.frost.vibrancy.min(1.12);
+    look.frost.clarity *= 0.55;
+    look.body = [theme.menu[0], theme.menu[1], theme.menu[2]];
+    look.frost.pure = if theme.body == crate::ui::theme::Body::Live {
+        let veil = 0.14 + 0.54 * crate::smoothstep(0.20, 0.86, look.lum);
+        veil + (0.82 - veil) * expanded
+    } else {
+        1.0
+    };
+
+    let [a, b, c] = palette;
+    let mix = |l: [f32; 3], r: [f32; 3], t: f32, alpha| {
+        let f = |i: usize| l[i] + (r[i] - l[i]) * t;
+        [f(0), f(1), f(2), alpha]
+    };
+    let light = theme.text[0] < 0.5;
+    let base = if light { [0.98, 0.98, 1.0] } else { [0.035, 0.04, 0.065] };
+    let k = 1.0 - 0.60 * expanded;
+    let glass = Quad::new(x, y, w, h, [0.0; 4]).radius(look.radius);
+    p.quad(glass.ramp(2.0, [0.0, 0.55, 1.0], [
+        mix(a, b, 0.05, 0.68 * k), mix(a, b, 0.48, 0.35 * k), mix(c, a, 0.10, 0.60 * k),
+    ]));
+    let veil = |alpha| [base[0], base[1], base[2], alpha];
+    p.quad(glass.ramp(0.0, [0.0, 0.50, 1.0], [
+        veil(0.0), veil(0.045), veil(0.55 - 0.40 * expanded),
+    ]).border_ramp(0.85, [[1.0, 1.0, 1.0, 0.33], [1.0, 1.0, 1.0, 0.12], veil(0.18)]));
+}
+
+fn folder_look(mut look: Look, dock: &crate::dock::Dock, theme: &Theme, rect: [f32; 4], menu: bool) -> Look {
+    use crate::widgets::{Backdrop, BackdropStyle, card_radius};
+    let expanded = rect[2] > crate::dock::desktop::MAX_SIZE;
+    let popup = menu || (expanded && (look.hollow || dock.settings.clear_mode));
+    let style = if popup { BackdropStyle::Menu } else { BackdropStyle::Dock };
+    look.radius = (dock.settings.dock_radius as f32).clamp(0.0, dock.size.height * 0.5);
+    if dock.settings.clear_mode && !expanded {
+        // Clear mode gives each item the translucent capsule used by Dock::paint_clear_capsules.
+        look.radius = card_radius(look.radius, &dock.size);
+        look.hollow = false;
+        look.body = [theme.menu[0], theme.menu[1], theme.menu[2]];
+        look.frost.pure = 1.0;
+        return crate::backdrop_look(look, 0.78, theme, Backdrop { rect, alpha: 1.0, style }, false);
+    }
+    crate::backdrop_look(look, 1.0, theme, Backdrop { rect, alpha: 1.0, style }, false)
+}
+
 impl Drop for Panel {
     fn drop(&mut self) {
         crate::overlay::keep_on_top(self.hwnd, false);
         // A floating card that closes ends its own capture thread.
         if let Some(l) = self.live.take() {
             lucent_core::graphics::dxgi_capture::clear_overlay(&l);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Bar, dock::{Dock, body_of}};
+
+    #[test]
+    fn folder_ambiance_preserves_palette_and_adapts_to_brightness_and_opening() {
+        let palette = [[0.9, 0.1, 0.2], [0.1, 0.8, 0.9], [0.9, 0.6, 0.2]];
+        let paint = |id: &str, lum, width| {
+            let mut dock = Dock::new(Settings { theme: id.into(), ..Default::default() }, Lang::De);
+            dock.ambient = Some(palette);
+            let mut look = Bar::dock_look(&dock, body_of(&dock.settings, true), 1.0, lum, false);
+            let mut p = Painter::new(1.0, (400.0, 300.0));
+            folder_wash(&mut p, &mut look, [PAD, PAD, width, 88.0], &dock.theme, palette);
+            assert_eq!(look.ambient, palette);
+            assert!(look.ambient_mix < 0.2);
+            assert_eq!(look.tint_fill, 0.0);
+            assert_eq!(p.quads.len(), 2);
+            (look.frost.pure, p.quads[0].fill, p.quads[1].fill)
+        };
+        let (dark, colors, label) = paint("liquid-glass", 0.1, 100.0);
+        let (bright, _, _) = paint("liquid-glass", 0.9, 100.0);
+        let (opening, _, _) = paint("liquid-glass", 0.9, 230.0);
+        let (open, faded, _) = paint("liquid-glass", 0.9, 352.0);
+        assert!(dark < bright && bright < opening && opening < open);
+        assert!(colors[0][0] > colors[0][1] && colors[0][3] > faded[0][3]);
+        assert!(label[2][3] > label[0][3]);
+        let (solid, _, light_label) = paint("frost", 0.1, 100.0);
+        assert_eq!(solid, 1.0);
+        assert!(light_label[2][0] > label[2][0]);
+    }
+
+    #[test]
+    fn folder_base_uses_the_dock_material_including_glass_tint_and_music() {
+        let tile = [PAD, PAD, 100.0, 88.0];
+        for id in ["liquid-glass", "matte-glass", "obsidian", "transparent"] {
+            let settings = Settings { theme: id.into(), glass_tint: "mint".into(), ..Default::default() };
+            let mut dock = Dock::new(settings, Lang::De);
+            for music in [None, Some([[0.7, 0.3, 0.2]; 3])] {
+                dock.ambient = music;
+                let base = Bar::dock_look(&dock, body_of(&dock.settings, true), 1.25, 0.45, false);
+                let look = folder_look(base, &dock, &dock.theme, tile, false);
+                assert_eq!(look.ambient, base.ambient);
+                assert_eq!(look.ambient_mix, base.ambient_mix);
+                assert_eq!(look.tint_fill, base.tint_fill);
+                assert_eq!(look.body, base.body);
+                assert_eq!(look.hollow, base.hollow);
+                assert_eq!(look.frost.pure, base.frost.pure);
+                assert_eq!(look.frost.refraction, base.frost.refraction);
+                assert_eq!(look.frost.rim, base.frost.rim);
+                let menu = folder_look(base, &dock, &dock.theme, [PAD, PAD, 332.0, 248.0], true);
+                assert!(!menu.hollow && menu.opacity > 0.0);
+            }
+            dock.settings.clear_mode = true;
+            let base = Bar::dock_look(&dock, body_of(&dock.settings, true), 1.25, 0.45, false);
+            assert_eq!(base.opacity, 0.0);
+            let clear = folder_look(base, &dock, &dock.theme, tile, false);
+            assert!(!clear.hollow && clear.opacity == 0.78);
         }
     }
 }

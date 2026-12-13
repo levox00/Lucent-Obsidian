@@ -1696,7 +1696,11 @@ impl Dock {
         let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
         let km = 1.0 - (-dt * magnify::SPRING).exp();
         let calm = self.drag.is_none() && self.pin_slot.is_none() && !self.groups.busy() && !self.folders.busy() && self.wdrag.is_none() && self.menu.is_none();
-        let st = self.mag.step(km, &strip, cx, over && calm && !crate::motion::reduced() && !self.side(), cap);
+        let mut st = self.mag.step(km, &strip, cx, over && calm && !crate::motion::reduced() && !self.side(), cap);
+        if !self.settings.icon_magnify {
+            // Keep the label and glass droplet tracking the cursor even with stationary icons.
+            st.slots.fill(SlotMotion { shift: 0.0, scale: 1.0, lift: 0.0 });
+        }
         moving |= st.moving;
         self.motion = st.slots;
         self.best = st.best;
@@ -2450,20 +2454,20 @@ impl Dock {
             self.close_preview();
             return;
         }
-        if self.pull.is_some() {
-            let pill = self.pill();
-            let away = if self.top() { p.1 - (pill[1] + pill[3]) } else { pill[1] - p.1 };
-            if let Some(pl) = &mut self.pull {
-                pl.out = away > PULL_OUT;
-            }
+        let away = if self.top() { p.1 - (pill[1] + pill[3]) } else { pill[1] - p.1 };
+        if let Some(pl) = &mut self.pull {
+            pl.out = away > PULL_OUT;
             return;
         }
         // A widget pressed and dragged away from the bar (not a slider it captured): it is pulled off.
         let locked = self.settings.lock_widgets;
-        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left, .. }) = self.press.as_ref().filter(|_| !locked) {
+        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left, .. }) = &self.press {
+            // Pulling a locked media widget opens the standalone player without editing the layout.
+            let media = self.widgets.items.get(*k).is_some_and(|it| it.widget == "media");
             let dy = if self.top() { p.1 - at.1 } else { at.1 - p.1 };
-            if self.widgets.input.active.is_none() && dy > 12.0 && dy > (p.0 - at.0).abs() && !self.settings.side() {
-                self.pull = Some(Pull { k: *k, at: *at, out: false });
+            let outward = dy > 12.0 && (dy > (p.0 - at.0).abs() || self.side());
+            if self.widgets.input.active.is_none() && self.wdrag.is_none() && outward && (media || (!locked && !self.side())) {
+                self.pull = Some(Pull { k: *k, at: *at, out: away > PULL_OUT });
                 self.widgets.close();
                 return;
             }
@@ -2695,10 +2699,12 @@ impl Dock {
         let pl = self.pull.take()?;
         let p = self.cursor;
         self.press = None;
-        self.widgets.input.press_at = None;
+        self.widgets.input.cancel_press();
         // Where the widget sits on the bar, read before it leaves (after, its slot is gone and the card jumped up).
         let r = self.rect_of(&Key::Widget(pl.k), self.widgets.widths.get(pl.k).copied().unwrap_or(0.0));
-        let _ = self.remove_widget(pl.k);
+        if !self.settings.lock_widgets {
+            let _ = self.remove_widget(pl.k);
+        }
         Some(Command::FloatWidget(item, (r[0] + p.0 - pl.at.0, r[1] + p.1 - pl.at.1)))
     }
 
@@ -2762,7 +2768,7 @@ impl Dock {
             }
             // The app strip, tray and other auto-width widgets cannot stand alone: pulling them off removes them.
             let item = self.widgets.items.get(pl.k)?.clone();
-            let removed = self.remove_widget(pl.k);
+            let removed = if self.settings.lock_widgets { None } else { self.remove_widget(pl.k) };
             // The card lands where its ghost was drawn: the tile moved by the pointer travel.
             let r = self.widgets.tiles.get(pl.k).copied().unwrap_or([p.0, p.1, 0.0, 0.0]);
             let at = (r[0] + p.0 - pl.at.0, r[1] + p.1 - pl.at.1);
@@ -3704,6 +3710,31 @@ mod tests {
     }
 
     #[test]
+    fn pulling_the_media_widget_can_open_the_player_without_unlocking_the_layout() {
+        for locked in [true, false] {
+            for edge in ["bottom", "top", "left", "right"] {
+                let mut d = dock(Lang::En);
+                d.settings.lock_widgets = locked;
+                d.settings.position = edge.into();
+                let media = Item { instance: "song".into(), widget: "media".into(), span: Span::Two };
+                d.set_layout(vec![media.clone()]);
+                d.set_window(1920.0, d.window_height());
+                d.frame(1.0, &mut Fixed, 1.0);
+                let tile = d.to_window(d.rect_of(&Key::Widget(0), d.widgets.widths[0])).unwrap();
+                let at = (tile[0] + tile[2] * 0.25, tile[1] + tile[3] * 0.5);
+                let delta = if d.top() { 120.0 } else { -120.0 };
+                let out = if d.side() { (at.0 + delta, at.1) } else { (at.0, at.1 + delta) };
+                d.pointer_down(Button::Left, at, None);
+                d.pointer_move(out);
+                assert!(matches!(d.tear_off(), Some(Command::FloatWidget(item, _)) if item == media), "{edge} locked={locked}");
+                assert_eq!(d.leaving.is_none(), locked);
+                assert!(d.tear_off().is_none());
+                assert!(d.pointer_up(Button::Left, out, &mut Fixed, 1.0).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn locked_widgets_stay_where_they_are() {
         for locked in [false, true] {
             for to in [(60.0, 0.0), (0.0, -60.0)] {
@@ -4129,6 +4160,20 @@ mod tests {
         }
         let [_, _, w, h] = d.frame(1.0, &mut Fixed, 1.0).flyout_backdrop.unwrap().rect;
         assert_eq!([w, h], [236.0, 90.0]);
+    }
+
+    #[test]
+    fn disabling_magnification_preserves_the_hover_label() {
+        crate::motion::with_reduced_motion(false, || {
+            let mut d = dock(Lang::En);
+            d.pointer_move(centre(&d, "a"));
+            for _ in 0..6 { d.frame(1.0, &mut Fixed, 1.0); }
+            assert!(d.motion.iter().any(|slot| slot.scale > 1.0));
+            d.settings.icon_magnify = false;
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            assert!(d.motion.iter().all(|slot| slot.scale == 1.0 && slot.lift == 0.0 && slot.shift == 0.0));
+            assert!(frame.tooltip.is_some());
+        });
     }
 
     #[test]

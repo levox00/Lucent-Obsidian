@@ -131,6 +131,16 @@ pub fn default_pos(work: RECT, scale: f64) -> (i32, i32) {
     ((work.left + work.right - w) / 2, work.top + (16.0 * scale).round() as i32)
 }
 
+/// Keep the pointer over the transport row even if the lyrics appear mid-drag.
+fn drop_position((x, y): (i32, i32), work: RECT, scale: f64, big: bool) -> (i32, i32) {
+    let (width, height) = if big { BIG } else { (W, H) };
+    let band = if big { LYRIC_BIG } else { LYRIC_H };
+    let px = |v: f32| (v as f64 * scale).round() as i32;
+    let left = (x - px(width * 0.5)).clamp(work.left, (work.right - px(width)).max(work.left));
+    let top = (y - px(height * 0.5)).clamp(work.top, (work.bottom - px(height + band)).max(work.top));
+    (left, top)
+}
+
 pub fn cover_key(src: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
@@ -145,6 +155,28 @@ impl Island {
         // The music player stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, true);
         Ok(Island { panel, data: Data::default(), grip: [0.0; 4], suppressed: false, dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
+    }
+
+    pub fn carry(&mut self, cursor: (i32, i32)) {
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+        let monitor = unsafe { MonitorFromPoint(POINT { x: cursor.0, y: cursor.1 }, MONITOR_DEFAULTTONEAREST) };
+        let Some((work, _)) = crate::overlay::areas(monitor) else { return };
+        self.dragged = false;
+        self.hold = None;
+        let pos = drop_position(cursor, work, self.panel.scale, self.big);
+        if self.panel.pos != pos {
+            self.panel.place(pos);
+        }
+    }
+
+    /// Reuse the current synced line immediately, without waiting for another provider request.
+    pub fn prime_lyrics(&mut self, media: &Value, cached: &Value) {
+        let key = lyrics_key(text(media, "artist"), text(media, "title"));
+        if cached.get("key").and_then(Value::as_str) == Some(&key)
+            && cached.get("lines").and_then(Value::as_array).is_some_and(|lines| !lines.is_empty()) {
+            self.asked = key;
+            self.apply("lyrics", cached.clone());
+        }
     }
 
     fn media(&self) -> &Value {
@@ -291,6 +323,17 @@ impl Island {
     }
 
     pub fn draw(&mut self, style: &Style) -> Frame {
+        // A drag can start while idle. Give it a visible target until the button is released.
+        if !self.has_track() {
+            self.panel.resize((W, H));
+            return self.panel.draw(style, &self.data, |ui, r| {
+                let art = [ui.at(r, INSET, ART), r[1] + INSET, ART, ART];
+                ui.music_note(art, ui.t().text);
+                let off = INSET + ART + 12.0;
+                let width = W - off - INSET;
+                ui.label(ui.cx.t("media.notPlaying"), 14.0, 600, ui.at(r, off, width), width, r[1] + H * 0.5, Align::Start, ui.t().text);
+            });
+        }
         let recheck = self.commit();
         // The live state (status, position, abilities) with the track on screen.
         let mut m = self.media().clone();
@@ -317,6 +360,10 @@ impl Island {
         if show && !text(&m, "title").is_empty() && key != self.asked {
             self.asked = key.clone();
             self.lyrics.clear();
+            self.line_on = None;
+            self.line_prev.clear();
+            self.line_at = None;
+            self.lyrics_pause = Default::default();
             let dur = (num(&m, "durationMs").unwrap_or(0.0) / 1000.0).round() as i64;
             ask = Some(Act::Lyrics(text(&m, "artist").into(), text(&m, "title").into(), text(&m, "album").into(), dur));
         }
@@ -577,8 +624,52 @@ impl Island {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Share the native panel test's event loop. Keep the HWND hidden and never run a provider.
+    pub(crate) fn check_player(events: &ActiveEventLoop, gpus: &mut Vec<Gpu>) {
+        let mut player = Island::new(events, gpus, Lang::De, (100, 100), false).unwrap();
+        player.panel.set_live(None);
+        player.panel.shown = true;
+        let mut settings = lucent_core::storage::settings::Settings { show_lyrics: true, ..Default::default() };
+        let theme = crate::ui::theme::theme("liquid-glass", "");
+        let size = crate::ui::theme::size("compact");
+        let draw = |p: &mut Island, s: &_| p.draw(&Style { settings: s, theme: &theme, size: &size, lang: Lang::De });
+        assert!(draw(&mut player, &settings).acts.is_empty());
+        let mut track = serde_json::json!({"available":true, "title":"Test", "artist":"Artist", "status":"Playing", "positionMs":3500});
+        let lines = serde_json::json!({"key":lyrics_key("Artist", "Test"), "lines":[[0,"First"],[3000,"Second"],[6000,"Third"]]});
+        player.prime_lyrics(&track, &lines);
+        player.data.apply("media:state", track.clone());
+        let frame = draw(&mut player, &settings);
+        assert!(!frame.acts.iter().any(|a| matches!(a, Act::Lyrics(..))));
+        assert_eq!(player.line_on, Some(1));
+        assert_eq!(player.panel.card, (W, H + LYRIC_H));
+        player.big = true;
+        settings.lyrics_placement = "dock".into();
+        draw(&mut player, &settings);
+        assert_eq!(player.panel.card, (BIG.0, BIG.1 + LYRIC_BIG));
+        settings.show_lyrics = false;
+        draw(&mut player, &settings);
+        assert_eq!(player.panel.card, BIG);
+        settings.show_lyrics = true;
+        track["title"] = "Next".into();
+        track["thumbnail"] = "test".into();
+        player.data.apply("media:state", track);
+        let frame = draw(&mut player, &settings);
+        assert!(frame.acts.iter().any(|a| matches!(a, Act::Lyrics(_, title, ..) if title == "Next")));
+        player.apply("lyrics", lines);
+        assert!(player.lyrics.is_empty() && player.line_on.is_none());
+    }
+
+    #[test]
+    fn drops_leave_the_lyrics_band_on_screen_at_any_scale() {
+        let work = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        assert_eq!(drop_position((-960, 500), work, 1.5, false), (-1170, 464));
+        assert_eq!(drop_position((-1, 1039), work, 1.5, false), (-420, 926));
+        assert_eq!(drop_position((-1919, 0), work, 1.5, true), (-1920, 0));
+        assert_eq!(drop_position((-1, 1039), work, 1.5, true), (-510, 728));
+    }
 
     #[test]
     fn floating_player_preserves_its_source_across_restarts() {
