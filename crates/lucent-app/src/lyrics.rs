@@ -89,36 +89,13 @@ pub struct Caption {
 #[derive(Default)]
 pub(crate) struct Pulse {
     light: BassLight,
-    gap_light: BassLight,
-    edge_light: f32,
-    reached_corner: bool,
     previous: f32,
 }
 
 impl Pulse {
     pub fn step(&mut self, kick: f32, dt: f32) {
-        // The wave crossing the gap can finish even if the next beat has already started.
-        self.edge_light *= (-dt / 0.23).exp();
-        if self.gap_light.strength > 0.0 {
-            // Integrate only the fraction that reached the rim this frame. Keep
-            // the residue across beats without letting repeated hits overexpose it.
-            let landed = |t| smoothstep(0.56, 0.84, t);
-            let before = landed(self.gap_light.progress);
-            self.gap_light.progress += dt / 0.32;
-            let arrival = landed(self.gap_light.progress) - before;
-            let energy = self.gap_light.strength.powf(1.35);
-            self.edge_light += arrival * energy * (1.0 - 0.6 * self.edge_light);
-            self.edge_light = self.edge_light.min(1.0);
-            if self.gap_light.progress >= 1.0 {
-                self.gap_light = BassLight::default();
-            }
-        }
-        if self.edge_light < 0.003 {
-            self.edge_light = 0.0;
-        }
         let age = self.light.progress + dt / 0.46;
         if kick >= 0.033 && self.previous < 0.033 && (self.light.strength == 0.0 || age > 0.58) {
-            self.reached_corner = false;
             self.light = BassLight { progress: 0.0, strength: (kick * 6.0).clamp(0.28, 1.0) };
         } else if age >= 1.0 {
             self.light = BassLight::default();
@@ -132,28 +109,12 @@ impl Pulse {
     }
 
     pub fn active(&self) -> bool {
-        self.light.strength > 0.0 || self.gap_light.strength > 0.0 || self.edge_light > 0.0
-    }
-
-    fn gap_light(&mut self, half: [f32; 2], radius: f32) -> BassLight {
-        if self.light.strength > 0.0 && !self.reached_corner {
-            // Same path and easing as the caption rim in glass.wgsl. Trigger when the
-            // leading part of the highlight reaches the start of the rounded ends.
-            let r = radius.min(half[0]).min(half[1]).max(0.01);
-            let arm = half[0] - r;
-            let head = (arm + 1.65 * r) * (1.0 - (1.0 - self.light.progress).powi(2));
-            let spread = (half[0] * 0.31).clamp(12.0, 42.0);
-            if self.light.progress >= 0.28 && head + 0.5 * spread >= arm {
-                self.reached_corner = true;
-                self.gap_light = BassLight { progress: 0.0, strength: self.light.strength };
-            }
-        }
-        self.gap_light
+        self.light.strength > 0.0
     }
 }
 
 /// Keep text geometry independent of the pulse, even on the shared glass pass.
-pub(crate) fn apply_glass(settings: &Settings, pill: [f32; 4], painted: Caption, pulse: &mut Pulse, dock: &mut GlassDraw, popup: &mut Option<GlassDraw>) {
+pub(crate) fn apply_glass(settings: &Settings, pill: [f32; 4], painted: Caption, pulse: &Pulse, dock: &mut GlassDraw, popup: &mut Option<GlassDraw>) {
     let Some(surface) = popup.as_mut() else { return };
     let caption = painted.backdrop;
     // Without a permanent bridge the temporary neck narrows and breaks just as the
@@ -173,24 +134,12 @@ pub(crate) fn apply_glass(settings: &Settings, pill: [f32; 4], painted: Caption,
     let half = [w * 0.5, h * 0.5];
     let center = [x + half[0] - pill[0] - pill[2] * 0.5, y + half[1] - pill[1] - pill[3] * 0.5];
     dock.hover.lyrics = LyricGlass::Dock { center, half, alpha: caption.alpha, join, side: settings.side() };
-    if settings.lyrics_bass() && !settings.clear_mode && caption.alpha > 0.0 {
-        dock.hover.gap_light = pulse.gap_light(half, dock.look.radius);
-        dock.hover.edge_light = pulse.edge_light;
-    }
     if join > 0.0 {
         crate::extend_glass(dock, pill, center, half);
         dock.hover.bass_light = light;
         *popup = None;
     } else {
         surface.hover.bass_light = light;
-        if dock.hover.gap_light.strength > 0.0 || dock.hover.edge_light > 0.0 {
-            // With no bridge or sound visualizer, the normal pad may end before
-            // the caption. Include its facing edge without resizing the dock.
-            let axis = usize::from(!settings.side());
-            let mut near = center;
-            near[axis] -= center[axis].signum() * half[axis];
-            crate::extend_glass(dock, pill, near, [0.0; 2]);
-        }
     }
 }
 
@@ -709,25 +658,17 @@ mod tests {
                     settings.set_lyrics_effects(bridge, light);
                     let mut dock = glass(pill);
                     let mut popup = Some(glass(caption.rect));
-                    let mut pulse = Pulse { light: highlight, ..Default::default() };
+                    let pulse = Pulse { light: highlight, ..Default::default() };
                     let painted = Caption { backdrop: caption, rise: 1.0, capture: caption.rect, moving: false };
-                    apply_glass(&settings, pill, painted, &mut pulse, &mut dock, &mut popup);
+                    apply_glass(&settings, pill, painted, &pulse, &mut dock, &mut popup);
                     let joined = bridge && !clear_mode;
                     assert_eq!(popup.is_none(), joined);
                     assert_eq!(dock.hover.bass_light, if joined && light { highlight } else { BassLight::default() });
-                    assert_eq!(dock.hover.gap_light.strength, if light && !clear_mode { highlight.strength } else { 0.0 });
                     if let Some(surface) = popup {
-                        assert_eq!(surface.hover.gap_light, BassLight::default());
                         assert_eq!(surface.hover.bass_light, if light { highlight } else { BassLight::default() });
                         assert_eq!(surface.viewport, glass(caption.rect).viewport);
                         assert_eq!(surface.hover.wave, 0.0);
-                        if light && !clear_mode {
-                            assert!(dock.viewport[1] <= (caption.rect[1] + caption.rect[3]) * dock.look.dpr);
-                            let full_height = dock.viewport[3] / dock.look.dpr;
-                            assert_eq!(full_height - 2.0 * (dock.look.pad + dock.look.reach[1]), pill[3]);
-                        } else {
-                            assert_eq!(dock.viewport, glass(pill).viewport);
-                        }
+                        assert_eq!(dock.viewport, glass(pill).viewport);
                     }
                 }
             }
@@ -745,57 +686,10 @@ mod tests {
         assert!((0.4..0.5).contains(&pulse.light.progress));
         for _ in 0..20 { pulse.step(0.15, 0.02); }
         assert_eq!(pulse.light, BassLight::default());
+        assert!(!pulse.active());
         pulse.step(0.0, 0.02);
         pulse.step(0.09, 0.02);
         assert!(pulse.light.strength > 0.0);
-    }
-
-    #[test]
-    fn gap_light_starts_at_the_corners_then_finishes_independently() {
-        let half = [120.0, 18.0];
-        let mut pulse = Pulse::default();
-        pulse.step(0.15, 0.01);
-        for _ in 0..15 {
-            pulse.step(0.0, 0.01);
-            assert_eq!(pulse.gap_light(half, 24.0), BassLight::default());
-        }
-        for _ in 0..8 {
-            pulse.step(0.0, 0.01);
-            pulse.gap_light(half, 24.0);
-        }
-        assert!(pulse.gap_light.strength > 0.8 && pulse.gap_light.progress > 0.0);
-        for _ in 0..6 { pulse.step(0.0, 0.01); }
-        let previous = pulse.gap_light;
-        pulse.step(0.09, 0.01);
-        assert_eq!(pulse.light.progress, 0.0);
-        assert!(pulse.gap_light.progress > previous.progress);
-        for _ in 0..48 { pulse.step(0.0, 0.01); }
-        assert!(pulse.active() && pulse.edge_light > 0.0);
-        for _ in 0..140 { pulse.step(0.0, 0.01); }
-        assert!(!pulse.active());
-    }
-
-    #[test]
-    fn edge_light_accumulates_only_on_arrival_and_decays_across_beats() {
-        let deposit = |strength: f32, dt: f32| {
-            let mut pulse = Pulse { gap_light: BassLight { progress: 0.0, strength }, ..Default::default() };
-            for _ in 0..(0.16 / dt).round() as usize { pulse.step(0.0, dt); }
-            assert_eq!(pulse.edge_light, 0.0);
-            for _ in 0..(0.12 / dt).round() as usize { pulse.step(0.0, dt); }
-            pulse.edge_light
-        };
-        let strong = deposit(1.0, 0.01);
-        assert!(strong > 0.55 && strong < 1.0);
-        assert!(deposit(0.35, 0.01) < strong * 0.4);
-        assert!((strong - deposit(1.0, 0.005)).abs() < 0.035);
-        let mut pulse = Pulse::default();
-        for _ in 0..5 {
-            pulse.gap_light = BassLight { progress: 0.0, strength: 1.0 };
-            for _ in 0..28 { pulse.step(0.0, 0.01); }
-        }
-        assert!(pulse.edge_light > strong && pulse.edge_light <= 1.0);
-        for _ in 0..30 { pulse.step(0.0, 0.01); }
-        assert!(pulse.edge_light > 0.0 && pulse.edge_light < strong);
     }
 
     #[test]
@@ -826,7 +720,7 @@ mod tests {
             let mut dock = glass(pill);
             let mut popup = Some(glass(caption.rect));
             let painted = Caption { backdrop: caption, rise: 1.0, capture: caption.rect, moving: false };
-            apply_glass(&settings, pill, painted, &mut Pulse::default(), &mut dock, &mut popup);
+            apply_glass(&settings, pill, painted, &Pulse::default(), &mut dock, &mut popup);
             assert!(popup.is_none());
             assert!(matches!(dock.hover.lyrics, LyricGlass::Dock { join, side, .. } if join == 1.0 && side == edge.vertical()));
             for axis in 0..2 {
@@ -1197,7 +1091,7 @@ mod tests {
                 let caption = Caption { backdrop, capture: rest, moving: rise < 1.0, rise };
                 let mut dock = glass(pill);
                 let mut popup = Some(glass(rect));
-                apply_glass(&settings, pill, caption, &mut Pulse::default(), &mut dock, &mut popup);
+                apply_glass(&settings, pill, caption, &Pulse::default(), &mut dock, &mut popup);
                 if rise == 0.0 {
                     assert!(rect[0] >= pill[0] && rect[1] >= pill[1]);
                     assert!(rect[0] + rect[2] <= pill[0] + pill[2] && rect[1] + rect[3] <= pill[1] + pill[3]);

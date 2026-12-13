@@ -69,7 +69,7 @@ pub struct Panel {
     /// Enter / exit motion: the glass scales about the card centre, the content fades.
     pub zoom: f32,
     pub alpha: f32,
-    last_scene: u64,
+    last_scene: Option<(GlassDraw, u64)>,
     dirty: bool,
     region: (i32, i32, i32, i32, i32),
     /// Replaces the theme surface (the live island tinted by the cover); None = the theme's.
@@ -149,7 +149,7 @@ impl Panel {
             pictures: Pictures::default(),
             zoom: 1.0,
             alpha: 1.0,
-            last_scene: 0,
+            last_scene: None,
             dirty: true,
             region: (0, 0, 0, 0, 0),
             body: None,
@@ -463,12 +463,15 @@ impl Panel {
              [ix + dx * sx, iy + dy * sy, w * sx, h * sy])
         } else { (viewport, self.inner) };
         let glass = GlassDraw { look, hover: Hover::default(), viewport, inner };
-        let scene = crate::scene_hash(&glass, None, None, &p.quads, &p.texts);
-        if self.shown && (self.dirty || scene != self.last_scene) {
-            self.dirty = false;
-            self.last_scene = scene;
-            self.window.pre_present_notify();
-            self.renderer.render(&glass, None, None, &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
+        if self.shown {
+            let scene = (glass, crate::content_hash(&p.quads, &p.texts));
+            if self.dirty || self.last_scene.as_ref() != Some(&scene) {
+                self.window.pre_present_notify();
+                self.dirty = !self.renderer.render(&glass, None, None, &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
+                if !self.dirty {
+                    self.last_scene = Some(scene);
+                }
+            }
         }
         out
     }

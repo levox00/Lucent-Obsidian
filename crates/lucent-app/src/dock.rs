@@ -1530,13 +1530,12 @@ impl Dock {
 
     /// Â« Onde sonore Â»: the level of the app playing the current media (never the rest of the PC's sound) swells the
     /// glass bulge in the middle of the capsule, no bars. Returns the next redraw (~60 Hz while it moves).
-    fn step_beat(&mut self, dt: f32) -> Option<f32> {
+    fn step_beat(&mut self, dt: f32, caption_visible: bool) -> Option<f32> {
         let m = self.widgets.data.get("media:state");
         let text = |k: &str| m.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
         let playing = self.slide <= 0.5 && text("status") == "Playing";
-        let on = self.settings.sound_wave && playing;
-        let light = playing && self.settings.lyrics_bass() && self.settings.lyrics_placement == "outside"
-            && self.shows_lyrics() && !crate::motion::reduced();
+        let on = playing && self.settings.sound_wave && !self.side();
+        let light = playing && caption_visible && self.settings.lyrics_bass() && !crate::motion::reduced();
         if !light {
             self.lyrics_pulse = Default::default();
         }
@@ -1547,7 +1546,7 @@ impl Dock {
             0.0
         };
         let (artist, title) = (text("artist"), text("title"));
-        if on && !title.is_empty() && (self.wave_track.0 != artist || self.wave_track.1 != title) {
+        if (on || light) && !title.is_empty() && (self.wave_track.0 != artist || self.wave_track.1 != title) {
             artist.clone_into(&mut self.wave_track.0);
             title.clone_into(&mut self.wave_track.1);
             // Gapless change: keep the current shape and phase, relearn the new level.
@@ -1581,6 +1580,14 @@ impl Dock {
         let kick = (v - self.beat_avg).max(0.0);
         if light {
             self.lyrics_pulse.step(kick, dt);
+        }
+        // An invisible waveform must not change the scene on every audio sample.
+        // Keep sampling transients for the caption, and let an old wave settle first.
+        if !on && self.beat < 0.003 {
+            self.beat = 0.0;
+            self.wave_rise = 0.0;
+            self.wave_kick = 0.0;
+            return light.then_some(1.0 / 60.0);
         }
         if on && audible {
             self.wave_rise = (self.wave_rise + dt / 0.72).min(1.0);
@@ -1879,7 +1886,6 @@ impl Dock {
                 }
             }
         }
-        let wave_wake = self.step_beat(dt);
         let mut p = Painter::new(s, self.window);
         self.paint_clear_capsules(&mut p);
         self.paint_start(&mut p, hovered.as_ref());
@@ -2058,6 +2064,8 @@ impl Dock {
                 t.color[3] *= fade;
             }
         }
+        // Menus, groups and gaps between lyrics can suppress the caption even while music plays.
+        let wave_wake = self.step_beat(dt, lyrics.is_some_and(|c| c.backdrop.alpha > 0.0));
         let wake = [wake, wave_wake, lyric_wake, self.folders.wake()].into_iter().flatten().reduce(f32::min);
         let preview_backdrop = self.screen_preview_rect().map(|rect| widgets::Backdrop {
             rect,
@@ -3608,6 +3616,34 @@ mod tests {
     }
 
     #[test]
+    fn hidden_caption_stops_meter_requests_without_a_wave() {
+        let mut d = dock(Lang::En);
+        d.settings.sound_wave = false;
+        d.settings.lyrics_style = "bridge-bass".into();
+        d.widgets.data.apply("media:state", serde_json::json!({"title":"Track","status":"Playing"}));
+        d.advance_music(0.25, 0.016, false, true);
+        d.advance_music(0.95, 0.016, false, true);
+        assert!(d.lyrics_pulse.active());
+        assert_eq!(d.step_beat(0.016, false), None);
+        assert!(!d.lyrics_pulse.active());
+        assert_eq!(d.beat_avg, 0.0);
+        d.advance_music(0.95, 0.016, false, true);
+        assert!(!d.lyrics_pulse.active());
+        d.settings.sound_wave = true;
+        assert!(d.step_beat(0.016, false).is_some());
+    }
+
+    #[test]
+    fn caption_only_beats_leave_the_dock_wave_still() {
+        let mut d = dock(Lang::En);
+        let before = d.hover();
+        for _ in 0..60 { d.advance_music(0.3, 0.016, false, true); }
+        d.advance_music(0.8, 0.016, false, true);
+        assert!(d.lyrics_pulse.active());
+        assert_eq!(d.hover(), before);
+    }
+
+    #[test]
     fn gapless_music_changes_keep_the_current_wave_and_relearn_the_level() {
         let mut d = dock(Lang::En);
         d.settings.sound_wave = true;
@@ -3615,7 +3651,7 @@ mod tests {
         for _ in 0..50 { d.advance_music(0.45, 0.02, true, false); }
         let (level, phase) = (d.beat, d.beat_phase);
         d.widgets.data.apply("media:state", serde_json::json!({"artist":"B","title":"Next","status":"Playing"}));
-        d.step_beat(0.0);
+        d.step_beat(0.0, false);
         assert_eq!((d.beat, d.beat_phase, d.wave_rise), (level, phase, 1.0));
         d.advance_music(1.0, 0.016, true, true);
         assert!(d.beat > level && d.beat < level + 0.06);

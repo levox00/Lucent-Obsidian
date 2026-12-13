@@ -83,16 +83,14 @@ fn fs_gauss(v: VsOut) -> @location(0) vec4f {
 
 struct CompU {
     size: vec2f,  // canvas size in device px
-    edge_light: f32, // bass energy collected outside the dock rim
+    wave_rise: f32, // dock waveform entrance
     bass_progress: f32,
     inner: vec4f, // pill rect inside the captured frame: xy = offset, zw = scale (uv; y scale negative)
     tint: vec4f,  // veil colour + base opacity
     body: vec4f,  // rgb = solid theme surface, w = pure (1 = flat body)
-    amb0: vec3f,  // live ambient palette (rgb), [0] tints highlights
-    gap_progress: f32,
-    amb1: vec3f,
-    gap_strength: f32,
-    amb2: vec4f, // RGB and music wave entrance progress
+    amb0: vec4f,  // live ambient palette (rgb), [0] tints highlights
+    amb1: vec4f,
+    amb2: vec4f,
     p0: vec4f,    // radius, dpr, refract, clarity
     p1: vec4f,    // rim, vibrancy, lum, hoverActive
     p2: vec4f,    // hoverX, hoverY, hoverVel, hoverRadius
@@ -196,7 +194,7 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     // Raise the centre first. Applying this after tanh also keeps a loud
     // opening beat at maximum sensitivity from jumping to the height limit.
     let delay = 0.26 * clamp(abs(x) / max(hp.x, 1.0), 0.0, 1.0);
-    let rise = smoothstep(delay, 0.74 + delay, cu.amb2.w);
+    let rise = smoothstep(delay, 0.74 + delay, cu.wave_rise);
     return rise * dpr * 18.0 * tanh(clamp(raw / 18.0, 0.0, 8.0));
 }
 
@@ -327,52 +325,6 @@ fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
 
 const BASS_RIM_CORE: f32 = 0.50;
 const BASS_RIM_GLOW: f32 = 0.09;
-const GAP_LIGHT_PEAK: f32 = 0.80 * (BASS_RIM_CORE + BASS_RIM_GLOW);
-
-// Travel from the facing caption edge to the actual, animated dock outline.
-// The outline determines travel distance. The full glass shape masks the light at composition.
-fn gapLight(p: vec2f, hp: vec2f, radius: f32) -> f32 {
-    let dir = captionDirection();
-    let tangent = abs(dir.yx);
-    let local = p - cu.caption.xy;
-    let half = cu.caption.zw;
-    let dpr = u_dpr();
-    let x = dot(local, tangent) / max(1.0, 1.2 * dot(half, tangent));
-    let fromEdge = (-dot(local, dir) - dot(half, abs(dir))) / dpr;
-    let toward = (dot(p, dir) - dot(hp, abs(dir))) / dpr;
-    if (abs(x) >= 1.0 || fromEdge < 0.0 || toward <= 1.0) {
-        return 0.0;
-    }
-    let remaining = sdPill(p, hp, radius) / dpr;
-    if (remaining <= 1.0) {
-        return 0.0;
-    }
-    let source = sdRoundedBox(local, half, min(u_radius(), min(half.x, half.y))) / dpr;
-    let t = cu.gap_progress;
-    // The middle lands first. The wave narrows as it reaches the moving edge.
-    let travel = clamp((t - 0.09 * x * x) / 0.73, 0.0, 1.0);
-    let progress = travel * (1.55 - 0.55 * travel);
-    let delta = mix(source, 2.0 - remaining, progress);
-    let width = mix(clamp(0.17 * (fromEdge + remaining), 1.8, 4.0), 1.15, smoothstep(0.46, 1.0, travel));
-    let front = exp(-delta * delta / (width * width));
-    let glow = exp(-abs(delta) / (1.65 * width));
-    let envelope = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.48, 1.0, t));
-    let span = 1.0 - smoothstep(0.59, 1.0, abs(x));
-    let drift = x - mix(-0.15, 0.36, t);
-    let focus = 0.55 + 0.45 * exp(-4.5 * drift * drift);
-    let mask = smoothstep(1.0, 2.0, remaining) * smoothstep(0.0, 1.0, fromEdge)
-             * smoothstep(2.0, 7.0, fromEdge + remaining) * smoothstep(1.0, 2.0, toward);
-    let incoming = cu.gap_strength * envelope * focus * mix(glow, front, 0.74);
-    // Gather the arriving light into a fine line and a wider, softer penumbra.
-    // The residue follows the deformed glass even after the travelling pulse ends.
-    let charge = cu.edge_light;
-    let offset = max(0.0, remaining - 2.0);
-    let core = exp(-offset * offset / (0.65 + charge));
-    let haze = exp(-offset / (2.1 + 2.6 * charge));
-    let deposit = charge * (0.74 * core + 0.26 * haze) * (1.0 - smoothstep(0.20, 1.0, abs(x)) * 0.30);
-    let intensity = incoming + (1.0 - incoming) * deposit;
-    return GAP_LIGHT_PEAK * cu.lyric_fx.x * span * mask * intensity;
-}
 
 @fragment
 fn fs_composite(v: VsOut) -> @location(0) vec4f {
@@ -515,7 +467,8 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
         let head = reach * (1.0 - (1.0 - u) * (1.0 - u));
         let spread = clamp(half.x * 0.31, 12.0 * dpr, 42.0 * dpr);
         let delta = (along - head) / spread;
-        let pulse = cu.lyric_fx.w * smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.48, 1.0, u));
+        let upper = smoothstep(0.0, 0.45 * radius, q.y);
+        let pulse = upper * cu.lyric_fx.w * smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.48, 1.0, u));
         let edge = sdRoundedBox(q, half, radius);
         let travel = pulse * exp(-delta * delta) * smoothstep(-radius, 0.1 * radius, dy);
         let source = vec2f(q.x / max(1.0, half.x * 0.52), (q.y - half.y + 4.0 * dpr) / (14.0 * dpr));
@@ -535,19 +488,11 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
         }
         col = mix(col, warm, light);
     }
-    // Place the travelling light behind the complete silhouette, including
-    // the bridge, its rounded shoulders and any widget drop. Even hollow glass
-    // occludes this layer. Keep the anti-aliased contour entirely untouched.
-    var behind = vec4f(0.0);
-    if ((cu.gap_strength > 0.0 || cu.edge_light > 0.0) && cu.lyric_fx.x > 0.0 && d > dpr) {
-        let wave = gapLight(p, hp, r) * smoothstep(1.0, 2.0, d / dpr);
-        behind = vec4f(warm, 1.0) * wave;
-    }
     if (cu.fx.y > 0.5) {
         // « Transparent »: no fill, a 1 px white hairline (brighter on the top lip) and the droplet still bends it.
         let line = smoothstep(-1.25 * dpr, -0.25 * dpr, d) * (1.0 - smoothstep(0.0, 0.75 * dpr, d));
         let a = line * min(1.0, 0.18 + 0.12 * top + light) * op;
-        return vec4f(vec3f(a), a) + op * behind;
+        return vec4f(vec3f(a), a);
     }
     // Two-layer drop shadow from the same deformed capsule (light from above), premultiplied black.
     let ds = sdShape(p + vec2f(0.0, 2.0 * dpr), hp, r);
@@ -558,5 +503,5 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let glow = 0.55 * ambience * (1.0 - smoothstep(-6.0 * dpr, 20.0 * dpr, d));
     let outA = 1.0 - (1.0 - shadow) * (1.0 - glow) * (1.0 - halo);
     let glass = vec4f(clamp(col, vec3f(0.0), vec3f(1.0)) * alpha + (1.0 - alpha) * (glow * amb * (1.0 - halo) + halo * warm), alpha + (1.0 - alpha) * outA);
-    return op * (glass + (1.0 - glass.a) * behind);
+    return op * glass;
 }
