@@ -34,8 +34,17 @@ impl Data {
             "media:state" => {
                 // An unchanged cover is left out of the event (`coverKept`): keep the one we have.
                 if v.get("coverKept").and_then(Value::as_bool) == Some(true) {
-                    if let Some(old) = self.values.get("media:state").and_then(|o| o.get("thumbnail")).cloned() {
-                        v["thumbnail"] = old;
+                    if let Some(current) = self.values.get_mut(topic).filter(|o| o.get("thumbnail").is_some()) {
+                        // Compare only the timeline and metadata. Move the original
+                        // allocation back even when the event requires no redraw.
+                        let cover = current["thumbnail"].take();
+                        v["thumbnail"] = Value::Null;
+                        let changed = *current != v;
+                        if changed {
+                            *current = v;
+                        }
+                        current["thumbnail"] = cover;
+                        return changed;
                     }
                 }
                 self.put(topic.to_string(), v)
@@ -91,6 +100,21 @@ pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timeline_updates_reuse_the_cover_and_still_skip_duplicate_frames() {
+        let mut d = Data::default();
+        d.apply("media:state", json!({"thumbnail": "x".repeat(256 * 1024)}));
+        let original = text(d.get("media:state"), "thumbnail").as_ptr();
+        for position in 0..100 {
+            let update = json!({"positionMs": position, "coverKept": true, "thumbnail": null});
+            assert!(d.apply("media:state", update.clone()));
+            assert!(!d.apply("media:state", update));
+            assert_eq!(text(d.get("media:state"), "thumbnail").as_ptr(), original);
+        }
+        assert!(d.apply("media:state", json!({"thumbnail": null, "coverKept": false})));
+        assert!(d.get("media:state")["thumbnail"].is_null());
+    }
 
     #[test]
     fn events_replace_and_media_keeps_its_cover() {

@@ -367,6 +367,17 @@ pub fn minimize(hwnd: HWND, icon: RECT) {
 /// Snapshot started on the mouse press (`prepare`): (window, when, picture once taken).
 type Prepared = (isize, Instant, Arc<OnceLock<Option<Arc<super::genie_funnel::Snap>>>>);
 static PREPARED: Lazy<Mutex<Option<Prepared>>> = Lazy::new(|| Mutex::new(None));
+const PREPARE_TTL: Duration = Duration::from_secs(3);
+
+/// A press that never became a minimize can otherwise retain a full window indefinitely.
+pub fn release_stale_snapshots(now: Instant, gaming: bool) {
+    let mut prepared = PREPARED.lock();
+    if prepared.as_ref().is_some_and(|(_, at, _)| now.saturating_duration_since(*at) >= PREPARE_TTL) {
+        *prepared = None;
+    }
+    drop(prepared);
+    super::genie_funnel::release_stale(now, gaming);
+}
 
 /// Starts the genie snapshot of `hwnd` on a mouse press (dock icon or title-bar minimize button), so
 /// the release that minimizes finds it ready: the funnel's first frame no longer waits on
@@ -387,7 +398,7 @@ pub fn prepare(hwnd: HWND) {
 /// The picture of `hwnd` at `win`: the one prepared on the press if it is fresh and the same size
 /// (waits up to 150 ms for it to finish), else a new one when `fresh` allows (the window is still shown).
 fn snapshot(hwnd: HWND, win: Rf, fresh: bool) -> Option<Arc<super::genie_funnel::Snap>> {
-    let prepared = PREPARED.lock().take().filter(|(h, at, _)| *h == hwnd.0 as isize && at.elapsed() < Duration::from_secs(3));
+    let prepared = PREPARED.lock().take().filter(|(h, at, _)| *h == hwnd.0 as isize && at.elapsed() < PREPARE_TTL);
     if let Some((_, _, cell)) = prepared {
         let deadline = Instant::now() + Duration::from_millis(150);
         while cell.get().is_none() && Instant::now() < deadline {

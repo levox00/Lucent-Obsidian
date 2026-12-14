@@ -137,6 +137,12 @@ pub(crate) struct Shared {
     empty_view: wgpu::TextureView,
 }
 
+// Do not reallocate for ordinary changes in widget counts and animation.
+fn idle_capacity(capacity: usize, count: u32) -> usize {
+    let desired = (count as usize).max(64).next_power_of_two();
+    if capacity / desired >= 4 { desired } else { capacity }
+}
+
 pub(crate) struct UiPipeline {
     shared: Shared,
     globals: wgpu::Buffer,
@@ -256,6 +262,19 @@ impl UiPipeline {
         self.group = Self::bind_group(device, &self.shared.layout, &self.globals, &self.icons_view, &self.media_view, &self.pictures_view, &self.shared.sampler);
     }
 
+    pub(crate) fn instance_bytes(&self) -> u64 {
+        self.instances.size()
+    }
+
+    pub(crate) fn release_idle(&mut self, device: &wgpu::Device) {
+        let capacity = idle_capacity(self.capacity, self.count);
+        if capacity < self.capacity {
+            self.capacity = capacity;
+            self.instances = Self::instance_buffer(device, capacity);
+            self.count = 0;
+        }
+    }
+
     pub(crate) fn release_transient(&mut self, device: &wgpu::Device) {
         if self.capacity > 64 {
             self.capacity = 64;
@@ -369,6 +388,14 @@ impl UiPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_resize_ignores_small_fluctuations_but_releases_large_flyouts() {
+        assert_eq!(super::idle_capacity(128, 40), 128);
+        assert_eq!(super::idle_capacity(512, 97), 128);
+        assert_eq!(super::idle_capacity(512, 0), 64);
+        assert_eq!(super::idle_capacity(512, 480), 512);
+    }
 
     #[test]
     fn the_ui_shader_validates_and_matches_the_instance_layout() {

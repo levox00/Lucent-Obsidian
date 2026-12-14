@@ -31,6 +31,7 @@ mod a11y;
 mod hover;
 mod island;
 mod lyrics;
+mod memory;
 mod group_pins;
 mod floating_groups;
 mod pinned;
@@ -606,6 +607,7 @@ struct Bar {
     lum: f32,
     lum_target: f32,
     last_frame: Option<Instant>,
+    idle_memory: memory::IdleMemory,
     /// ShowWindow done (a hidden window's swapchain only ever reports Occluded).
     shown: bool,
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
@@ -1185,11 +1187,11 @@ struct App {
     gpus: Vec<Gpu>,
     apps: Vec<AppEntry>,
     /// Decoded icons, uploaded to every dock (one decode per icon whatever the number of monitors).
-    icon_cache: lru::LruCache<String, Vec<Vec<u8>>>,
+    icon_cache: ui::icons::IconCache,
     requested: HashSet<String>,
     icons: Sender<String>,
     /// Decoded widget pictures (the latest few), uploaded to every dock.
-    picture_cache: lru::LruCache<String, (Vec<Vec<u8>>, [f32; 4])>,
+    picture_cache: ui::icons::PictureCache,
     pictures: Sender<(String, String)>,
     wake: Sender<AppRefresh>,
     watch: watch::Watch,
@@ -1800,6 +1802,7 @@ impl App {
             lum: -1.0,
             lum_target: 0.0,
             last_frame: None,
+            idle_memory: Default::default(),
             shown: false,
             full: false,
             auto_hidden: false,
@@ -2435,15 +2438,13 @@ impl App {
                 for i in 0..self.bars.len() {
                     self.sync_preview_actions(i);
                 }
+                self.maintain_memory(Instant::now());
                 if self.gaming.is_some_and(|due| Instant::now() >= due) {
                     self.gaming = Some(Instant::now() + Duration::from_secs(20));
                     // Preserve active docks on other monitors and the live image layers.
                     for bar in self.bars.iter_mut().filter(|bar| !bar.shown) {
                         bar.renderer.release_transient();
                         bar.dirty = true;
-                    }
-                    while self.icon_cache.len() > lucent_render::ICON_LAYERS as usize {
-                        self.icon_cache.pop_lru();
                     }
                     lucent_core::win32::working_set::trim_own_working_set();
                 }
@@ -4895,8 +4896,8 @@ fn main() {
         bars: Vec::new(),
         gpus: Vec::new(),
         apps: Vec::new(),
-        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
-        picture_cache: lru::LruCache::new(std::num::NonZeroUsize::new(lucent_render::PICTURE_LAYERS as usize).unwrap()),
+        icon_cache: Default::default(),
+        picture_cache: Default::default(),
         anims: HashMap::new(),
         pictures,
         requested: HashSet::new(),

@@ -32,14 +32,14 @@
 //!   pointer is over Settings: a software cursor is baked into the desktop image and showed up behind
 //!   the glass (frames that must be taken then, on open / move, get the pointer box painted over).
 //! * « Verre liquide sur tous les écrans » (off by default): each extra dock (`dock-1`…, one per other
-//!   monitor) gets its own thread, D3D device and duplication of its own output (`extra_loop`), excluded
+//!   monitor) gets its own thread and duplication of its own output (`extra_loop`), excluded
 //!   from capture like the main dock, served as `glass://capture?dock=<label>`. Same idle gating, at most 30 fps (15 in eco mode); it polls
 //!   every 250 ms instead of parking while its dock is hidden. Snapshot mode takes a still on that
 //!   output and releases the duplication. Off: threads end, exclusions are dropped.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
@@ -50,7 +50,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -303,6 +303,59 @@ struct ExtraSlot {
     frame: Mutex<FrameBuffer>,
     force: AtomicBool,
     refresh: AtomicBool,
+    memory: Arc<ReadbackMemory>,
+}
+
+/// CPU buffer capacity and logical staging texture bytes. These exclude driver
+/// allocations, row padding and the desktop surface owned by DXGI.
+#[derive(Debug)]
+pub struct CaptureMemory {
+    pub label: String,
+    pub frame_bytes: usize,
+    pub heap_bytes: usize,
+    pub staging_bytes: usize,
+}
+
+#[derive(Default)]
+struct ReadbackMemory {
+    staging: [AtomicUsize; 2],
+    scratch: AtomicUsize,
+    metadata: AtomicUsize,
+}
+
+static PRIMARY_MEMORY: Lazy<Arc<ReadbackMemory>> = Lazy::new(Arc::default);
+
+impl ReadbackMemory {
+    fn sample(&self, label: &str, frame: &Mutex<FrameBuffer>, slot: usize) -> Option<CaptureMemory> {
+        let frame = frame.try_lock()?;
+        let extra = if slot == 1 { &self.scratch } else { &self.metadata };
+        Some(CaptureMemory {
+            label: label.to_owned(),
+            frame_bytes: frame.bgra.len(),
+            heap_bytes: frame.bgra.capacity() + extra.load(Ordering::Relaxed),
+            staging_bytes: self.staging[slot].load(Ordering::Relaxed),
+        })
+    }
+
+    fn reset(&self) {
+        self.staging.iter().for_each(|size| size.store(0, Ordering::Relaxed));
+        self.scratch.store(0, Ordering::Relaxed);
+        self.metadata.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Best-effort snapshot. Omit a busy frame rather than blocking the UI on a readback.
+/// Metadata shared by the dock and Settings is counted once, under the primary dock.
+pub fn memory_usage() -> Vec<CaptureMemory> {
+    let mut usage = Vec::new();
+    usage.extend(PRIMARY_MEMORY.sample("dock", &LATEST, 0));
+    usage.extend(PRIMARY_MEMORY.sample("settings", &PANEL, 1));
+    if let Some(slots) = EXTRAS.try_lock() {
+        for (label, slot) in slots.iter() {
+            usage.extend(slot.memory.sample(label, &slot.frame, 0));
+        }
+    }
+    usage
 }
 
 pub fn set_extra_enabled(enabled: bool) {
@@ -343,7 +396,7 @@ pub fn set_overlay_rect(label: &str, hwnd: isize, rect: RECT) {
         return;
     }
     // New dock, or its window was rebuilt (monitor change): a fresh slot; the old thread sees it replaced.
-    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true), refresh: AtomicBool::new(false) });
+    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true), refresh: AtomicBool::new(false), memory: Arc::default() });
     map.insert(label.to_string(), slot.clone());
     drop(map);
     let label = label.to_string();
@@ -430,6 +483,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         }
         if !active {
             capture = None;
+            discard_hidden_live_frame(&slot.frame, snap);
             slot.force.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(250));
             continue;
@@ -437,7 +491,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         let rect = *slot.rect.lock();
         let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         if capture.as_ref().is_none_or(|c| !contains_point(&c.desktop, cx, cy)) {
-            match Capture::create(&rect) {
+            match Capture::create(&rect, slot.memory.clone()) {
                 Ok(c) => {
                     capture = Some(c);
                     slot.force.store(true, Ordering::SeqCst);
@@ -662,9 +716,16 @@ pub fn set_enabled(dock_hwnd: Option<isize>, enabled: bool) {
     wake();
 }
 
-struct Capture {
+/// One D3D11 device per adapter, with a separate duplication and staging
+/// textures per output. A weak cache lets the last paused monitor free it.
+struct ReadbackDevice {
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    context: Mutex<ID3D11DeviceContext>,
+}
+
+struct Capture {
+    gpu: Arc<ReadbackDevice>,
+    memory: Arc<ReadbackMemory>,
     duplication: IDXGIOutputDuplication,
     desktop: RECT,
     /// One reused staging texture per region (0 = dock, 1 = Settings window).
@@ -698,14 +759,50 @@ fn retained_band(frame: &FrameBuffer, origin: [i32; 2], w: u32, h: u32) -> Optio
     (dx.checked_add(frame.width)? <= w && dy.checked_add(frame.height)? <= h).then_some((dx as usize * 4, dy as usize))
 }
 
+/// On reveal, live capture is forced and the renderer can show the previous
+/// GPU texture until the first new frame. Only snapshots reuse their CPU copy.
+fn discard_hidden_live_frame(frame: &Mutex<FrameBuffer>, snapshot: bool) {
+    if !snapshot && let Some(mut pixels) = frame.try_lock() && pixels.bgra.capacity() > 0 {
+        *pixels = FrameBuffer::empty();
+    }
+}
+
+/// Avoid keeping a large flyout's pixels behind a collapsed dock. Allow some
+/// slack for hover and title changes rather than reallocating on each frame.
+/// Only used for buffers whose entire contents are about to be overwritten.
+fn resize_pixels(pixels: &mut Vec<u8>, bytes: usize) {
+    const SLACK: usize = 64 * 1024;
+    if pixels.capacity() > bytes.saturating_mul(2) && pixels.capacity() - bytes >= 4 * SLACK {
+        *pixels = Vec::new();
+    }
+    if pixels.capacity() < bytes {
+        pixels.reserve_exact(bytes.next_multiple_of(SLACK) - pixels.len());
+    }
+    pixels.resize(bytes, 0);
+}
+
+/// One region can stop while another on the same output remains live.
+/// In particular, closing Settings must retire both its readback texture
+/// and its spare CPU buffer even when the dock keeps the device alive.
+fn retire_region<T>(texture: &mut Option<T>, scratch: Option<&mut Vec<u8>>, memory: &ReadbackMemory) {
+    let slot = usize::from(scratch.is_some());
+    *texture = None;
+    memory.staging[slot].store(0, Ordering::Relaxed);
+    if let Some(pixels) = scratch {
+        *pixels = Vec::new();
+        memory.scratch.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Refresh a dock from a desktop read, preserving its old pixels only when
 /// an overlay has expanded a valid still on the same output.
 fn copy_dock_pixels<'a>(frame: &mut FrameBuffer, origin: [i32; 2], w: u32, h: u32, extending: bool, row: impl Fn(usize) -> &'a [u8]) {
     let row_bytes = w as usize * 4;
     let keep = extending.then(|| retained_band(frame, origin, w, h)).flatten();
-    // No-op (no allocation) unless the dock rect changed size.
-    frame.bgra.resize(row_bytes * h as usize, 0);
+    let bytes = row_bytes * h as usize;
     if let Some((dx, dy)) = keep {
+        frame.bgra.reserve_exact(bytes - frame.bgra.len());
+        frame.bgra.resize(bytes, 0);
         // Relocate the old pixels from bottom to top in the same allocation.
         // Each destination row starts at or after its original offset.
         let old_stride = frame.width as usize * 4;
@@ -724,6 +821,7 @@ fn copy_dock_pixels<'a>(frame: &mut FrameBuffer, origin: [i32; 2], w: u32, h: u3
             }
         }
     } else {
+        resize_pixels(&mut frame.bgra, bytes);
         for (y, out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
             out.copy_from_slice(row(y));
         }
@@ -782,17 +880,30 @@ fn overlap(a: &RECT, b: &RECT) -> i64 {
     w * h
 }
 
-impl Capture {
-    fn create(target: &RECT) -> Result<Capture, String> {
-        let (adapter, output, desc) = find_output(target).ok_or("no DXGI output under the dock")?;
-        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
-            return Err("rotated displays are not supported by liquid glass".into());
+impl ReadbackDevice {
+    fn acquire(adapter: &IDXGIAdapter1) -> Result<Arc<Self>, String> {
+        type Devices = HashMap<(i32, u32), Weak<ReadbackDevice>>;
+        static DEVICES: Lazy<Mutex<Devices>> = Lazy::new(|| Mutex::new(HashMap::new()));
+        let luid = unsafe { adapter.GetDesc1() }.map_err(|e| format!("GetDesc1: {e}"))?.AdapterLuid;
+        let key = (luid.HighPart, luid.LowPart);
+        let mut devices = DEVICES.lock();
+        devices.retain(|_, d| d.strong_count() > 0);
+        if let Some(gpu) = devices.get(&key).and_then(Weak::upgrade)
+            && unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok()
+        {
+            return Ok(gpu);
         }
+        let gpu = Self::create(adapter)?;
+        devices.insert(key, Arc::downgrade(&gpu));
+        Ok(gpu)
+    }
+
+    fn create(adapter: &IDXGIAdapter1) -> Result<Arc<Self>, String> {
         unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             D3D11CreateDevice(
-                &adapter,
+                adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -805,9 +916,38 @@ impl Capture {
             .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
-            let duplication = output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
-            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None], metadata: Vec::new(), scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
+            // DXGI may enter the immediate context internally on either capture thread.
+            if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            Ok(Arc::new(Self { device, context: Mutex::new(context) }))
         }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.memory.reset();
+    }
+}
+
+impl Capture {
+    fn create(target: &RECT, memory: Arc<ReadbackMemory>) -> Result<Capture, String> {
+        let (adapter, output, desc) = find_output(target).ok_or("no DXGI output under the dock")?;
+        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+            return Err("rotated displays are not supported by liquid glass".into());
+        }
+        let mut gpu = ReadbackDevice::acquire(&adapter)?;
+        let duplication = match unsafe { output.DuplicateOutput(&gpu.device) } {
+            Ok(duplication) => duplication,
+            // A driver refusing a second output on this device can still use a private one.
+            Err(_) if Arc::strong_count(&gpu) > 1 => {
+                gpu = ReadbackDevice::create(&adapter)?;
+                unsafe { output.DuplicateOutput(&gpu.device) }.map_err(|e| format!("DuplicateOutput: {e}"))?
+            }
+            Err(e) => return Err(format!("DuplicateOutput: {e}")),
+        };
+        Ok(Capture { gpu, memory, duplication, desktop: desc.DesktopCoordinates, staging: [None, None], metadata: Vec::new(), scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
     }
 
     /// Dock rect clamped to this output, in output-relative coordinates.
@@ -827,6 +967,7 @@ impl Capture {
         }
         if self.metadata.len() < size {
             self.metadata.resize(size, 0);
+            self.memory.metadata.store(self.metadata.capacity(), Ordering::Relaxed);
         }
         unsafe {
             let mut required = 0u32;
@@ -875,9 +1016,10 @@ impl Capture {
             MiscFlags: 0,
         };
         let mut tex: Option<ID3D11Texture2D> = None;
-        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
+        unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
         let tex = tex.ok_or("no staging texture")?;
         self.staging[slot] = Some((tex.clone(), w, h));
+        self.memory.staging[slot].store(w as usize * h as usize * 4, Ordering::Relaxed);
         Ok(tex)
     }
 
@@ -901,9 +1043,13 @@ impl Capture {
             back: 1,
         };
         unsafe {
-            self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
+            // The immediate context is serialized only per adapter. Never hold
+            // this guard across AcquireNextFrame, pixel processing or frame locks.
+            let context = self.gpu.context.lock();
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            drop(context);
             let row_bytes = w as usize * 4;
             let mut frame = target.lock();
             let src = mapped.pData as *const u8;
@@ -911,11 +1057,11 @@ impl Capture {
             let origin = [self.desktop.left + local.left, self.desktop.top + local.top];
             let same_size = frame.seq != 0 && frame.origin == origin && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
             if same_size && frame.bgra.chunks_exact(row_bytes).enumerate().all(|(y, old)| old == row(y)) {
-                self.context.Unmap(&staging, 0);
+                self.gpu.context.lock().Unmap(&staging, 0);
                 return Ok(None);
             }
             copy_dock_pixels(&mut frame, origin, w, h, extending, row);
-            self.context.Unmap(&staging, 0);
+            self.gpu.context.lock().Unmap(&staging, 0);
             frame.width = w;
             frame.height = h;
             frame.inner = inner;
@@ -938,13 +1084,17 @@ impl Capture {
             return Ok(None);
         }
         unsafe {
-            self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
+            // The immediate context is serialized only per adapter. Never hold
+            // this guard across AcquireNextFrame, pixel processing or frame locks.
+            let context = self.gpu.context.lock();
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            drop(context);
             let pitch = mapped.RowPitch as usize;
             let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h as usize - 1) + w as usize * 4);
             downsample_bgra_to_rgba(src, pitch, w2, h2, &mut self.scratch);
-            self.context.Unmap(&staging, 0);
+            self.gpu.context.lock().Unmap(&staging, 0);
         }
         if let Some((px, py)) = pointer {
             let (x0, y0, x1, y1) = POINTER_BOX;
@@ -954,10 +1104,16 @@ impl Capture {
         }
         let inner = inner.map(|v| v / PANEL_SCALE as u32);
         let mut frame = PANEL.lock();
+        self.memory.scratch.store(self.scratch.capacity(), Ordering::Relaxed);
         if frame.seq != 0 && frame.width as usize == w2 && frame.height as usize == h2 && frame.inner == inner && frame.bgra == self.scratch {
             return Ok(None);
         }
+        // Closing Settings can race the last read. Never restore its frame after it was freed.
+        if PANEL_RECT.lock().is_none() {
+            return Ok(None);
+        }
         std::mem::swap(&mut frame.bgra, &mut self.scratch);
+        self.memory.scratch.store(self.scratch.capacity(), Ordering::Relaxed);
         frame.width = w2 as u32;
         frame.height = h2 as u32;
         frame.inner = inner;
@@ -969,7 +1125,7 @@ impl Capture {
 
 /// 2×2 box downsample of BGRA rows (`pitch` bytes apart) into tightly packed opaque RGBA, `w2`×`h2`.
 fn downsample_bgra_to_rgba(src: &[u8], pitch: usize, w2: usize, h2: usize, out: &mut Vec<u8>) {
-    out.resize(w2 * h2 * 4, 0);
+    resize_pixels(out, w2 * h2 * 4);
     for y in 0..h2 {
         let (r0, r1) = (&src[2 * y * pitch..], &src[(2 * y + 1) * pitch..]);
         let dst = &mut out[y * w2 * 4..(y + 1) * w2 * 4];
@@ -1033,6 +1189,9 @@ pub fn start(sink: Sink) {
             let mut failures = 0u32;
             loop {
                 let (dock, panel) = targets();
+                if dock.is_none() {
+                    discard_hidden_live_frame(&LATEST, SNAPSHOT.load(Ordering::SeqCst));
+                }
                 let Some(anchor) = dock.or(panel) else {
                     // Fully paused: release the duplication + device and park until woken.
                     capture = None;
@@ -1053,7 +1212,7 @@ pub fn start(sink: Sink) {
                     !contains_point(&c.desktop, cx, cy)
                 });
                 if capture.is_none() || stale {
-                    match Capture::create(&anchor) {
+                    match Capture::create(&anchor, PRIMARY_MEMORY.clone()) {
                         Ok(c) => {
                             capture = Some(c);
                             FORCE_FULL.store(true, Ordering::SeqCst);
@@ -1082,6 +1241,12 @@ pub fn start(sink: Sink) {
                 if dock_region.is_none() {
                     // Not read meanwhile (Settings alone keeps the duplication): the dock frame may go stale.
                     cap.dock_read = None;
+                    if cap.staging[0].is_some() {
+                        retire_region(&mut cap.staging[0], None, &cap.memory);
+                    }
+                }
+                if panel_region.is_none() && cap.staging[1].is_some() {
+                    retire_region(&mut cap.staging[1], Some(&mut cap.scratch), &cap.memory);
                 }
                 if dock_region.is_none() && panel_region.is_none() {
                     std::thread::sleep(Duration::from_millis(200));
@@ -1226,6 +1391,54 @@ pub fn start(sink: Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_live_capture_releases_cpu_pixels_but_a_snapshot_survives() {
+        let frame = Mutex::new(FrameBuffer { seq: 4, bgra: vec![7; 4096], ..FrameBuffer::empty() });
+        discard_hidden_live_frame(&frame, true);
+        assert_eq!(frame.lock().seq, 4);
+        assert_eq!(frame.lock().bgra.len(), 4096);
+        discard_hidden_live_frame(&frame, false);
+        assert_eq!(frame.lock().seq, 0);
+        assert_eq!(frame.lock().bgra.capacity(), 0);
+    }
+
+    #[test]
+    fn closing_settings_retires_only_its_transient_storage() {
+        let memory = ReadbackMemory::default();
+        memory.staging[0].store(4096, Ordering::Relaxed);
+        memory.staging[1].store(8192, Ordering::Relaxed);
+        memory.metadata.store(512, Ordering::Relaxed);
+        let mut scratch = vec![0u8; 2048];
+        memory.scratch.store(scratch.capacity(), Ordering::Relaxed);
+        let mut texture = Some(42);
+        let frame = Mutex::new(FrameBuffer::empty());
+        assert_eq!(memory.sample("settings", &frame, 1).unwrap().heap_bytes, 2048);
+        retire_region(&mut texture, Some(&mut scratch), &memory);
+        assert!(texture.is_none());
+        assert_eq!(scratch.capacity(), 0);
+        let settings = memory.sample("settings", &frame, 1).unwrap();
+        assert_eq!((settings.heap_bytes, settings.staging_bytes), (0, 0));
+        let dock = memory.sample("dock", &frame, 0).unwrap();
+        assert_eq!((dock.heap_bytes, dock.staging_bytes), (512, 4096));
+        let _busy = frame.lock();
+        assert!(memory.sample("dock", &frame, 0).is_none());
+    }
+
+    #[test]
+    fn collapsed_dock_releases_an_expanded_frame_and_reuses_space_for_small_changes() {
+        let mut frame = FrameBuffer::empty();
+        let pixels = vec![7; 1600 * 4];
+        copy_dock_pixels(&mut frame, [0, 0], 1600, 800, false, |_| &pixels);
+        let full = frame.bgra.capacity();
+        copy_dock_pixels(&mut frame, [0, 0], 1600, 100, false, |_| &pixels);
+        let compact = frame.bgra.capacity();
+        assert!(compact < full / 2);
+        assert_eq!(frame.bgra.len(), 1600 * 100 * 4);
+        assert!(frame.bgra.iter().all(|&b| b == 7));
+        copy_dock_pixels(&mut frame, [0, 0], 1600, 101, false, |_| &pixels);
+        assert_eq!(frame.bgra.capacity(), compact);
+    }
 
     #[test]
     fn dock_capture_visibility_applies_to_glass_and_flat_themes() {

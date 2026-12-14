@@ -137,6 +137,18 @@ fn make_room<V>(buffers: &mut Buffers<V>, draws: &[TextDraw]) {
     buffers.retain(|k, _| needed.contains(&k.borrowed()));
 }
 
+struct Layout {
+    buffer: Buffer,
+    size: [f32; 2],
+    frame: u64,
+}
+
+// Include measurements made since the last presentation, even if the scene
+// was unchanged and prepare() could be skipped.
+fn recent(frame: u64, last_used: u64) -> bool {
+    frame.wrapping_sub(last_used) <= 1
+}
+
 pub struct Text {
     fonts: FontSystem,
     swash: SwashCache,
@@ -145,7 +157,8 @@ pub struct Text {
     renderers: [TextRenderer; 2],
     viewport: Viewport,
     /// Shaped buffers by string + style, with their measured `[width, line height]`.
-    buffers: Buffers<(Buffer, [f32; 2])>,
+    buffers: Buffers<Layout>,
+    frame: u64,
     /// A frame's strings are being shaped: the cache must not be cleared under them.
     preparing: bool,
     icon_family: Option<String>,
@@ -193,7 +206,9 @@ fn load_font_db() -> (fontdb::Database, Option<String>) {
     }
     // Inter (SIL OFL 1.1, fonts/Inter-LICENSE.txt), built into the exe: the UI face everywhere, the closest free
     // match to Apple's SF Pro. Scripts it lacks (Arabic, Thai, CJK…) fall back to the Windows fonts above.
-    db.load_font_data(include_bytes!("../fonts/InterVariable.ttf").to_vec());
+    // Keep only a reference to the executable's read-only data in the shared font database.
+    let inter: &'static [u8] = include_bytes!("../fonts/InterVariable.ttf");
+    db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(inter)));
     db.set_sans_serif_family(INTER);
     let has = |name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
     let icons = ["Segoe Fluent Icons", "Segoe MDL2 Assets"].into_iter().find(|n| has(n)).map(str::to_string);
@@ -214,7 +229,7 @@ impl Text {
         let mut atlas = TextAtlas::with_color_mode(device, queue, cache, format, ColorMode::Web);
         let renderers = std::array::from_fn(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
         let viewport = Viewport::new(device, cache);
-        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: Buffers::default(), preparing: false, icon_family, family, han: han_family(locale), prepared: [false; 2] }
+        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: Buffers::default(), frame: 0, preparing: false, icon_family, family, han: han_family(locale), prepared: [false; 2] }
     }
 
     /// Whether menu glyphs can be drawn (an icon font is installed).
@@ -222,7 +237,7 @@ impl Text {
         self.icon_family.is_some()
     }
 
-    fn shaped(&mut self, text: &str, style: TextStyle) -> &(Buffer, [f32; 2]) {
+    fn shaped(&mut self, text: &str, style: TextStyle) -> &Layout {
         let key = Key::of(text, style);
         if !self.buffers.contains_key(&key) {
             // Bounded: the dock shows a handful of strings; a language or DPI change starts over. Never while a
@@ -253,14 +268,16 @@ impl Text {
             // Sized to the text: a right-to-left line is aligned to the buffer's right edge.
             buffer.set_size(Some(width + 1.0), Some(line));
             buffer.shape_until_scroll(&mut self.fonts, false);
-            self.buffers.insert(key.owned(), (buffer, [width, line]));
+            self.buffers.insert(key.owned(), Layout { buffer, size: [width, line], frame: self.frame });
         }
-        self.buffers.get(&key).expect("shaped above")
+        let layout = self.buffers.get_mut(&key).expect("shaped above");
+        layout.frame = self.frame;
+        layout
     }
 
     /// `[width, line height]` of `text`, px.
     pub fn measure(&mut self, text: &str, style: TextStyle) -> [f32; 2] {
-        self.shaped(text, style).1
+        self.shaped(text, style).size
     }
 
     /// Shape and upload this frame's strings; those from `over` on are the top layer.
@@ -271,11 +288,12 @@ impl Text {
             self.shaped(&d.text, d.style);
         }
         self.preparing = false;
+        self.frame = self.frame.wrapping_add(1);
         self.viewport.update(queue, Resolution { width: size[0], height: size[1] });
         let (under, top) = draws.split_at(over);
         for (n, layer) in [under, top].into_iter().enumerate() {
             let areas = layer.iter().filter_map(|d| {
-                let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
+                let buffer = &self.buffers.get(&Key::of(&d.text, d.style))?.buffer;
                 let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
                 Some(TextArea {
                     buffer,
@@ -295,6 +313,17 @@ impl Text {
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, layer: usize) {
         if self.prepared[layer] {
             let _ = self.renderers[layer].render(&self.atlas, &self.viewport, pass);
+        }
+    }
+
+    pub(crate) fn layout_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    pub(crate) fn release_idle(&mut self) {
+        self.buffers.retain(|_, layout| recent(self.frame, layout.frame));
+        if self.buffers.capacity() > 4 * self.buffers.len().max(32) {
+            self.buffers.shrink_to(32);
         }
     }
 
@@ -321,6 +350,15 @@ fn has_han(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_keeps_latest_frame_and_new_measurements_across_wraparound() {
+        assert!(recent(10, 10));
+        assert!(recent(10, 9));
+        assert!(!recent(10, 8));
+        assert!(recent(0, u64::MAX));
+        assert!(!recent(0, u64::MAX - 1));
+    }
 
     #[test]
     fn a_large_unchanged_frame_reuses_its_layouts_even_when_full() {

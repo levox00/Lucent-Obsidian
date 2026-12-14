@@ -4,13 +4,18 @@
 //! premultiplied -> a 2x2 box-filtered mip chain, one layer of the renderer's icon array. Layers are handed out
 //! least-recently-used once all 64 are taken.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 use image::{AnimationDecoder, RgbaImage};
 use lucent_render::{ICON_LAYERS, ICON_MIPS, ICON_SIZE, PICTURE_LAYERS, PICTURE_MIPS, PICTURE_SIZE};
+
+mod cache;
+pub use cache::{IconCache, PictureCache};
 
 /// Straight -> premultiplied alpha, in place.
 pub fn premultiply(img: &mut RgbaImage) {
@@ -32,11 +37,11 @@ fn clamp_premultiplied(img: &mut RgbaImage) {
 }
 
 /// Fit `img` (premultiplied) inside a `w` x `h` box, aspect kept.
-fn fit(img: &RgbaImage, w: u32, h: u32, filter: FilterType) -> RgbaImage {
+fn fit(img: RgbaImage, w: u32, h: u32, filter: FilterType) -> RgbaImage {
     let (iw, ih) = img.dimensions();
     let k = (w as f32 / iw as f32).min(h as f32 / ih as f32);
     let (fw, fh) = (((iw as f32 * k).round() as u32).clamp(1, w), ((ih as f32 * k).round() as u32).clamp(1, h));
-    let mut out = if (fw, fh) == (iw, ih) { img.clone() } else { image::imageops::resize(img, fw, fh, filter) };
+    let mut out = if (fw, fh) == (iw, ih) { img } else { image::imageops::resize(&img, fw, fh, filter) };
     clamp_premultiplied(&mut out);
     out
 }
@@ -82,13 +87,13 @@ pub fn lucide_mips(name: &str) -> Option<Vec<Vec<u8>>> {
 }
 
 pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let mut img = image::load_from_memory(bytes).ok()?.into_rgba8();
     if img.width() == 0 || img.height() == 0 {
         return None;
     }
     // Premultiplied before filtering: transparent pixels never bleed their colour into the edge.
     premultiply(&mut img);
-    let fitted = fit(&img, ICON_SIZE, ICON_SIZE, FilterType::Lanczos3);
+    let fitted = fit(img, ICON_SIZE, ICON_SIZE, FilterType::Lanczos3);
     let mut level = RgbaImage::new(ICON_SIZE, ICON_SIZE);
     image::imageops::overlay(&mut level, &fitted, ((ICON_SIZE - fitted.width()) / 2) as i64, ((ICON_SIZE - fitted.height()) / 2) as i64);
     let mut mips = Vec::with_capacity(ICON_MIPS as usize);
@@ -123,12 +128,19 @@ pub fn native_icon_rect(r: [f32; 4], native_edge: u32, scale: f32) -> [f32; 4] {
     [x / scale, y / scale, side / scale, side / scale]
 }
 
+// Tray and clipboard keys may contain a complete base64-encoded image.
+// Keep two independently seeded fingerprints in each renderer, never the payload.
+type ImageKey = [u64; 2];
+const REQUEST_HISTORY: usize = 1024;
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// Which icon key sits in which layer of the renderer's icon array.
 pub struct Layers {
-    slots: HashMap<String, (u32, u64)>,
+    seeds: [RandomState; 2],
+    slots: HashMap<ImageKey, (u32, u64)>,
     tick: u64,
-    /// Asked of the loader and not answered yet, or failed (never asked again this session).
-    asked: HashSet<String>,
+    // Pending requests and recent failures. Successful uploads leave this cache.
+    asked: lru::LruCache<ImageKey, Instant>,
     cap: u32,
 }
 
@@ -140,14 +152,23 @@ impl Default for Layers {
 
 impl Layers {
     pub fn with_cap(cap: u32) -> Layers {
-        Layers { slots: HashMap::new(), tick: 0, asked: HashSet::new(), cap }
+        // Grow on demand instead of reserving a full history for every small panel.
+        Layers { seeds: Default::default(), slots: HashMap::new(), tick: 0, asked: lru::LruCache::unbounded(), cap }
+    }
+
+    fn key(&self, key: &str) -> ImageKey {
+        [self.seeds[0].hash_one(key), self.seeds[1].hash_one(key)]
     }
 
     /// The layer of `key`, marked as just used.
     pub fn get(&mut self, key: &str) -> Option<u32> {
+        self.touch(self.key(key))
+    }
+
+    fn touch(&mut self, key: ImageKey) -> Option<u32> {
         self.tick += 1;
         let tick = self.tick;
-        self.slots.get_mut(key).map(|s| {
+        self.slots.get_mut(&key).map(|s| {
             s.1 = tick;
             s.0
         })
@@ -155,34 +176,47 @@ impl Layers {
 
     /// The layer of `key`, without touching its age.
     pub fn peek(&self, key: &str) -> Option<u32> {
-        self.slots.get(key).map(|s| s.0)
+        self.slots.get(&self.key(key)).map(|s| s.0)
     }
 
-    /// True the first time a key is seen: the caller asks the loader for it.
+    /// Suppress duplicate loads, but allow a transient failure to recover.
     pub fn should_load(&mut self, key: &str) -> bool {
-        !self.slots.contains_key(key) && self.asked.insert(key.to_string())
+        self.request_at(key, Instant::now())
+    }
+
+    fn request_at(&mut self, key: &str, now: Instant) -> bool {
+        let id = self.key(key);
+        if self.slots.contains_key(&id) || self.asked.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < RETRY_AFTER) {
+            return false;
+        }
+        self.asked.put(id, now);
+        if self.asked.len() > REQUEST_HISTORY {
+            self.asked.pop_lru();
+        }
+        true
     }
 
     /// Do not populate unrelated windows when a shared decode completes.
     pub fn wants(&self, key: &str) -> bool {
-        self.asked.contains(key) || self.slots.contains_key(key)
+        let id = self.key(key);
+        self.asked.contains(&id) || self.slots.contains_key(&id)
     }
 
     /// A layer for a freshly loaded `key`: a free one, else the least recently used one.
     pub fn assign(&mut self, key: &str) -> u32 {
-        if let Some(layer) = self.get(key) {
+        let id = self.key(key);
+        if let Some(layer) = self.touch(id) {
             return layer;
         }
         let layer = if (self.slots.len() as u32) < self.cap {
             self.slots.len() as u32
         } else {
-            let (old, (layer, _)) = self.slots.iter().min_by_key(|(_, s)| s.1).map(|(k, s)| (k.clone(), *s)).expect("full");
+            let (old, (layer, _)) = self.slots.iter().min_by_key(|(_, s)| s.1).map(|(k, s)| (*k, *s)).expect("full");
             self.slots.remove(&old);
-            // Evicted: allowed to load again if it shows up later.
-            self.asked.remove(&old);
             layer
         };
-        self.slots.insert(key.to_string(), (layer, self.tick));
+        self.asked.pop(&id);
+        self.slots.insert(id, (layer, self.tick));
         layer
     }
 }
@@ -191,7 +225,7 @@ impl Layers {
 /// the layer its image covers (`u0 v0 u1 v1`, aspect kept).
 pub struct Pictures {
     pub layers: Layers,
-    pub boxes: HashMap<String, [f32; 4]>,
+    boxes: HashMap<u32, [f32; 4]>,
 }
 
 impl Default for Pictures {
@@ -202,14 +236,14 @@ impl Default for Pictures {
 
 impl Pictures {
     pub fn peek(&self, key: &str) -> Option<(u32, [f32; 4])> {
-        Some((self.layers.peek(key)?, *self.boxes.get(key)?))
+        let layer = self.layers.peek(key)?;
+        Some((layer, *self.boxes.get(&layer)?))
     }
 
     pub fn assign(&mut self, key: &str, uv: [f32; 4]) -> u32 {
         let layer = self.layers.assign(key);
-        // The evicted key's box goes with its layer.
-        self.boxes.retain(|k, _| self.layers.slots.contains_key(k));
-        self.boxes.insert(key.to_string(), uv);
+        // Reusing the layer also replaces its old UV rectangle.
+        self.boxes.insert(layer, uv);
         layer
     }
 }
@@ -228,7 +262,7 @@ pub fn picture_bytes(src: &str) -> Option<Vec<u8>> {
 /// returns the mips and the box it covers.
 // Animated GIFs also decode every frame (`picture_frames`); animated WebP shows its first frame only.
 pub fn picture_mips(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, [f32; 4])> {
-    picture_mips_img(image::load_from_memory(bytes).ok()?.to_rgba8())
+    picture_mips_img(image::load_from_memory(bytes).ok()?.into_rgba8())
 }
 
 /// Frames of a widget picture GIF (each as picture mips) with its display time; None for a still or a 1-frame GIF.
@@ -238,16 +272,18 @@ pub fn picture_frames(bytes: &[u8]) -> Option<Vec<(Vec<Vec<u8>>, Duration)>> {
         return None;
     }
     let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-    let frames: Vec<_> = decoder
-        .into_frames()
-        .take(PICTURE_FRAMES)
-        .filter_map(Result::ok)
-        .filter_map(|f| {
-            let (n, d) = f.delay().numer_denom_ms();
-            let ms = if d == 0 { 100 } else { n / d };
-            Some((picture_mips_img(f.into_buffer())?.0, Duration::from_millis(if ms <= 10 { 100 } else { ms as u64 })))
-        })
-        .collect();
+    let mut frames: Vec<(Vec<Vec<u8>>, Duration)> = Vec::new();
+    for f in decoder.into_frames().take(PICTURE_FRAMES).filter_map(Result::ok) {
+        let delay = gif_delay(&f);
+        let Some((mips, _)) = picture_mips_img(f.into_buffer()) else { continue };
+        // All smaller levels derive from level zero. Merge an unchanged frame
+        // into its predecessor so a still interval needs no upload or wake.
+        if let Some((_, duration)) = frames.last_mut().filter(|(last, _)| last[0] == mips[0]) {
+            *duration += delay;
+        } else {
+            frames.push((mips, delay));
+        }
+    }
     (frames.len() > 1).then_some(frames)
 }
 
@@ -258,7 +294,7 @@ fn picture_mips_img(mut img: RgbaImage) -> Option<(Vec<Vec<u8>>, [f32; 4])> {
         return None;
     }
     premultiply(&mut img);
-    let fitted = fit(&img, PICTURE_SIZE, PICTURE_SIZE, FilterType::Triangle);
+    let fitted = fit(img, PICTURE_SIZE, PICTURE_SIZE, FilterType::Triangle);
     let (ox, oy) = ((PICTURE_SIZE - fitted.width()) / 2, (PICTURE_SIZE - fitted.height()) / 2);
     let mut level = RgbaImage::new(PICTURE_SIZE, PICTURE_SIZE);
     image::imageops::overlay(&mut level, &fitted, ox as i64, oy as i64);
@@ -278,38 +314,63 @@ fn picture_mips_img(mut img: RgbaImage) -> Option<(Vec<Vec<u8>>, [f32; 4])> {
 pub struct Media {
     pub w: u32,
     pub h: u32,
-    pub frames: Vec<(Vec<u8>, Duration)>,
+    /// The app and every monitor's dock share the same immutable pixel buffers.
+    pub frames: Vec<(Arc<Vec<u8>>, Duration)>,
 }
 
 /// More frames than this are dropped (a long GIF at the button's size is still a few MB).
 const MAX_FRAMES: usize = 400;
 
+fn gif_delay(frame: &image::Frame) -> Duration {
+    let (n, d) = frame.delay().numer_denom_ms();
+    // Browsers show a 0 / 10 ms GIF delay as 100 ms.
+    let ms = if d == 0 { 100 } else { n / d };
+    Duration::from_millis(if ms <= 10 { 100 } else { ms as u64 })
+}
+
 /// PNG / JPG / WebP (first frame) or an animated GIF, scaled to at most `max_h` px tall.
 pub fn load_media(bytes: &[u8], max_h: u32) -> Option<Media> {
+    load_media_with_budget(bytes, max_h, usize::MAX)
+}
+
+/// Keep every 2^k-th frame, matching the original pairwise thinning and
+/// summing delays of skipped frames. Bound retained pixels during decoding.
+pub fn load_media_with_budget(bytes: &[u8], max_h: u32, budget: usize) -> Option<Media> {
     let scale = |mut img: RgbaImage| {
         premultiply(&mut img);
         let h = img.height().min(max_h).max(1);
         let w = ((img.width() as f32 * h as f32 / img.height().max(1) as f32).round() as u32).max(1);
-        fit(&img, w, h, FilterType::Triangle)
+        fit(img, w, h, FilterType::Triangle)
     };
-    let frames: Vec<(RgbaImage, Duration)> = if bytes.starts_with(b"GIF8") {
-        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-        decoder
-            .into_frames()
-            .take(MAX_FRAMES)
-            .filter_map(Result::ok)
-            .map(|f| {
-                let (n, d) = f.delay().numer_denom_ms();
-                // Browsers show a 0 / 10 ms GIF delay as 100 ms.
-                let ms = if d == 0 { 100 } else { n / d };
-                (scale(f.into_buffer()), Duration::from_millis(if ms <= 10 { 100 } else { ms as u64 }))
-            })
-            .collect()
-    } else {
-        vec![(scale(image::load_from_memory(bytes).ok()?.to_rgba8()), Duration::ZERO)]
-    };
-    let (w, h) = frames.first()?.0.dimensions();
-    Some(Media { w, h, frames: frames.into_iter().filter(|(f, _)| f.dimensions() == (w, h)).map(|(f, d)| (f.into_raw(), d)).collect() })
+    if !bytes.starts_with(b"GIF8") {
+        let img = scale(image::load_from_memory(bytes).ok()?.into_rgba8());
+        let (w, h) = img.dimensions();
+        return Some(Media { w, h, frames: vec![(Arc::new(img.into_raw()), Duration::ZERO)] });
+    }
+
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let mut media = Media { w: 0, h: 0, frames: Vec::new() };
+    let mut stride = 1;
+    for (index, f) in decoder.into_frames().take(MAX_FRAMES).filter_map(Result::ok).enumerate() {
+        let delay = gif_delay(&f);
+        if index % stride != 0 {
+            media.frames.last_mut()?.1 += delay;
+            continue;
+        }
+        let img = scale(f.into_buffer());
+        if index == 0 {
+            (media.w, media.h) = img.dimensions();
+        } else if img.dimensions() != (media.w, media.h) {
+            continue;
+        }
+        let size = img.as_raw().len();
+        media.frames.push((Arc::new(img.into_raw()), delay));
+        if media.frames.len() > 1 && media.frames.len().saturating_mul(size) > budget {
+            media.frames = media.frames.chunks(2).map(|c| (c[0].0.clone(), c.iter().map(|f| f.1).sum())).collect();
+            stride *= 2;
+        }
+    }
+    (!media.frames.is_empty()).then_some(media)
 }
 
 /// « Ambiance Musique »: three colours of a cover, most present first (linear 0..1 sRGB). Pixels are binned by hue
@@ -352,6 +413,20 @@ pub fn cover_palette(image: &image::DynamicImage) -> Option<[[f32; 3]; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_picture_frames_share_their_predecessors_display_time() {
+        use image::{Delay, Frame, Rgba, codecs::gif::GifEncoder};
+        let mut bytes = vec![];
+        GifEncoder::new(&mut bytes).encode_frames([0, 0, 255].map(|r| {
+            let img = RgbaImage::from_pixel(2, 2, Rgba([r, 0, 0, 255]));
+            Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(30, 1))
+        })).unwrap();
+        let frames = picture_frames(&bytes).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].1, Duration::from_millis(60));
+        assert_eq!(frames[1].1, Duration::from_millis(30));
+    }
 
     #[test]
     fn tray_icon_cap_uses_the_source_bitmap_at_the_monitors_dpi() {
@@ -409,12 +484,42 @@ mod tests {
     }
 
     #[test]
+    fn failed_image_requests_are_bounded_and_retry_without_duplicate_loads() {
+        let mut layers = Layers::default();
+        let now = Instant::now();
+        for n in 0..REQUEST_HISTORY * 2 {
+            let key = format!("data:image/png;base64,{}{n}", "a".repeat(4096));
+            assert!(layers.request_at(&key, now));
+            assert!(!layers.request_at(&key, now));
+        }
+        assert_eq!(layers.asked.len(), REQUEST_HISTORY);
+        assert!(layers.request_at("broken", now));
+        assert!(!layers.request_at("broken", now + RETRY_AFTER - Duration::from_millis(1)));
+        assert!(layers.request_at("broken", now + RETRY_AFTER));
+        let layer = layers.assign("broken");
+        assert!(!layers.request_at("broken", now + RETRY_AFTER * 2));
+        assert_eq!(layers.peek("broken"), Some(layer));
+    }
+
+    #[test]
+    fn picture_replacement_reuses_only_its_own_rectangle() {
+        let mut p = Pictures { layers: Layers::with_cap(1), boxes: HashMap::new() };
+        let old = p.assign("old", [1.0; 4]);
+        let uv = [0.0, 0.1, 1.0, 0.8];
+        assert_eq!(p.assign("new", uv), old);
+        assert!(p.peek("old").is_none());
+        assert_eq!(p.peek("new"), Some((old, uv)));
+    }
+
+    #[test]
     fn repeated_uploads_keep_the_same_layer_and_do_not_evict_a_neighbour() {
         let mut layers = Layers::with_cap(2);
         assert!(layers.should_load("requested"));
         assert!(layers.wants("requested"));
         assert!(!layers.wants("unrelated"));
         let a = layers.assign("requested");
+        assert!(layers.asked.is_empty());
+        assert!(layers.wants("requested"));
         assert_eq!(layers.assign("requested"), a);
         let b = layers.assign("neighbour");
         assert_ne!(a, b);
@@ -459,5 +564,7 @@ mod tests {
         let m = load_media(&png(400, 200, [10, 20, 30, 255]), 64).expect("decoded");
         assert_eq!((m.w, m.h, m.frames.len()), (128, 64, 1));
         assert_eq!(&m.frames[0].0[..4], [10, 20, 30, 255]);
+        let second_monitor = m.clone();
+        assert!(Arc::ptr_eq(&m.frames[0].0, &second_monitor.frames[0].0));
     }
 }

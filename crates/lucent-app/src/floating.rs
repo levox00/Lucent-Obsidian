@@ -67,8 +67,7 @@ impl Floater {
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, saved: &Saved, lang: Lang) -> Result<Floater, String> {
         let (bytes, _) = media::read(&saved.name).ok_or("picture unreadable")?;
         // shortcut: decoded on the UI thread (a long GIF stalls it about a second); move to the pictures thread if it shows.
-        let media = icons::load_media(&bytes, DECODE_H).filter(|m| !m.frames.is_empty()).ok_or("picture undecodable")?;
-        let media = thin(media);
+        let media = icons::load_media_with_budget(&bytes, DECODE_H, FRAME_BUDGET).ok_or("picture undecodable")?;
         let h = saved.h.clamp(MIN_H, MAX_H);
         let mut panel = Panel::new(event_loop, gpus, saved.pos, card(&media, h), RADIUS, lang, "LucentFloatingPicture", false)?;
         panel.set_media(media.w, media.h, &media.frames[0].0);
@@ -128,15 +127,6 @@ impl Floater {
     }
 }
 
-/// Every other frame dropped (its display time doubled) until the frames fit `FRAME_BUDGET`.
-fn thin(mut m: Media) -> Media {
-    let frame = (m.w * m.h * 4) as usize;
-    while m.frames.len() > 1 && m.frames.len() * frame > FRAME_BUDGET {
-        m.frames = m.frames.chunks(2).map(|c| (c[0].0.clone(), c.iter().map(|f| f.1).sum())).collect();
-    }
-    m
-}
-
 /// The card: the picture at height `h` (aspect kept) plus the rim.
 fn card(m: &Media, h: f32) -> (f32, f32) {
     let w = h * m.w as f32 / m.h.max(1) as f32;
@@ -149,12 +139,27 @@ mod tests {
 
     #[test]
     fn a_long_gif_is_thinned_to_the_budget_and_keeps_its_length() {
-        let px = vec![0u8; 800 * 450 * 4];
-        let frames = (0..400).map(|_| (px.clone(), std::time::Duration::from_millis(40))).collect();
-        let m = thin(Media { w: 800, h: 450, frames });
-        assert!(m.frames.len() * 800 * 450 * 4 <= FRAME_BUDGET && m.frames.len() >= 100, "{}", m.frames.len());
-        let total: std::time::Duration = m.frames.iter().map(|f| f.1).sum();
-        assert_eq!(total, std::time::Duration::from_millis(16_000));
+        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+        use std::time::Duration;
+        // A tiny GIF exercises the same budget crossings as a large animation.
+        // Distinct delays make dropped or misattributed frames observable.
+        let mut bytes = vec![];
+        GifEncoder::new(&mut bytes).encode_frames((0..17).map(|i| {
+            let img = RgbaImage::from_pixel(2, 2, Rgba([i, 0, 0, 255]));
+            Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(20 + i as u32 * 10, 1))
+        })).unwrap();
+        let full = icons::load_media(&bytes, DECODE_H).unwrap();
+        assert_eq!(full.frames.len(), 17);
+        for cap in [1, 2, 3, 5, 8, 17] {
+            let m = icons::load_media_with_budget(&bytes, DECODE_H, cap * 16).unwrap();
+            let stride = full.frames.len().div_ceil(cap).next_power_of_two();
+            assert!(m.frames.len() <= cap);
+            assert_eq!(m.frames.len(), full.frames.len().div_ceil(stride));
+            for ((px, delay), chunk) in m.frames.iter().zip(full.frames.chunks(stride)) {
+                assert_eq!(*px, chunk[0].0);
+                assert_eq!(*delay, chunk.iter().map(|f| f.1).sum::<Duration>());
+            }
+        }
     }
 
     #[test]

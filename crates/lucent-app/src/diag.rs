@@ -29,14 +29,22 @@ pub fn gpu_line() -> String {
     g.iter().map(|v| format!("{} ({})", v["name"].as_str().unwrap_or_default(), v["type"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")
 }
 
-/// This process's working set and private bytes, in MB.
-pub fn memory_mb() -> (f64, f64) {
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+fn mib(bytes: usize) -> f64 {
+    (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0
+}
+
+/// Total resident, private commit, and (where supported) private resident memory.
+fn process_memory() -> (f64, f64, Option<f64>) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
     use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut extended = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut extended as *mut _ as *mut PROCESS_MEMORY_COUNTERS, extended.cb) }.is_ok()
+        && extended.PrivateWorkingSetSize > 0 {
+        return (mib(extended.WorkingSetSize), mib(extended.PrivateUsage), Some(mib(extended.PrivateWorkingSetSize)));
+    }
     let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) }.is_ok();
-    let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-    if ok { (mb(c.WorkingSetSize), mb(c.PrivateUsage)) } else { (0.0, 0.0) }
+    if ok { (mib(c.WorkingSetSize), mib(c.PrivateUsage), None) } else { (0.0, 0.0, None) }
 }
 
 fn windows_line() -> String {
@@ -68,7 +76,12 @@ pub fn summary(s: &Settings, lang: Lang) -> Vec<(String, String)> {
         }
     }
     let gpus = GPUS.lock().iter().map(|g| g["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join(", ");
-    let (ws, private) = memory_mb();
+    let (ws, private, resident) = process_memory();
+    let ram = resident.map_or_else(|| format!("{ws} MiB WS"), |v| format!("{v} MiB private WS"));
+    let (images, capture) = crate::memory::summary_bytes().map_or_else(
+        || ("…".to_owned(), "…".to_owned()),
+        |(i, c)| (format!("{:.1} MiB", mib(i)), format!("{:.1} MiB", mib(c))),
+    );
     let errors = diagnostics::errors();
     let last = errors.last().map(|e| format!(" · {} {}", e["at"].as_str().unwrap_or_default(), e["message"].as_str().unwrap_or_default())).unwrap_or_default();
     let mut rows = vec![
@@ -76,7 +89,9 @@ pub fn summary(s: &Settings, lang: Lang) -> Vec<(String, String)> {
         ("GPU".to_string(), if gpus.is_empty() { "—".into() } else { format!("{gpus} · DX12") }),
         (tr(lang, Text::DiagScreens).to_string(), screens_line(&diagnostics::monitors())),
         (tr(lang, Text::DiagRender).to_string(), format!("{} · {}", s.theme, if s.capture_visible { "snapshot" } else { "live" })),
-        (tr(lang, Text::DiagMemory).to_string(), format!("{ws} MB working set · {private} MB private")),
+        (tr(lang, Text::DiagMemory).to_string(), format!("{ram} · {private} MiB commit")),
+        (format!("{} · RAM", tr(lang, Text::Pictures)), images),
+        ("DXGI · RAM".to_owned(), capture),
         (tr(lang, Text::DiagErrors).to_string(), format!("{}{last}", errors.len())),
     ];
     // Masked like the export: a path in an error line never shows the user's folder.
@@ -101,7 +116,7 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
         .iter()
         .map(|i| json!({ "widget": i["widgetId"], "span": i["span"] }))
         .collect();
-    let (ws, private) = memory_mb();
+    let (ws, private, resident) = process_memory();
     let (used, total, load) = lucent_core::win32::telemetry::memory();
     let mut v = json!({
         "capturedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
@@ -113,6 +128,9 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
             "uptimeSeconds": diagnostics::uptime_secs(),
             "workingSetMB": ws,
             "privateMB": private,
+            "privateWorkingSetMiB": resident,
+            "privateCommitMiB": private,
+            "buffers": crate::memory::details(),
         },
         "system": {
             "windows": windows_line(),
@@ -169,7 +187,8 @@ mod tests {
 
     #[test]
     fn the_memory_of_this_process_is_read() {
-        let (ws, private) = memory_mb();
+        let (ws, private, resident) = process_memory();
         assert!(ws > 0.0 && private > 0.0);
+        assert!(resident.is_none_or(|r| r > 0.0 && r <= ws));
     }
 }

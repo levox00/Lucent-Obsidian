@@ -10,7 +10,7 @@ use lucent_core::host::HostRef;
 use lucent_core::providers::{api_poller, prayer_times};
 use lucent_core::storage::{media, profiles, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
-use lucent_core::win32::games;
+use lucent_core::win32::{file_search, games};
 use lucent_core::win32::media_smtc::{self, MediaCommand};
 use lucent_core::win32::power::{self, PowerAction};
 use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, telemetry, tray_icons, usb, wifi, working_set};
@@ -372,23 +372,50 @@ pub struct Runner {
     tx: Sender<Act>,
 }
 
+// Keep at most the latest query. Only wake while it is waiting for the
+// background index. Other actions (volume, playback, etc.) still run immediately.
+fn next_action(rx: &Receiver<Act>, pending: &mut Option<String>) -> Option<Act> {
+    if pending.is_none() {
+        return rx.recv().ok();
+    }
+    while file_search::building() {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(act) => return Some(act),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    pending.take().map(Act::Search)
+}
+
+#[test]
+fn a_completed_index_replays_the_waiting_query_once() {
+    let (tx, rx) = mpsc::channel();
+    let mut pending = Some("holiday".to_string());
+    assert!(matches!(next_action(&rx, &mut pending), Some(Act::Search(q)) if q == "holiday"));
+    assert!(pending.is_none());
+    drop(tx);
+    assert!(next_action(&rx, &mut pending).is_none());
+}
+
 impl Runner {
     pub fn start(host: HostRef, rt: tokio::runtime::Handle, poller: Poller) -> Runner {
         let (tx, rx) = mpsc::channel::<Act>();
         let _ = FAILURES.set(host.clone());
         let _ = std::thread::Builder::new().name("lucent-act".into()).spawn(move || {
-            while let Ok(mut act) = rx.recv() {
+            let mut pending = None;
+            while let Some(mut act) = next_action(&rx, &mut pending) {
                 // Latest intent wins: a drag queues many.
                 while let Ok(next) = rx.try_recv() {
                     let same = matches!((&act, &next), (Act::Volume(_), Act::Volume(_)) | (Act::Seek(_), Act::Seek(_)))
                         || matches!((&act, &next), (Act::Brightness(a, _), Act::Brightness(b, _)) if a == b)
                         || matches!((&act, &next), (Act::AppVolume(a, _), Act::AppVolume(b, _)) if a == b);
                     if !same {
-                        run(act, &host, &rt, &poller);
+                        run(act, &host, &rt, &poller, &mut pending);
                     }
                     act = next;
                 }
-                run(act, &host, &rt, &poller);
+                run(act, &host, &rt, &poller, &mut pending);
             }
         });
         Runner { tx }
@@ -560,7 +587,7 @@ fn open_game(target: &str, args: &str) -> Result<(), String> {
     }
 }
 
-fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
+fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller, pending: &mut Option<String>) {
     let emit = |topic: &str, v: Value| host.emit(topic, v);
     match act {
         // Audio and media answer through their own push events.
@@ -660,6 +687,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             });
         }
         Act::Search(q) => {
+            *pending = None;
             let (hits, files) = if app_search::looks_like_path(&q) {
                 (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
             } else {
@@ -668,15 +696,20 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 if means_games(&q, &own.name) {
                     hits.insert(0, own);
                 }
-                let mut files = lucent_core::win32::file_search::search(&q, 5);
+                let (mut files, mut indexing) = file_search::search_with_status(&q, 5);
                 // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
                 if let Some((what, _)) = super::say::subject(&q) {
                     hits.extend(app_search::search(&what));
-                    files.extend(lucent_core::win32::file_search::search(&what, 5));
+                    let (extra, busy) = file_search::search_with_status(&what, 5);
+                    files.extend(extra);
+                    indexing |= busy;
                     let mut seen = std::collections::HashSet::new();
                     hits.retain(|h| seen.insert(h.path.clone()));
                     files.retain(|f| seen.insert(f.path.clone()));
                     files.truncate(5);
+                }
+                if indexing {
+                    *pending = Some(q.clone());
                 }
                 (value(&hits), value(&files))
             };

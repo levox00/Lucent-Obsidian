@@ -1,4 +1,14 @@
-# test/ — generated checks for this patch
+# Windows checks for Lucent Obsidian
+
+## Memory
+
+Run `powershell -NoProfile -File test\ram-sample.ps1 -Seconds 96 -Csv "$env:TEMP\lucent-before.csv"` with Lucent running. Use a fresh filename for each run. Omitting `-Csv` prints samples without saving them. The script observes the main process and leaves the dock, settings and Windows working set alone.
+
+Compare the same interval after launch with the same build profile, display count, fullscreen state, music playback and widget activity. For idle cache comparisons, allow 60 seconds after the last interaction. Report the median of the remaining samples. Private resident memory is part of total resident memory. Private commit can include nonresident pages.
+
+In Settings → About, the diagnostics summary shows image and DXGI CPU buffers. The exported JSON includes per-dock rendering resources and capture buffers under `lucentObsidian.buffers`. These are selected buffer capacities and logical texture sizes. They exclude driver overhead and can overlap other counters. Busy capture surfaces can be absent from a sample. Enabling `LUCENT_PERF` also records these counters in the local performance log.
+
+## Desktop and animation checks
 
 Everything created for the Lucent Obsidian work of 2026-12-12 (performance + the six requested
 changes) lives here, next to the app's own unit tests (those stay inside the modules they test,

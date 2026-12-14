@@ -15,6 +15,7 @@
 //!   unsupported) are re-sent as hardware media keys through `SendInput`;
 //! * a player with no SMTC session at all is still shown from its window title.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -103,7 +104,9 @@ pub struct MediaState {
     pub source_app: String,
     /// The source is the Liner desktop player (drives the badge and artwork click).
     pub is_liner: bool,
-    pub thumbnail: Option<String>,
+    // The poller, latest snapshot and previous event share one encoded cover.
+    #[serde(serialize_with = "serialize_cover")]
+    pub thumbnail: Option<Arc<str>>,
     pub can_next: bool,
     pub can_previous: bool,
     /// Seek bar: track length and position at `position_at` (Unix ms); 0 when the player reports no timeline.
@@ -111,6 +114,10 @@ pub struct MediaState {
     pub position_ms: i64,
     pub position_at: i64,
     pub can_seek: bool,
+}
+
+fn serialize_cover<S: serde::Serializer>(cover: &Option<Arc<str>>, serializer: S) -> Result<S::Ok, S::Error> {
+    cover.as_deref().serialize(serializer)
 }
 
 enum Request {
@@ -408,11 +415,11 @@ pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 struct Cover {
     source: String,
     key: String,
-    data: Option<String>,
+    data: Option<Arc<str>>,
     /// Re-read until this instant even when `data` is set (title often precedes the cover).
     refresh_until: Instant,
     /// Previous track's cover, shown until the new one arrives or the hold expires.
-    carried: Option<(String, Instant)>,
+    carried: Option<(Arc<str>, Instant)>,
 }
 
 struct HeldMetadata {
@@ -452,7 +459,7 @@ impl Poller {
         self.windowed.clone().unwrap_or_default()
     }
 
-    fn cover_for(&mut self, session: &GlobalSystemMediaTransportControlsSession, state: &MediaState) -> Option<String> {
+    fn cover_for(&mut self, session: &GlobalSystemMediaTransportControlsSession, state: &MediaState) -> Option<Arc<str>> {
         let now = Instant::now();
         let key = format!("{}|{}|{}|{}", state.source_app, state.title, state.artist, state.album);
         let same_track = self.cover.as_ref().is_some_and(|c| c.key == key);
@@ -466,17 +473,20 @@ impl Poller {
             self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, carried });
         }
         let cover = self.cover.as_mut()?;
+        if cover.carried.as_ref().is_some_and(|(_, until)| now >= *until) {
+            cover.carried = None;
+        }
         if cover.data.is_none() || now < cover.refresh_until {
             if let Some(fresh) = read_thumbnail(session) {
                 // A cover identical to the carried one is the outgoing track's: not "arrived" yet.
-                let stale = cover.carried.as_ref().is_some_and(|(old, _)| *old == fresh) && now < cover.refresh_until;
-                if !stale {
-                    cover.data = Some(fresh);
+                let stale = cover.carried.as_ref().is_some_and(|(old, _)| old.as_ref() == fresh) && now < cover.refresh_until;
+                if !stale && cover.data.as_deref() != Some(fresh.as_str()) {
+                    cover.data = Some(fresh.into());
                     cover.carried = None;
                 }
             }
         }
-        cover.data.clone().or_else(|| cover.carried.as_ref().filter(|(_, until)| *until > now).map(|(data, _)| data.clone()))
+        cover.data.clone().or_else(|| cover.carried.as_ref().map(|(data, _)| data.clone()))
     }
 
     fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager) -> MediaState {
@@ -715,6 +725,15 @@ mod tests {
         assert_eq!(image_mime(b"GIF89a"), Some("image/gif"));
         assert_eq!(image_mime(b"<svg"), None);
         assert_eq!(image_mime(&[]), None);
+    }
+
+    #[test]
+    fn snapshots_share_the_cover_and_keep_the_same_json_format() {
+        let state = MediaState { thumbnail: Some("data:image/png;base64,abc".into()), ..Default::default() };
+        let latest = state.clone();
+        assert!(Arc::ptr_eq(state.thumbnail.as_ref().unwrap(), latest.thumbnail.as_ref().unwrap()));
+        let json = serde_json::to_value(MediaEvent { state: &latest, cover_kept: false }).unwrap();
+        assert_eq!(json["thumbnail"], "data:image/png;base64,abc");
     }
 
     #[test]

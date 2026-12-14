@@ -107,12 +107,31 @@ fn mix(a: u32, b: u32, f: u32) -> u32 {
     (lo & 0x00FF_00FF) | (hi & 0xFF00_FF00)
 }
 
-static SNAPS: Lazy<Mutex<Vec<(isize, Arc<Snap>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
+struct CachedSnap {
+    hwnd: isize,
+    at: Instant,
+    image: Arc<Snap>,
+}
+
+static SNAPS: Lazy<Mutex<Vec<CachedSnap>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+fn release_expired(cache: &mut Vec<CachedSnap>, now: Instant, gaming: bool) {
+    let ttl = Duration::from_secs(if gaming { 5 } else { 120 });
+    cache.retain(|s| now.saturating_duration_since(s.at) < ttl);
+}
+
+pub(super) fn release_stale(now: Instant, gaming: bool) {
+    release_expired(&mut SNAPS.lock(), now, gaming);
+}
+
+pub fn cached_pixel_bytes() -> usize {
+    SNAPS.lock().iter().flat_map(|s| &s.image.levels).map(|level| level.px.capacity() * size_of::<u32>()).sum()
+}
 
 pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
     let mut cache = SNAPS.lock();
-    cache.retain(|(h, _)| *h != hwnd.0 as isize);
-    cache.push((hwnd.0 as isize, snap));
+    cache.retain(|s| s.hwnd != hwnd.0 as isize);
+    cache.push(CachedSnap { hwnd: hwnd.0 as isize, at: Instant::now(), image: snap });
     if cache.len() > CACHE {
         cache.remove(0);
     }
@@ -121,9 +140,11 @@ pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
 /// The picture taken when `hwnd` was minimized, if its size is still close to `win` (else the window
 /// was resized meanwhile and the picture would be wrong).
 pub fn recall(hwnd: HWND, win: Rf) -> Option<Arc<Snap>> {
-    let cache = SNAPS.lock();
-    let (_, snap) = cache.iter().find(|(h, _)| *h == hwnd.0 as isize)?;
-    snap.fits(win).then(|| snap.clone())
+    let mut cache = SNAPS.lock();
+    let index = cache.iter().position(|s| s.hwnd == hwnd.0 as isize)?;
+    // A restore consumes this snapshot. The next minimize takes a new one.
+    let snap = cache.remove(index).image;
+    snap.fits(win).then_some(snap)
 }
 
 /// Screen rows the funnel covers at this frame: (top, bottom), `None` when thinner than half a pixel.
@@ -609,6 +630,21 @@ impl Drop for Funnel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_snapshots_expire_sooner_in_game_mode_without_invalidating_active_draws() {
+        let now = super::Instant::now();
+        let image = std::sync::Arc::new(super::Snap::new(8, 8, vec![0; 64]));
+        let cached = || super::CachedSnap { hwnd: 1, at: now, image: image.clone() };
+        let mut cache = vec![cached()];
+        super::release_expired(&mut cache, now + super::Duration::from_secs(5), false);
+        assert_eq!(cache.len(), 1);
+        super::release_expired(&mut cache, now + super::Duration::from_secs(5), true);
+        assert!(cache.is_empty());
+        cache.push(cached());
+        super::release_expired(&mut cache, now + super::Duration::from_secs(120), false);
+        assert!(cache.is_empty());
+        assert_eq!(image.levels[0].px.len(), 64);
+    }
     use super::*;
 
     const WIN: Rf = Rf { l: 100.0, t: 100.0, r: 900.0, b: 700.0 };
