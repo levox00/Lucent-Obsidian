@@ -19,6 +19,9 @@ use crate::widgets::{Backdrop, BackdropStyle};
 
 const HEIGHT: f32 = 56.0;
 const GAP: f32 = 14.0;
+/// The two-line caption and its gap. The rise starts inside the dock and
+/// never travels past the resting caption. The dock adds its own glass pad.
+pub(crate) const OUTSIDE_ROOM: f32 = GAP + HEIGHT;
 const MARGIN: f32 = 16.0;
 const PADDING: f32 = 12.0;
 const FONT: f32 = 16.0;

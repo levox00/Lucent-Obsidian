@@ -547,8 +547,10 @@ impl GlassRenderer {
             return;
         }
         if self.source.as_ref().is_none_or(|s| (s.w, s.h) != (width, height)) {
+            // The bind groups retain the old capture as well as its blur targets.
+            // A hidden or occluded dock may not present the new size for a while.
+            self.release_blur();
             self.source = Some(target(&self.device, width, height, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, "source"));
-            self.chain_levels = 0;
         }
         let source = self.source.as_ref().expect("source texture");
         self.queue.write_texture(
@@ -609,12 +611,16 @@ impl GlassRenderer {
     pub fn release_transient(&mut self) {
         self.text.release_layouts();
         self.ui.release_transient(&self.device);
+        self.release_blur();
+        self.flush_uploads();
+    }
+
+    fn release_blur(&mut self) {
         self.comp_group = None;
         self.blur_groups.clear();
         self.chain.clear();
         self.chain_levels = 0;
         self.blur_key = None;
-        self.flush_uploads();
     }
 
     fn flush_uploads(&mut self) {

@@ -36,9 +36,8 @@ pub(crate) use live_folders::desktop;
 
 /// Transparent canvas around the pill (`MAG_HEADROOM` + the pill's 1 px border, as around the WebGL canvas).
 pub const PAD: f32 = 23.0;
-/// Room above the pill's pad for the app-name label, the context menu and the window preview card (its 174 px, the
-/// 28 px lift and its shadow).
-pub const TOP: f32 = 198.0;
+/// Temporary room for previews, context menus, folders and the widget drop animation.
+const POPUP_ROOM: f32 = 198.0;
 /// A left / right bar's window width (CSS px): the column and its popups beside it.
 pub const SIDE_ACROSS: f32 = 760.0;
 /// The strip's window height behind a side bar (CSS px): room for any flyout above / below the strip, whatever the
@@ -436,7 +435,7 @@ pub struct Dock {
     /// The widgets on this dock, and the whole stored strip (apps included) for their order.
     pub widgets: Widgets,
     pub layout_items: Vec<Item>,
-    /// Extra window height an open flyout asked for (CSS px), at most `max_room`.
+    /// Extra height above the compact caption band, at most `max_room` (CSS px).
     pub room: f32,
     pub max_room: f32,
     /// Left / right: the painted strip folded into a column (ui/fold.rs), from the last frame.
@@ -871,10 +870,68 @@ impl Dock {
         if self.side() {
             return SIDE_ACROSS;
         }
-        TOP + 2.0 * PAD + self.size.height + self.room
+        self.compact_height() + self.room
+    }
+
+    fn compact_height(&self) -> f32 {
+        // Keep hover labels and two-line lyrics in the same fixed band, including
+        // the highest adaptive position. Track changes must not resize the surface.
+        2.0 * PAD + self.size.height + self.settings.adaptive_lift() as f32 + crate::lyrics::OUTSIDE_ROOM
+    }
+
+    fn needs_popup_space(&self) -> bool {
+        self.menu.is_some() || self.preview.is_some() || self.widgets.flyout.is_some()
+            || self.groups.busy() || self.folders.busy() || self.dropping()
+    }
+
+    fn reserve_popup_space(&mut self) {
+        if self.side() || !self.needs_popup_space() {
+            return;
+        }
+        // Measure from the actual client area. A delayed WM_SIZE must not add
+        // the same missing height twice.
+        let mut extra = POPUP_ROOM - crate::lyrics::OUTSIDE_ROOM;
+        let need = self.widgets.room_needed();
+        if need > 0.5 {
+            extra = extra.max((self.screen.1 + need - self.compact_height()).ceil());
+        }
+        self.room = self.room.max(extra).min(self.max_room.max(0.0));
+    }
+
+    pub fn can_compact(&self) -> bool {
+        self.room > 0.0 && !self.side() && !self.needs_popup_space() && !self.holds_pointer() && self.pin_slot.is_none()
     }
 
     pub fn set_window(&mut self, w: f32, h: f32) {
+        // Keep the pointer, hit targets and the animation's origin at the same
+        // desktop position when a bottom window grows upwards.
+        if !self.side() && self.screen.1 > 1.0 && h != self.screen.1 {
+            let dy = if self.top() { 0.0 } else { h - self.screen.1 };
+            self.cursor.1 += dy;
+            if let Some(press) = &mut self.press {
+                press.at.1 += dy;
+            }
+            if let Some(pull) = &mut self.pull {
+                pull.at.1 += dy;
+            }
+            self.groups.cursor.1 += dy;
+            self.widgets.input.cursor.1 += dy;
+            if let Some((_, y, _)) = &mut self.widgets.input.press_at {
+                *y += dy;
+            }
+            if let Some(f) = &mut self.widgets.flyout {
+                f.rect[1] += dy;
+                if let Some((from, _)) = &mut f.slide {
+                    from[1] += dy;
+                }
+            }
+            if let Some(p) = &mut self.preview {
+                p.translate_y(dy);
+            }
+            if let Some(menu) = self.menu.take() {
+                self.menu = Some(menu.resized(dy, (w, h), self.rtl(), self.top()));
+            }
+        }
         // A side bar lays out the strip in its window turned a quarter (the screen's height is the strip's width).
         self.screen = (w.max(1.0), h.max(1.0));
         let (w, h) = if self.side() { (h, SIDE_STRIP_ROOM) } else { (w, h) };
@@ -1964,15 +2021,7 @@ impl Dock {
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
         }
-        // A flyout taller than the room above the capsule grows the window, which keeps that room: shrinking it on
-        // every close and growing it again on the next open resized the window (and its swapchain) each time, a
-        // visible hitch on the Windows key.
-        if self.widgets.flyout.is_some() {
-            let need = self.widgets.room_needed();
-            if need > 0.0 {
-                self.room = (self.room + need).min(self.max_room.max(0.0));
-            }
-        }
+        self.reserve_popup_space();
         self.widgets.end_frame();
         self.paint_sbars(&mut p);
         self.paint_icon_volume(&mut p, m, &slots);
@@ -3625,6 +3674,15 @@ mod tests {
     }
 
     fn dock(lang: Lang) -> Dock {
+        // Most input tests have no native window to apply a resize between
+        // clicks. Give those fixtures the already expanded menu surface.
+        let mut d = compact_dock(lang);
+        d.room = POPUP_ROOM - crate::lyrics::OUTSIDE_ROOM;
+        d.set_window(1920.0, d.window_height());
+        d
+    }
+
+    fn compact_dock(lang: Lang) -> Dock {
         let mut settings = Settings::default();
         settings.size = "medium".into();
         settings.start_button_width = 1.0;
@@ -3635,6 +3693,107 @@ mod tests {
         assert_eq!(d.set_apps(vec![app("a", &[]), app("b", &[(7, true, false)]), app("c", &[(8, false, true), (9, false, false)])]).len(), 3);
         d.frame(1.0 / 60.0, &mut Fixed, 1.0);
         d
+    }
+
+    #[test]
+    fn compact_lyrics_and_popup_targets_stay_anchored_on_both_edges() {
+        use lucent_core::win32::dock::DockEdge;
+        for position in ["bottom", "top"] {
+            let mut d = compact_dock(Lang::En);
+            d.settings.position = position.into();
+            d.settings.adaptive_bar = true;
+            d.settings.dock_offset = 48.0;
+            let h = d.window_height();
+            d.set_window(1920.0, h);
+            d.frame(1.0, &mut Fixed, 1.0);
+            assert_eq!(h, 2.0 * PAD + d.size.height + 48.0 + 70.0);
+            let area = crate::lyrics::area(d.screen_pill(), d.screen, DockEdge::parse(position)).unwrap();
+            assert!(area[1] >= PAD && area[1] + area[3] <= h - PAD);
+            let p = centre(&d, "c");
+            d.pointer_move(p);
+            d.open_preview("c", &mut Fixed, 1.0);
+            let close = d.preview.as_ref().unwrap().items[0].close;
+            d.reserve_popup_space();
+            let grown = d.window_height();
+            assert!(grown > h && !d.can_compact());
+            d.set_window(1920.0, grown);
+            let dy = if d.top() { 0.0 } else { grown - h };
+            assert_eq!(d.cursor, (p.0, p.1 + dy));
+            assert_eq!(centre(&d, "c"), d.cursor);
+            assert_eq!(d.preview.as_ref().unwrap().items[0].close[1], close[1] + dy);
+            d.close_preview();
+            assert!(d.can_compact());
+            d.room = 0.0;
+            d.set_window(1920.0, h);
+            assert_eq!(d.cursor, p);
+            click(&mut d, Button::Right, p);
+            d.frame(0.016, &mut Fixed, 1.0);
+            assert_eq!(d.window_height(), grown);
+            d.set_window(1920.0, grown);
+            let row = d.menu.as_ref().unwrap().rows[2];
+            assert_eq!(click(&mut d, Button::Left, midpoint(row)), Some(Command::Close(vec![8, 9])));
+        }
+    }
+
+    #[test]
+    fn lyrics_resume_on_a_compact_surface_after_a_real_widget_closes() {
+        let mut d = compact_dock(Lang::En);
+        d.settings.show_lyrics = true;
+        d.set_layout(["media", "chatgpt"].map(|id| Item {
+            instance: id.into(), widget: id.into(), span: Span::Two,
+        }).to_vec());
+        let key = crate::widgets::act::lyrics_key("Artist", "Track");
+        d.widgets.data.apply("media:state", serde_json::json!({
+            "title":"Track","artist":"Artist","status":"Paused","durationMs":20000,"positionMs":0
+        }));
+        d.widgets.data.apply("lyrics", serde_json::json!({"key":key,"lines":[[0,"A long lyric that wraps ".repeat(8)]]}));
+        let compact = d.window_height();
+        let first = d.frame(1.0, &mut Fixed, 1.25).lyrics.unwrap().capture;
+        assert_eq!(d.window_height(), compact);
+        d.widgets.data.apply("provider:update", serde_json::json!({
+            "id":"chatgpt","status":"ok","data":{"plan":"Demo","tiers":[]}
+        }));
+        d.widgets.open_widget("chatgpt");
+        assert!(d.frame(0.016, &mut Fixed, 1.25).lyrics.is_none());
+        assert!(d.window_height() > compact);
+        d.set_window(1920.0, d.window_height());
+        for _ in 0..3 {
+            d.frame(1.0, &mut Fixed, 1.25);
+        }
+        assert!(d.widgets.flyout.as_ref().unwrap().fits);
+        d.widgets.close();
+        for _ in 0..3 {
+            d.frame(1.0, &mut Fixed, 1.25);
+        }
+        assert!(d.can_compact());
+        d.room = 0.0;
+        d.set_window(1920.0, compact);
+        let last = d.frame(1.0, &mut Fixed, 1.25).lyrics.unwrap().capture;
+        assert_eq!(first, last);
+        assert_eq!(d.window_height(), compact);
+    }
+
+    #[test]
+    fn tall_flyout_does_not_accumulate_room_while_waiting_for_resize() {
+        let mut d = compact_dock(Lang::En);
+        let h = d.window_height();
+        d.widgets.flyout = Some(widgets::Flyout {
+            index: 0, rect: [0.0; 4], alpha: 0.0, closing: false, fits: false, need: 540.0, slide: None,
+        });
+        for _ in 0..3 {
+            d.reserve_popup_space();
+            assert_eq!(d.window_height(), h + 540.0);
+        }
+        d.set_window(1920.0, h + 540.25);
+        d.widgets.flyout.as_mut().unwrap().need = 0.0;
+        d.reserve_popup_space();
+        assert_eq!(d.window_height(), h + 540.0);
+        assert!(!d.can_compact());
+        d.widgets.flyout = None;
+        assert!(d.can_compact());
+        d.settings.position = "right".into();
+        assert_eq!(d.window_height(), SIDE_ACROSS);
+        assert!(!d.can_compact());
     }
 
     #[test]

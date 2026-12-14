@@ -109,7 +109,7 @@ const NEAR_PX: i32 = 48;
 const APPS_POLL: Duration = Duration::from_millis(1000);
 /// The Start picture is decoded at most this tall (px): crisp on a 58 px bar at 200 %.
 const MEDIA_MAX_H: u32 = 128;
-/// Room the widget drop may travel above / below the capsule (CSS px; inside the window's `TOP` band).
+/// Room the widget drop may travel above / below the capsule (CSS px).
 const MELT_REACH: f32 = dock::DROP_REACH;
 /// The Settings window's live-glass capture slot (`glass:frame` target).
 const SETTINGS_GLASS: &str = "settings";
@@ -1005,6 +1005,17 @@ impl Bar {
         let s = self.scale as f32;
         self.sync_stone();
         let frame = self.dock.frame(dt, self.renderer.text(), s);
+        // A newly opened card may need a taller surface. Keep its effects but
+        // present only the new layout, never a clipped frame at the old size.
+        let r = dock_window_rect(self.base, self.scale, &self.dock);
+        if r.bottom - r.top > self.window_rect.bottom - self.window_rect.top {
+            acts.extend(frame.acts);
+            load_icons.extend(frame.load_icons);
+            load_pictures.extend(frame.load_pictures);
+            self.layout(self.base);
+            self.sync_hit(index, watch);
+            return false;
+        }
         // Adaptive luminance, eased like the WebGL version (the first frame jumps straight to it).
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004;
@@ -1112,11 +1123,8 @@ impl Bar {
             self.shared.keyboard.store(frame.focus, Ordering::Relaxed);
             overlay::set_focusable(self.hwnd, frame.focus);
         }
-        // An open flyout taller than the room above the capsule grows the window; it shrinks back once it closed.
-        let r = dock_window_rect(self.base, self.scale, &self.dock);
         if r != self.window_rect {
-            let base = self.base;
-            self.layout(base);
+            self.layout(self.base);
         }
         self.sync_hit(index, watch);
         if self.hide_when_settled && self.dock.hide_settled() {

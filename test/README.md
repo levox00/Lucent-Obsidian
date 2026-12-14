@@ -8,6 +8,12 @@ Compare the same interval after launch with the same build profile, display coun
 
 In Settings → About, the diagnostics summary shows image and DXGI CPU buffers. The exported JSON includes per-dock rendering resources and capture buffers under `lucentObsidian.buffers`. These are selected buffer capacities and logical texture sizes. They exclude driver overhead and can overlap other counters. Busy capture surfaces can be absent from a sample. Enabling `LUCENT_PERF` also records these counters in the local performance log.
 
+### Repeated launches and popups
+
+- In a temporary profile, pin a test `.lnk` that runs a short-lived helper with a marker argument and a temporary working directory. Launch it once to warm up the shell, then 20 times from the same dock. Check the helper's arguments and directory each time. Sample the main process's handle count after each exit. Registry handles should settle after warm-up instead of increasing with every launch.
+- Play a track with two-line pop-out lyrics. Open a large widget, close it and reopen it immediately. Close it again and wait three seconds without stopping playback. The dock should keep its position, shrink back to its initial height and show both lines. Repeat on the top edge and at 125% scaling. Check the preview close button and context menu rows after resizing.
+- For a DX12 renderer test, render a large capture, upload a smaller capture and inspect `GlassRenderer::memory_stats().blur_bytes` before presenting again. It should be zero until the next render rebuilds the blur textures. Repeat with alternating sizes and check that allocations settle after warm-up.
+
 ## Desktop and animation checks
 
 Everything created for the Lucent Obsidian work of 2026-12-12 (performance + the six requested

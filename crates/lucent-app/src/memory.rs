@@ -7,17 +7,36 @@ use serde_json::{Value, json};
 use super::{App, dxgi_capture};
 
 const IDLE: Duration = Duration::from_secs(30);
+const POPUP_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
-pub(super) struct IdleMemory(Option<Instant>);
+pub(super) struct IdleMemory {
+    idle_since: Option<Instant>,
+    popup_closed: Option<Instant>,
+}
 
 impl IdleMemory {
-    fn due(&mut self, now: Instant, busy: bool) -> bool {
-        if busy {
-            self.0 = None;
+    // Hover labels and pop-out lyrics fit the compact surface. They must not
+    // keep the previous menu's swapchain alive for an entire song.
+    fn compact_due(&mut self, now: Instant, can_compact: bool) -> bool {
+        if !can_compact {
+            self.popup_closed = None;
             return false;
         }
-        let since = self.0.get_or_insert(now);
+        let closed = self.popup_closed.get_or_insert(now);
+        if now.duration_since(*closed) < POPUP_GRACE {
+            return false;
+        }
+        self.popup_closed = None;
+        true
+    }
+
+    fn due(&mut self, now: Instant, busy: bool) -> bool {
+        if busy {
+            self.idle_since = None;
+            return false;
+        }
+        let since = self.idle_since.get_or_insert(now);
         if now.duration_since(*since) < IDLE {
             return false;
         }
@@ -52,18 +71,17 @@ impl App {
         self.icon_cache.release_idle(now, gaming);
         self.picture_cache.release_idle(now, gaming);
         for bar in &mut self.bars {
+            let compact = bar.shown && bar.visible() && !bar.hide_when_settled && bar.dock.can_compact();
+            if bar.idle_memory.compact_due(now, compact) {
+                bar.dock.room = 0.0;
+                bar.layout(bar.base);
+            }
             let busy = bar.interactive || bar.focused || bar.dock.holds() || bar.hide_when_settled;
             if !bar.idle_memory.due(now, busy) {
                 continue;
             }
             if bar.shown {
                 bar.renderer.release_idle();
-                // Keep extra flyout space across quick reopens. Once idle, return the
-                // oversized swapchain surfaces to their normal dock dimensions.
-                if bar.dock.room > 0.0 && bar.visible() && bar.extension_capture.is_none() {
-                    bar.dock.room = 0.0;
-                    bar.layout(bar.base);
-                }
             } else if !gaming {
                 // Gaming already has a separate hidden-dock cleanup path.
                 bar.renderer.release_transient();
@@ -119,6 +137,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_a_popup_restarts_only_the_short_resize_delay() {
+        let mut idle = IdleMemory::default();
+        let start = Instant::now();
+        assert!(!idle.compact_due(start, true));
+        assert!(!idle.compact_due(start + POPUP_GRACE, false));
+        let closed = start + POPUP_GRACE * 2;
+        assert!(!idle.compact_due(closed, true));
+        assert!(!idle.compact_due(closed + POPUP_GRACE - Duration::from_millis(1), true));
+        assert!(!idle.due(closed + POPUP_GRACE, true));
+        assert!(idle.compact_due(closed + POPUP_GRACE, true));
+        assert!(!idle.compact_due(closed + POPUP_GRACE, false));
+    }
 
     #[test]
     fn interaction_delays_maintenance_and_idle_does_not_run_each_tick() {
