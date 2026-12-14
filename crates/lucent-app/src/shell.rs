@@ -24,6 +24,8 @@ pub enum Event {
     Quit,
     /// Explorer came back: hide its new taskbar again, register the bands again.
     TaskbarRecreated,
+    /// A storage volume arrived or was removed.
+    DevicesChanged,
     /// Another window took the foreground: the fullscreen check runs now.
     Foreground,
     /// The PC woke from sleep: the bars are made again.
@@ -154,6 +156,7 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
                 Event::Quit
             }
             SentinelEvent::TaskbarRecreated => Event::TaskbarRecreated,
+            SentinelEvent::DevicesChanged => Event::DevicesChanged,
             SentinelEvent::ForegroundChanged(_) => Event::Foreground,
             SentinelEvent::Resumed => {
                 exit_log("lucent-obsidian: woke from sleep");

@@ -218,8 +218,8 @@ fn value<T: Serialize>(v: &T) -> Value {
 fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
     let s = Duration::from_secs;
     Some(match need {
-        // shortcut: re-listed every 5 s while wanted (the Tauri sentinel's WM_DEVICECHANGE push is not in the native
-        // dock yet); emitted only on change. Move to a device-notification window if this shows in CPU traces.
+        // WM_DEVICECHANGE requests an immediate scan. Retry while visible for
+        // volumes that receive a drive letter after the arrival notification.
         Need::Usb => ("usb", Some(s(5))),
         // Fn keys and monitor buttons change it too: re-read now and then (the WebView tile: every 60 s).
         Need::Brightness => ("brightness", Some(s(60))),

@@ -481,8 +481,19 @@ impl<'a> Ui<'a> {
 
     pub fn native_png_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
         let Some(edge) = crate::ui::icons::png_max_edge(key) else { return false };
-        let rect = crate::ui::icons::native_icon_rect(r, edge, self.p.s);
-        self.app_icon(key, rect);
+        let [x, y, w, h] = crate::ui::icons::native_icon_rect(r, edge, self.p.s);
+        let pixels = (w * self.p.s).round() as u32;
+        if pixels == 0 { return false; }
+        // Distinguish different monitor scales and ordinary full-layer app icons.
+        let request = format!("tray-png:{pixels}:{key}");
+        let layer = self.cx.icons.peek(&request);
+        self.icons.push(request);
+        if let Some(layer) = layer {
+            let uv = pixels as f32 / lucent_render::ICON_SIZE as f32;
+            self.quad(Quad { uv: [0.0, 0.0, uv, uv], ..Quad::new(x, y, w, h, [0.0; 4]).icon(layer) });
+        } else {
+            self.quad(Quad::new(x, y, w, h, self.t().track).radius(w * 0.22));
+        }
         true
     }
 

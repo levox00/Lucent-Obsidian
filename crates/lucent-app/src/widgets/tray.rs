@@ -3,7 +3,8 @@
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
 //! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
-//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`).
+//! The USB cell opens the connected drives below the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
@@ -54,6 +55,7 @@ fn chevron_width(size: &Size) -> f32 {
 
 #[derive(Default)]
 struct Tray {
+    drives_open: bool,
     /// Some icon is kept on the bar.
     pinned: bool,
     /// Those that open their app's own menu, as drawn.
@@ -89,8 +91,8 @@ fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {
     }
 }
 
-fn drives(cx: &Cx) -> Vec<Value> {
-    cx.data.get("usb").as_array().cloned().unwrap_or_default()
+fn drives<'a>(cx: &Cx<'a>) -> &'a [Value] {
+    cx.data.get("usb").as_array().map_or(&[], Vec::as_slice)
 }
 
 /// One row per drive: name + letter, used space, Eject (`UsbDriveRows`). Returns the height used.
@@ -187,6 +189,10 @@ fn pin_size(size: &Size) -> (f32, f32) {
 }
 
 impl DockWidget for Tray {
+    fn opened(&mut self, _acts: &mut Vec<Act>) {
+        self.drives_open = false;
+    }
+
     fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
         self.pinned = !cx.settings.tray_pinned.is_empty();
         chevron_width(size) + kept(cx).len() as f32 * pin_size(size).1
@@ -227,7 +233,8 @@ impl DockWidget for Tray {
 
     fn flyout_width(&self, cx: &Cx) -> Option<f32> {
         let u = unit(&cx.size);
-        Some(grid_w(&cx.size) + 2.0 * 16.0 * u + 24.0 * u)
+        let w = grid_w(&cx.size) + 2.0 * 16.0 * u + 24.0 * u;
+        Some(if self.drives_open && !drives(cx).is_empty() { w.max(300.0) } else { w })
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -235,9 +242,11 @@ impl DockWidget for Tray {
         let (muted_c, hover_c) = (cx.theme.muted, cx.theme.card_hover);
         let tray = cx.data.get("tray");
         let icons: Vec<&Value> = icons(cx.data).collect();
+        let usb = drives(cx);
+        let cells = icons.len() + usize::from(!usb.is_empty());
         let mut y = r[1];
         let (cell, gap, u) = (cell(&cx.size), gap(&cx.size), unit(&cx.size));
-        if icons.is_empty() {
+        if cells == 0 {
             ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], y + 10.0 * u, Align::Center, muted_c);
             y += 24.0 * u;
         }
@@ -266,15 +275,32 @@ impl DockWidget for Tray {
                 ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
             }
         }
-        if !icons.is_empty() {
-            y += icons.len().div_ceil(COLUMNS) as f32 * (cell + gap) - gap;
+        // Explorer owns the native Safely Remove Hardware icon. Give removable
+        // drives a separate cell without exposing Explorer as a pinnable app.
+        if usb.is_empty() {
+            self.drives_open = false;
+        } else {
+            let b = grid_cell(cx.size, cx.rtl, r, icons.len());
+            if ui.hovered(b) || self.drives_open {
+                ui.quad(Quad::new(b[0] - 3.0 * u, b[1] - 3.0 * u, cell + 6.0 * u, cell + 6.0 * u, hover_c).radius(8.0 * u));
+            }
+            let x = b[0] + cell * 0.5;
+            ui.glyph(glyph::USB, cell * 0.72, x, b[1] + cell * 0.5, cx.theme.text);
+            if ui.hovered(b) {
+                ui.tooltip = Some((x, cx.t("widget.usb.name").to_owned()));
+            }
+            if ui.clicked(b) || ui.clicked_with(b, Button::Right) {
+                self.drives_open = !self.drives_open;
+            }
         }
-        let usb = drives(cx);
-        if !usb.is_empty() {
+        if cells > 0 {
+            y += cells.div_ceil(COLUMNS) as f32 * (cell + gap) - gap;
+        }
+        if self.drives_open {
             y += 12.0 * u;
             ui.label(cx.t("widget.usb.name"), 11.0, 600, r[0], r[2], y + 6.0 * u, Align::Start, muted_c);
             y += 16.0 * u;
-            y += drive_rows(ui, r, y, &usb);
+            y += drive_rows(ui, r, y, usb);
             y += eject_status(ui, r, y);
         }
         y - r[1]
@@ -336,7 +362,7 @@ impl DockWidget for Usb {
             ui.label(cx.t(if usb.is_null() { "common.loading" } else { "usb.none" }), 12.0, 400, r[0], r[2], y + 18.0, Align::Center, muted_c);
             y += 40.0;
         } else {
-            y += drive_rows(ui, r, y, &list);
+            y += drive_rows(ui, r, y, list);
         }
         y += eject_status(ui, r, y);
         y - r[1]

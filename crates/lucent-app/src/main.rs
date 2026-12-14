@@ -395,6 +395,8 @@ fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
             // Tray icons and clipboard thumbnails come as PNG data URLs: the key is the image itself.
             let mips = if key.starts_with("brand:") {
                 widgets::brand::icon_mips(&key)
+            } else if let Some(request) = key.strip_prefix("tray-png:") {
+                ui::icons::tray_mips(request)
             } else if let Some(name) = key.strip_prefix("lucide:") {
                 ui::icons::lucide_mips(name)
             } else if let Some(theme) = key.strip_prefix("lucent:") {
@@ -3956,6 +3958,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.anims.insert(key, (frames, 0, due));
             }
             UserEvent::Shell(shell::Event::Quit) => self.quit(event_loop, concat!("main.rs:", line!())),
+            UserEvent::Shell(shell::Event::DevicesChanged) => {
+                if self.demand.contains(&Need::Usb) {
+                    self.poller.now(Need::Usb);
+                }
+            }
             UserEvent::Shell(shell::Event::Resumed) => {
                 self.rebuild_at = Some(Instant::now() + Duration::from_secs(2));
             }

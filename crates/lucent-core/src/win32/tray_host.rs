@@ -194,6 +194,15 @@ fn with_icon<T>(exe_lower: &str, f: impl FnOnce(&Live) -> T) -> Option<T> {
     live.iter().filter(|l| l.exe == exe_lower && !l.hidden).max_by_key(|l| l.changed).map(f)
 }
 
+/// Visible senders can precede Explorer's first persisted entry by a whole session.
+/// Copy only paths, and release the lock before registry and UIA work.
+pub(super) fn visible_apps() -> std::collections::HashSet<String> {
+    LIVE.lock().iter()
+        .filter(|l| !l.hidden && (l.png.is_some() || l.callback != 0))
+        .map(|l| l.exe.clone())
+        .collect()
+}
+
 /// PNG data URL of the app's current tray icon.
 pub fn icon_of(exe_lower: &str) -> Option<String> {
     with_icon(exe_lower, |l| l.png.clone()).flatten()

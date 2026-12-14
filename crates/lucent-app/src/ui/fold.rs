@@ -217,6 +217,12 @@ impl Fold {
                     let (dx, dy) = (dx * s, dy * s);
                     q.rect[0] += dx;
                     q.rect[1] += dy;
+                    // A side flyout's offset can land between pixels after the
+                    // tray aligned its bitmap. Preserve 1:1 icon sampling here.
+                    if q.tex[0] == 1.0 && ((q.uv[2] - q.uv[0]) * lucent_render::ICON_SIZE as f32 - q.rect[2]).abs() < 0.001 {
+                        q.rect[0] = q.rect[0].round();
+                        q.rect[1] = q.rect[1].round();
+                    }
                     if q.clip != NO_CLIP {
                         q.clip = [q.clip[0] + dx, q.clip[1] + dy, q.clip[2] + dx, q.clip[3] + dy];
                     }

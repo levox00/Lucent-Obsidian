@@ -12,7 +12,9 @@ pub(crate) fn enabled(order: &[String]) -> bool {
 }
 
 fn find<'a>(data: &'a Data, id: &str) -> Option<&'a Value> {
-    tray::icons(data).find(|icon| text(icon, "id") == id)
+    // A pin made before Explorer saved the icon can acquire a registry ID later.
+    tray::icons(data).find(|icon| text(icon, "id") == id
+        || id.strip_prefix("is:").is_some_and(|path| path.eq_ignore_ascii_case(text(icon, "exe"))))
 }
 
 /// An animated tray icon should not refresh every app on the dock unless that icon is pinned.

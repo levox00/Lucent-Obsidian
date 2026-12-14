@@ -12,7 +12,7 @@
 //!    the tray XAML while the taskbar is hidden, and never builds the overflow tree until it opens.
 //! 3. Windows 10 (and Windows 11 before `NotifyIconSettings`): the same history in Explorer's
 //!    `TrayNotify\IconStreams` registry value (`parse_icon_streams`). Explorer writes it back when
-//!    it exits, so an app seen for the very first time joins the list after the next sign-in.
+//!    it exits. Live notifications fill gaps before the first sign-in with a saved entry.
 //!    Lucent never reads another process's memory: registry, process list and UIA only.
 //!
 //! Icons: the one the app shows now (`tray_host`: UniKey's V / E), else the executable's (SHGetFileInfo, bounded LRU), else one of the app's window icons
@@ -487,16 +487,26 @@ fn remember_name(exe: &str, name: &str) {
     }
 }
 
-fn live_entries() -> Vec<Entry> {
-    let running: HashSet<String> = running().into_iter().map(|(_, p)| p).collect();
+fn merge_entries(history: Vec<Entry>, running: &HashSet<String>, live: &HashSet<String>) -> Vec<Entry> {
     let mut seen = HashSet::new();
-    read_entries()
-        .into_iter()
-        .filter(|e| {
-            let lower = e.exe.to_ascii_lowercase();
-            running.contains(&lower) && !is_shell_owned(&lower) && seen.insert(lower)
-        })
-        .collect()
+    let mut entries = history;
+    entries.retain(|e| {
+        let lower = e.exe.to_ascii_lowercase();
+        (running.contains(&lower) || live.contains(&lower)) && !is_shell_owned(&lower) && seen.insert(lower)
+    });
+    for exe in live.difference(&seen) {
+        if !is_shell_owned(exe) {
+            entries.push(Entry {
+                id: format!("is:{exe}"), exe: exe.clone(), tooltip: String::new(), promoted: false, snapshot: None,
+            });
+        }
+    }
+    entries
+}
+
+fn live_entries(live: &HashSet<String>) -> Vec<Entry> {
+    let running = running().into_iter().map(|(_, p)| p).collect();
+    merge_entries(read_entries(), &running, live)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -512,7 +522,8 @@ fn window_icon_of(pids: &HashSet<u32>) -> Option<String> {
 }
 
 pub fn list() -> Vec<TrayIcon> {
-    let entries = live_entries();
+    let live = tray_host::visible_apps();
+    let entries = live_entries(&live);
     // Live UIA names when Windows already exposes the tray (never revealed for this).
     if let Ok(Some((names, complete))) = on_uia_thread(exposed_tray_names) {
         reconcile(&entries, &names, complete);
@@ -526,7 +537,7 @@ pub fn list() -> Vec<TrayIcon> {
 
     for e in entries {
         let lower = e.exe.to_ascii_lowercase();
-        if ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+        if !live.contains(&lower) && ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
             continue;
         }
         let name = seen
@@ -964,7 +975,9 @@ fn quit_target(t: &Target) -> Result<Outcome, String> {
 }
 
 fn target_by_id(id: &str) -> Result<Target, String> {
-    let e = live_entries().into_iter().find(|e| e.id == id).ok_or_else(|| "this tray app is no longer running".to_string())?;
+    let e = live_entries(&tray_host::visible_apps()).into_iter()
+        .find(|e| e.id == id || id.strip_prefix("is:").is_some_and(|path| path.eq_ignore_ascii_case(&e.exe)))
+        .ok_or_else(|| "this tray app is no longer running".to_string())?;
     let lower = e.exe.to_ascii_lowercase();
     Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), exe: e.exe })
 }
@@ -1114,6 +1127,23 @@ mod tests {
         let me = std::env::current_exe().unwrap().to_string_lossy().to_ascii_lowercase();
         assert!(!has_own_icon(&me));
         assert!(!has_own_icon(r"c:\no\such\app.exe"));
+    }
+
+    #[test]
+    fn live_notifications_fill_missing_history_without_duplicate_or_shell_entries() {
+        let entry = |exe: &str| Entry {
+            id: "stored".into(), exe: exe.into(), tooltip: String::new(), promoted: true, snapshot: None,
+        };
+        let history = vec![entry("Saved.exe"), entry("saved.exe"), entry("gone.exe"), entry("active.exe")];
+        let running = HashSet::from(["active.exe".into()]);
+        let live = HashSet::from(["saved.exe".into(), "new.exe".into(), r"c:\windows\explorer.exe".into()]);
+        let entries = merge_entries(history, &running, &live);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, "stored");
+        assert!(entries[0].promoted);
+        assert_eq!(entries[1].exe, "active.exe");
+        assert_eq!(entries[2].id, "is:new.exe");
+        assert_eq!(entries[2].exe, "new.exe");
     }
 
     #[test]

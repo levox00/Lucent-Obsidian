@@ -27,6 +27,29 @@ fn tray_dock(position: &str, lang: Lang) -> (Dock, (f32, f32), (f32, f32)) {
 }
 
 #[test]
+fn tray_bitmap_samples_one_texel_per_pixel_after_flyout_placement() {
+    use base64::Engine;
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([255; 4]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    for (position, scale) in [("bottom", 1.0), ("top", 1.25), ("left", 1.5), ("right", 1.75)] {
+        let (mut d, _, _) = tray_dock(position, Lang::En);
+        d.widgets.data.apply("tray", serde_json::json!([{"id":"notify-7","name":"Chat","exe":"C:\\Chat.exe","iconPng":url}]));
+        let frame = d.frame(1.0, &mut Fixed, scale);
+        let key = frame.load_icons.iter().find(|k| k.ends_with(&url)).unwrap();
+        let layer = d.icons.assign(key);
+        let frame = d.frame(1.0, &mut Fixed, scale);
+        let q = frame.quads.iter().find(|q| q.tex[0] == 1.0 && q.tex[1] == layer as f32).unwrap();
+        for axis in 0..2 {
+            assert!((q.rect[axis] - q.rect[axis].round()).abs() < 0.001, "{position} {:?}", q.rect);
+            assert!((q.rect[axis + 2] - 16.0).abs() < 0.001);
+            assert_eq!((q.uv[axis + 2] - q.uv[axis]) * lucent_render::ICON_SIZE as f32, 16.0);
+        }
+    }
+}
+
+#[test]
 fn tray_drag_inserts_between_apps_on_each_edge_in_both_reading_directions() {
     for lang in [Lang::En, Lang::Ar] {
         for position in ["bottom", "top", "left", "right"] {
@@ -75,6 +98,48 @@ fn tray_drag_cancel_hint_stays_visible_at_window_edges_and_clears_on_escape() {
         assert!(d.dismiss());
         assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == cancel));
     }
+}
+
+#[test]
+fn connected_drives_get_one_tray_cell_and_require_a_separate_eject_click() {
+    for (lang, button) in [(Lang::En, Button::Left), (Lang::Ar, Button::Right)] {
+        let (mut d, _, _) = tray_dock("bottom", lang);
+        d.widgets.data.apply("tray", serde_json::json!([]));
+        d.widgets.data.apply("usb", serde_json::json!([
+            {"id":"stick","letter":"E:","label":"Backup","freeBytes":200,"totalBytes":400},
+            {"id":"ssd","letter":"F:","label":"Photos","freeBytes":100,"totalBytes":500}
+        ]));
+        let glyph = widgets::ui::glyph::USB.to_string();
+        for _ in 0..4 { d.frame(1.0, &mut Fixed, 1.0); }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let icons: Vec<_> = frame.texts.iter().filter(|t| t.text == glyph).collect();
+        assert_eq!(icons.len(), 1);
+        let icon = icons[0];
+        let [w, h] = Fixed.measure(&icon.text, icon.style);
+        let at = (icon.x + w / 2.0, icon.y + h / 2.0);
+        assert!(widgets::tray::hit(&d.widgets, &d.size, d.rtl(), at).is_none());
+        click(&mut d, button, at);
+        for _ in 0..4 {
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            assert!(!frame.acts.iter().any(|a| matches!(a, Act::Eject(_) | Act::Tray(..))));
+        }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        for name in ["Backup", "Photos"] {
+            assert!(frame.texts.iter().any(|t| t.text.contains(name)), "missing {name} for {lang:?}");
+        }
+        d.widgets.data.apply("usb", serde_json::json!([]));
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(!frame.texts.iter().any(|t| t.text == glyph || t.text.contains("Backup")));
+    }
+}
+
+#[test]
+fn a_pin_survives_the_first_registry_entry_for_a_live_icon() {
+    let (d, _, _) = tray_dock("bottom", Lang::En);
+    let mut list = d.apps.clone();
+    let pin = r"tray-item:is:c:\chat.exe";
+    tray_pins::sync(&mut list, &[pin.into()], &d.widgets.data);
+    assert_eq!(list.iter().filter(|a| a.id == pin).count(), 1);
 }
 
 #[test]

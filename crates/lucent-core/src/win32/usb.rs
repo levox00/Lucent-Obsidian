@@ -4,7 +4,7 @@
 //! `IOCTL_STORAGE_GET_DEVICE_NUMBER` (+ `IOCTL_STORAGE_QUERY_PROPERTY` for the bus type) -> the
 //! matching `GUID_DEVINTERFACE_DISK` device (SetupAPI) -> its parent device node -> `CM_Request_Device_EjectW`.
 //! Opening a volume with no access rights needs no elevation. Arrival / removal comes from the
-//! sentinel window's `WM_DEVICECHANGE` (volumes are broadcast to every top-level window): no polling.
+//! sentinel window's `WM_DEVICECHANGE` with a periodic retry for late-mounted volumes.
 
 use serde::Serialize;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -15,7 +15,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    BusTypeUsb, CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    BusTypeScsi, BusTypeUnknown, BusTypeUsb, STORAGE_BUS_TYPE, CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
@@ -88,7 +88,7 @@ fn device_number(handle: HANDLE) -> Option<(u32, u32)> {
     Some((number.DeviceType, number.DeviceNumber))
 }
 
-fn on_usb_bus(handle: HANDLE) -> bool {
+fn storage_bus(handle: HANDLE) -> Option<STORAGE_BUS_TYPE> {
     let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };
     // The descriptor's fixed part is all we read (BusType); strings that follow are not needed.
     let mut buf = [0u8; 1024];
@@ -106,11 +106,17 @@ fn on_usb_bus(handle: HANDLE) -> bool {
         )
         .is_ok()
     };
-    if !ok || (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        return false;
+    let offset = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+    if !ok || (returned as usize) < offset + size_of::<STORAGE_BUS_TYPE>() {
+        return None;
     }
-    let desc = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
-    desc.BusType == BusTypeUsb
+    Some(unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<STORAGE_BUS_TYPE>()) })
+}
+
+// UASP bridges can present the volume as SCSI. Only a USB disk or an
+// actual USB parent confirms that a fixed disk belongs in the eject list.
+fn usb_backed(bus: Option<STORAGE_BUS_TYPE>, parent: &str) -> bool {
+    bus == Some(BusTypeUsb) || parent.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"USB\VID_"))
 }
 
 struct DevInfo(HDEVINFO);
@@ -123,7 +129,7 @@ impl Drop for DevInfo {
 }
 
 /// Disk device node and friendly name for a disk number (`GUID_DEVINTERFACE_DISK`, present only).
-fn disk_node(disk_number: u32) -> Option<(u32, String)> {
+fn disk_node(disk_number: u32) -> Option<(u32, String, Option<STORAGE_BUS_TYPE>)> {
     unsafe {
         let set = DevInfo(SetupDiGetClassDevsW(Some(&GUID_DEVINTERFACE_DISK), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE).ok()?);
         for index in 0..256u32 {
@@ -159,7 +165,7 @@ fn disk_node(disk_number: u32) -> Option<(u32, String)> {
             } else {
                 String::new()
             };
-            return Some((info.DevInst, friendly));
+            return Some((info.DevInst, friendly, storage_bus(disk.0)));
         }
     }
     None
@@ -182,22 +188,25 @@ fn scan() -> Vec<(UsbDrive, u32)> {
         let letter = char::from(b'A' + i as u8);
         let root = wide(&format!(r"{letter}:\"));
         let drive_type = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
-        if drive_type != DRIVE_REMOVABLE && drive_type != DRIVE_FIXED {
+        if system == format!("{letter}:") || (drive_type != DRIVE_REMOVABLE && drive_type != DRIVE_FIXED) {
             continue;
         }
         let Some(volume) = open_volume(letter) else { continue };
-        let usb = on_usb_bus(volume.0);
-        if !is_listed(drive_type, usb, system == format!("{letter}:")) {
+        let bus = storage_bus(volume.0);
+        if drive_type == DRIVE_FIXED && bus.is_some_and(|b| b != BusTypeUsb && b != BusTypeScsi && b != BusTypeUnknown) {
             continue;
         }
         let Some((_, disk_number)) = device_number(volume.0) else { continue };
         drop(volume);
-        let Some((disk, friendly)) = disk_node(disk_number) else { continue };
+        let Some((disk, friendly, disk_bus)) = disk_node(disk_number) else { continue };
         let mut parent = 0u32;
         if unsafe { CM_Get_Parent(&mut parent, disk, 0) } != CR_SUCCESS {
             continue;
         }
         let Some(id) = device_id(parent) else { continue };
+        if !is_listed(drive_type, bus == Some(BusTypeUsb) || usb_backed(disk_bus, &id), false) {
+            continue;
+        }
         let mut label = [0u16; 261];
         let label = if unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut label), None, None, None, None) }.is_ok() {
             from_wide(&label)
@@ -237,6 +246,15 @@ pub fn eject(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scsi_bridge_requires_usb_evidence_before_listing_a_fixed_disk() {
+        assert!(usb_backed(Some(BusTypeScsi), r"USB\VID_1234&PID_5678\1"));
+        assert!(usb_backed(None, r"usb\vid_1234&pid_5678\1"));
+        assert!(usb_backed(Some(BusTypeUsb), r"SCSI\Disk"));
+        assert!(!usb_backed(Some(BusTypeScsi), r"PCI\VEN_1234"));
+        assert!(!usb_backed(None, r"USB\ROOT_HUB30\1"));
+    }
 
     #[test]
     fn lists_removable_and_usb_disks_but_never_the_windows_drive() {

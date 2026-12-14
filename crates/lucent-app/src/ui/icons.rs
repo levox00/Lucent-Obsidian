@@ -87,15 +87,30 @@ pub fn lucide_mips(name: &str) -> Option<Vec<Vec<u8>>> {
 }
 
 pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    icon_mips_at(bytes, ICON_SIZE)
+}
+
+/// Tray icons have fixed physical dimensions. Decode at the requested size on
+/// the icon worker, so a native 16 px bitmap never goes through 16 → 64 → 16.
+pub fn tray_mips(request: &str) -> Option<Vec<Vec<u8>>> {
+    let (edge, url) = request.split_once(':')?;
+    let edge = edge.parse::<u32>().ok()?;
+    if edge == 0 || edge > ICON_SIZE || edge > png_max_edge(url)? {
+        return None;
+    }
+    icon_mips_at(&picture_bytes(url)?, edge)
+}
+
+fn icon_mips_at(bytes: &[u8], edge: u32) -> Option<Vec<Vec<u8>>> {
     let mut img = image::load_from_memory(bytes).ok()?.into_rgba8();
     if img.width() == 0 || img.height() == 0 {
         return None;
     }
     // Premultiplied before filtering: transparent pixels never bleed their colour into the edge.
     premultiply(&mut img);
-    let fitted = fit(img, ICON_SIZE, ICON_SIZE, FilterType::Lanczos3);
+    let fitted = fit(img, edge, edge, FilterType::Lanczos3);
     let mut level = RgbaImage::new(ICON_SIZE, ICON_SIZE);
-    image::imageops::overlay(&mut level, &fitted, ((ICON_SIZE - fitted.width()) / 2) as i64, ((ICON_SIZE - fitted.height()) / 2) as i64);
+    image::imageops::replace(&mut level, &fitted, ((edge - fitted.width()) / 2) as i64, ((edge - fitted.height()) / 2) as i64);
     let mut mips = Vec::with_capacity(ICON_MIPS as usize);
     for _ in 0..ICON_MIPS {
         let next = half(&level);
@@ -426,6 +441,27 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].1, Duration::from_millis(60));
         assert_eq!(frames[1].1, Duration::from_millis(30));
+    }
+
+    #[test]
+    fn tray_mips_preserve_thin_strokes_and_leave_unused_texels_clear() {
+        use base64::Engine;
+        for edge in [16, 20, 24, 32] {
+            let img = RgbaImage::from_fn(edge, edge - 4, |x, _| {
+                image::Rgba(if x % 2 == 0 { [255, 0, 0, 128] } else { [0, 0, 0, 0] })
+            });
+            let mut png = Vec::new();
+            img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+            let mips = tray_mips(&format!("{edge}:{url}")).unwrap();
+            let level = RgbaImage::from_raw(ICON_SIZE, ICON_SIZE, mips[0].clone()).unwrap();
+            for (x, y, p) in level.enumerate_pixels() {
+                let stroke = x < edge && x % 2 == 0 && (2..edge - 2).contains(&y);
+                assert_eq!(p.0, if stroke { [128, 0, 0, 128] } else { [0; 4] });
+            }
+            assert!(tray_mips(&format!("{}:{url}", edge + 1)).is_none());
+            assert!(tray_mips(&format!("0:{url}")).is_none());
+        }
     }
 
     #[test]
