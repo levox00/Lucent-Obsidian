@@ -3,8 +3,8 @@
 //! **Silent enumeration**: the Windows tray / overflow UI is never shown, focused or clicked:
 //! 1. Windows 11 records every app that ever showed a tray icon under
 //!    `HKCU\Control Panel\NotifyIconSettings\<id>` (`ExecutablePath`, possibly prefixed with a
-//!    Known Folder GUID, `InitialTooltip`, `IsPromoted`, `IconSnapshot`). An entry is live when
-//!    its executable is running. lucent's own entry is listed too (`is_self`).
+//!    Known Folder GUID, `InitialTooltip`, `IsPromoted`, `IconSnapshot`). A running process is a
+//!    fallback for persistent icons, not proof of a temporary Zen sharing indicator.
 //! 2. UI Automation (`TreeScope_Descendants`) reads `NotifyItemIcon`s from `Shell_TrayWnd` and the
 //!    overflow (`TopLevelWindowForOverflowXamlIsland`) **only when Windows already exposes them**
 //!    (taskbar on screen, flyout opened by the user): live names, and with the overflow open,
@@ -523,11 +523,10 @@ fn window_icon_of(pids: &HashSet<u32>) -> Option<String> {
 
 pub fn list() -> Vec<TrayIcon> {
     let live = tray_host::visible_apps();
-    let entries = live_entries(&live);
+    let mut entries = live_entries(&live);
     // Live UIA names when Windows already exposes the tray (never revealed for this).
-    if let Ok(Some((names, complete))) = on_uia_thread(exposed_tray_names) {
-        reconcile(&entries, &names, complete);
-    }
+    let (names, complete) = on_uia_thread(exposed_tray_names).ok().flatten().unwrap_or_default();
+    reconcile(&mut entries, &live, &names, complete);
     let procs = running();
     let pids = |exe_lower: &str| procs.iter().filter(|(_, p)| p == exe_lower).map(|(pid, _)| *pid).collect::<HashSet<u32>>();
     let own = own_exe();
@@ -565,21 +564,33 @@ pub fn list() -> Vec<TrayIcon> {
 
 /// Live tray item names. `complete` = the overflow flyout was read too, so an entry missing from
 /// `names` really has no icon (otherwise only matches count).
-fn reconcile(entries: &[Entry], names: &[String], complete: bool) {
+fn reconcile(entries: &mut Vec<Entry>, live: &HashSet<String>, names: &[String], complete: bool) {
     let now = Instant::now();
-    for e in entries {
+    entries.retain(|e| {
         let lower = e.exe.to_ascii_lowercase();
-        let candidates = candidates_for(&e.exe, &e.tooltip);
-        let best = names.iter().map(|n| (match_score(&candidates, n), n)).max_by_key(|(s, _)| *s);
+        // Zen registers temporary sharing controls. Windows remembers them long after
+        // sharing ends, even across restarts. Never infer one from a running browser.
+        let zen = Path::new(&lower).file_name().is_some_and(|name| name == "zen.exe");
+        let best = if names.is_empty() {
+            None
+        } else {
+            let candidates = candidates_for(&e.exe, &e.tooltip);
+            names.iter().map(|n| (match_score(&candidates, n), n)).max_by_key(|(s, _)| *s)
+        };
         match best {
-            Some((score, name)) if score >= 60 => {
+            Some((score, name)) if score >= (if zen { 80 } else { 60 }) => {
                 ABSENT.lock().clear(&lower);
                 remember_name(&e.exe, name);
+                true
             }
-            _ if complete => ABSENT.lock().mark(&lower, now),
-            _ => {}
+            _ => {
+                if complete {
+                    ABSENT.lock().mark(&lower, now);
+                }
+                !zen || live.contains(&lower)
+            }
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1127,6 +1138,31 @@ mod tests {
         let me = std::env::current_exe().unwrap().to_string_lossy().to_ascii_lowercase();
         assert!(!has_own_icon(&me));
         assert!(!has_own_icon(r"c:\no\such\app.exe"));
+    }
+
+    #[test]
+    fn zen_sharing_history_alone_is_not_a_current_icon() {
+        let exe = r"c:\browser\zen.exe";
+        let running = HashSet::from([exe.to_string(), r"c:\chat.exe".to_string()]);
+        let entries = |live: &HashSet<String>| {
+            let history = running.iter().map(|path| Entry {
+                id: path.clone(), exe: path.clone(), tooltip: String::new(), promoted: false, snapshot: None,
+            }).collect();
+            merge_entries(history, &running, live)
+        };
+        let mut stale = entries(&HashSet::new());
+        reconcile(&mut stale, &HashSet::new(), &[], false);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].exe, r"c:\chat.exe");
+        let mut current = entries(&HashSet::new());
+        reconcile(&mut current, &HashSet::new(), &["Zen".to_string()], false);
+        assert_eq!(current.len(), 2);
+        let live = HashSet::from([exe.to_string()]);
+        let mut active = entries(&live);
+        reconcile(&mut active, &live, &[], false);
+        assert_eq!(active.len(), 2);
+        reconcile(&mut active, &HashSet::new(), &["Frozen".to_string()], false);
+        assert_eq!(active.len(), 1);
     }
 
     #[test]

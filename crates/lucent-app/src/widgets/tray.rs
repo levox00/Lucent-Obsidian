@@ -3,7 +3,7 @@
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
 //! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
-//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`).
+//! taskbar on click and double click. Right click opens Lucent's menu with Remove and, if available, the app's menu.
 //! The USB cell opens the connected drives below the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
@@ -58,8 +58,8 @@ struct Tray {
     drives_open: bool,
     /// Some icon is kept on the bar.
     pinned: bool,
-    /// Those that open their app's own menu, as drawn.
-    own_menu: Vec<[f32; 4]>,
+    /// Compact icons that handle right click instead of the widget itself.
+    pin_rects: Vec<[f32; 4]>,
     /// The last click on a kept icon, for double clicks.
     clicked: Option<(String, std::time::Instant)>,
 }
@@ -204,19 +204,16 @@ impl DockWidget for Tray {
         let chevron = chevron_width(cx.size).min(r[2]);
         // A left / right bar only has room for the chevron: the kept icons stay in the card.
         let fit = ((r[2] - chevron + 0.5) / slot).max(0.0) as usize;
-        self.own_menu.clear();
+        self.pin_rects.clear();
         for (i, icon) in kept(cx).into_iter().take(fit).enumerate() {
             let b = [ui.at(r, i as f32 * slot, slot), r[1], slot, r[3]];
             if ui.hovered(b) {
                 ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(cx.card_radius.min(8.0)));
             }
             draw_icon(ui, icon, [b[0] + (slot - icon_w) / 2.0, r[1] + (r[3] - icon_w) / 2.0, icon_w, icon_w]);
-            let id = text(icon, "id").to_string();
-            if flag(icon, "hasMenu") {
-                self.own_menu.push(b);
-                if ui.clicked_with(b, Button::Right) {
-                    ui.act(Act::Tray(id.clone(), Action::Menu));
-                }
+            self.pin_rects.push(b);
+            if ui.clicked_with(b, Button::Right) {
+                ui.act(Act::TrayMenu(text(icon, "id").to_owned(), pin_name(icon), true, flag(icon, "hasMenu")));
             }
             if ui.clicked(b) {
                 ui.act(click_action(&mut self.clicked, icon));
@@ -315,7 +312,7 @@ impl DockWidget for Tray {
     }
 
     fn takes_right_click(&self, p: (f32, f32)) -> bool {
-        self.own_menu.iter().any(|r| super::ui::inside(*r, p))
+        self.pin_rects.iter().any(|r| super::ui::inside(*r, p))
     }
 }
 
