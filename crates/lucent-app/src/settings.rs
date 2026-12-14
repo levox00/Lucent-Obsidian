@@ -1352,6 +1352,7 @@ fn build() -> Table {
     b.tab = Tab::About;
     b.sec(Native(Text::UpdatesTitle), None);
     b.row(Label::None, None, Ctl::Custom(Custom::Update));
+    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw(lucent_core::updater::REPOSITORY), Cmd::Url(lucent_core::updater::RELEASES))]));
     b.sec(Native(Text::DiagTitle), Some("report.snapshotHint"));
     b.row(Label::None, None, Ctl::Custom(Custom::Diagnostics));
     b.sec(Raw("Lucent Obsidian"), None);

@@ -75,7 +75,7 @@ pub async fn download(host: HostRef) {
             *at = Instant::now();
             host.emit("update", json!({ "state": "downloading", "release": rel, "received": got, "total": total }));
         }
-    }, verify_signature)
+    }, |bytes, sig| verify_signature(bytes, sig, &rel.version))
     .await;
     let v = match r {
         Ok(path) if INSTALL_WHEN_READY.swap(false, Ordering::SeqCst) => {
@@ -96,7 +96,7 @@ pub async fn download(host: HostRef) {
 }
 
 /// The minisign signature (base64 of the `.sig` file, as Tauri writes it) of `bytes` against `updater::PUBKEY`.
-pub fn verify_signature(bytes: &[u8], signature_b64: &str) -> Result<(), String> {
+fn verify_signature(bytes: &[u8], signature_b64: &str, version: &str) -> Result<(), String> {
     use base64::Engine;
     let b64 = |s: &str| -> Result<String, String> {
         let raw = base64::engine::general_purpose::STANDARD.decode(s.trim()).map_err(|e| e.to_string())?;
@@ -104,7 +104,13 @@ pub fn verify_signature(bytes: &[u8], signature_b64: &str) -> Result<(), String>
     };
     let pk = minisign_verify::PublicKey::decode(&b64(updater::PUBKEY)?).map_err(|e| format!("public key: {e}"))?;
     let sig = minisign_verify::Signature::decode(&b64(signature_b64).map_err(|e| format!("signature: {e}"))?).map_err(|e| format!("signature: {e}"))?;
-    pk.verify(bytes, &sig, false).map_err(|e| format!("signature check failed: {e}"))
+    pk.verify(bytes, &sig, false).map_err(|e| format!("signature check failed: {e}"))?;
+    // The signed version prevents a manifest from relabelling an old installer.
+    let mut versions = sig.trusted_comment().split('\t').filter_map(|field| field.strip_prefix("version:"));
+    if versions.next() != Some(version) || versions.next().is_some() {
+        return Err("signature: release version mismatch".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -113,22 +119,38 @@ mod tests {
 
     #[test]
     fn a_bad_signature_is_refused() {
-        assert!(verify_signature(b"x", "bm90IGEgc2lnbmF0dXJl").unwrap_err().starts_with("signature"));
-        assert!(verify_signature(b"x", "%%%").is_err());
+        assert!(verify_signature(b"x", "bm90IGEgc2lnbmF0dXJl", VERSION).unwrap_err().starts_with("signature"));
+        assert!(verify_signature(b"x", "%%%", VERSION).is_err());
     }
 
-    /// A real Tauri release installer and its `.sig`, signed with the same key: the check accepts it and refuses it
-    /// with one byte changed. `cargo test -p lucent-app live_signature -- --ignored`.
+    /// Check the exact artifacts before publishing a fork release.
     #[test]
-    #[ignore]
-    fn live_signature_of_a_signed_tauri_installer() {
-        let exe = std::env::var("LUCENT_SIGNED_EXE").unwrap_or_else(|_| "C:/BuildCache/wingloss/release/bundle/nsis/WinGlass_1.0.1_x64-setup.exe".into());
-        let mut bytes = std::fs::read(&exe).expect("signed installer");
-        let sig = std::fs::read_to_string(format!("{exe}.sig")).expect(".sig");
-        verify_signature(&bytes, &sig).expect("a genuine signature passes");
+    #[ignore = "requires LUCENT_RELEASE_DIR with signed build artifacts"]
+    fn signed_fork_release() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LUCENT_RELEASE_DIR").unwrap());
+        let release = updater::parse(&std::fs::read_to_string(dir.join("latest.json")).unwrap()).unwrap();
+        assert_eq!(release.version, VERSION);
+        let mut bytes = std::fs::read(dir.join(format!("LucentObsidian_{VERSION}_x64-setup.exe"))).unwrap();
+        updater::verify(&bytes, &release).unwrap();
+        verify_signature(&bytes, &release.signature, VERSION).unwrap();
+        assert!(verify_signature(&bytes, &release.signature, "0.0.0").is_err());
         let n = bytes.len() / 2;
         bytes[n] ^= 1;
-        assert!(verify_signature(&bytes, &sig).is_err(), "a changed byte fails");
+        assert!(verify_signature(&bytes, &release.signature, VERSION).is_err());
+    }
+
+    /// Smoke-test both sides of the actual update check without launching an installer.
+    #[test]
+    #[ignore = "requires network access to the published fork release"]
+    fn live_fork_update() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let release = updater::check("0.0.0").await.unwrap().expect("published release");
+            assert!(updater::check(&release.version).await.unwrap().is_none());
+            let path = updater::download(&release, |_, _| {}, |bytes, sig| {
+                verify_signature(bytes, sig, &release.version)
+            }).await.unwrap();
+            updater::verify(&std::fs::read(path).unwrap(), &release).unwrap();
+        });
     }
 
     #[test]

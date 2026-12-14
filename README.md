@@ -50,7 +50,7 @@ Custom CSS is still available in [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lu
 - Windows 10 or 11, 64-bit. Live glass needs Windows 10 version 2004 or later; older builds keep a frosted surface.
 - **Ctrl + Alt + Shift + R** gives the Windows taskbar back at any time.
 - **Switching out of a fullscreen game.** Press the Windows key, then click an already-open app on the Lucent bar on the same display. Since [v3.1.19](https://github.com/levox00/Lucent-Obsidian/releases/tag/v3.1.19), Lucent uses Windows mouse activation to hand focus to that window.
-- Download new fork releases from this repository's Releases page. The in-app updater still uses the upstream Lucent Obsidian feed and verifies the upstream signature and SHA-256 hash before installing.
+- **Fork updates.** If you use v3.1.25 or earlier, install [the latest fork release](https://github.com/levox00/Lucent-Obsidian/releases/latest) manually once. Starting with v3.1.26, the button in **Settings → About → Updates** and the automatic checks use only `levox00/Lucent-Obsidian`. Lucent verifies the installer’s SHA-256, fork signature and signed version. The update signature is separate from Windows code signing.
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
 - Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
 - **Visible in captures** shows the dock in screenshots and streams. Liquid Glass uses a still image while this setting is active. After five minutes it turns off automatically and live glass returns.
@@ -77,6 +77,12 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
 The build goes to `C:\BuildCache\lucent-optimized` (see `.cargo/config.toml`).
+
+### Publishing a fork update
+
+The fork maintainer runs `scripts\build-release.ps1 -Sign` with the fork signing key. The script uses a locally installed Tauri CLI with `--app-version` support (tested with 2.12.2). Pass its path with `-TauriCli` if needed. The key can come from the maintainer's Windows-protected local store or the Tauri signing environment variables. Keep the private key outside the repository.
+
+After verification, upload the installer, its `.sha256` and `.sig` files, and `latest.json` together to the matching stable `vX.Y.Z` release on this fork. An unsigned local build alone cannot supply an in-app update.
 
 ## Antivirus transparency
 

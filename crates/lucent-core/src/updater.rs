@@ -1,9 +1,6 @@
-//! Updates of the native app, Tauri-free: a manifest shaped like the Tauri updater's `latest.json`, with the
-//! installer's SHA-256 beside its minisign signature, read from this repository's releases. Signed with the same key as the Tauri releases.
-//!
-//! Only on demand (Settings › About); nothing here loops. The caller restores the taskbar, runs the verified
-//! installer and exits (`installer_args`). The minisign check is the caller's (`download`'s `signed`), so this crate
-//! keeps the Tauri app's dependency set.
+//! Signed updates for the levox00 fork. Both background and manual checks
+//! use the same release channel. The app verifies the minisign signature
+//! and its signed version before the installer is written to disk.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,10 +8,11 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-/// The manifest: an asset of the latest GitHub release.
-pub const FEED: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest/download/latest.json";
-/// `plugins.updater.pubkey` of src-tauri/tauri.conf.json (minisign key id A6F52293A5FCBBB1).
-pub const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE2RjUyMjkzQTVGQ0JCQjEKUldTeHUveWxreUwxcG9sVElUNmU3dUwvL2x0UjU2bS94Z2xKNlQxOXpYL051Y1pjZUw1blZpNXcK";
+pub const REPOSITORY: &str = "levox00/Lucent-Obsidian";
+pub const RELEASES: &str = "https://github.com/levox00/Lucent-Obsidian/releases";
+pub const FEED: &str = "https://github.com/levox00/Lucent-Obsidian/releases/latest/download/latest.json";
+/// Fork release signing key. The private key stays outside the repository.
+pub const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENERUUxNzFBMUVDQkE5MzgKUldRNHFjc2VHaGZ1emZMYlVoS0p2Q01pb2xGUFZ6Zm5MbUcxSU05K21ybll1VEs2OVFXdVkzejgK";
 /// The manifest's platform entry.
 const PLATFORM: &str = "windows-x86_64";
 
@@ -31,9 +29,19 @@ pub struct Release {
     pub sha256: String,
 }
 
-/// Where the manifest is read: `LUCENT_UPDATE_FEED` (a URL or a local file, for dry runs) or `FEED`.
-pub fn feed() -> String {
-    std::env::var("LUCENT_UPDATE_FEED").ok().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| FEED.to_string())
+// Only accept the stable Windows asset belonging to this exact fork tag.
+fn installer_url(version: &str) -> Result<String, String> {
+    let mut parts = version.split('.');
+    for _ in 0..3 {
+        let n = parts.next().unwrap_or_default();
+        if n.parse::<u64>().is_err() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid release version".into());
+        }
+    }
+    if parts.next().is_some() {
+        return Err("invalid release version".into());
+    }
+    Ok(format!("{RELEASES}/download/v{version}/LucentObsidian_{version}_x64-setup.exe"))
 }
 
 /// `latest.json` -> the Windows release. Pure.
@@ -41,8 +49,9 @@ pub fn parse(manifest: &str) -> Result<Release, String> {
     let v: Value = serde_json::from_str(manifest).map_err(|e| format!("manifest: {e}"))?;
     let p = &v["platforms"][PLATFORM];
     let text = |x: &Value| x.as_str().unwrap_or_default().trim().to_string();
+    let version = text(&v["version"]);
     let r = Release {
-        version: text(&v["version"]).trim_start_matches('v').to_string(),
+        version: version.strip_prefix('v').unwrap_or(&version).to_string(),
         notes: text(&v["notes"]),
         pub_date: text(&v["pub_date"]),
         url: text(&p["url"]),
@@ -51,6 +60,9 @@ pub fn parse(manifest: &str) -> Result<Release, String> {
     };
     if r.version.is_empty() || r.url.is_empty() || r.signature.is_empty() || r.sha256.len() != 64 || !r.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("manifest: no complete {PLATFORM} entry (version, url, signature, sha256)"));
+    }
+    if r.url != installer_url(&r.version)? {
+        return Err("manifest: unexpected installer URL for this fork".into());
     }
     Ok(r)
 }
@@ -83,10 +95,6 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-fn is_url(s: &str) -> bool {
-    s.starts_with("https://") || s.starts_with("http://")
-}
-
 /// Why a check found nothing to install.
 #[derive(Debug, PartialEq)]
 pub enum CheckError {
@@ -97,17 +105,13 @@ pub enum CheckError {
 
 /// Reads the manifest. `Ok(None)`: `current` is the latest version.
 pub async fn check(current: &str) -> Result<Option<Release>, CheckError> {
-    let feed = feed();
-    let text = if is_url(&feed) {
-        let resp = client().map_err(CheckError::Failed)?.get(&feed).send().await.map_err(|e| CheckError::Failed(e.to_string()))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(CheckError::NoRelease);
-        }
-        let resp = resp.error_for_status().map_err(|e| CheckError::Failed(e.to_string()))?;
-        resp.text().await.map_err(|e| CheckError::Failed(e.to_string()))?
-    } else {
-        std::fs::read_to_string(&feed).map_err(|e| CheckError::Failed(format!("{feed}: {e}")))?
-    };
+    let resp = client().map_err(CheckError::Failed)?.get(FEED).timeout(Duration::from_secs(30))
+        .send().await.map_err(|e| CheckError::Failed(e.to_string()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(CheckError::NoRelease);
+    }
+    let resp = resp.error_for_status().map_err(|e| CheckError::Failed(e.to_string()))?;
+    let text = resp.text().await.map_err(|e| CheckError::Failed(e.to_string()))?;
     let r = parse(&text).map_err(CheckError::Failed)?;
     Ok(newer(current, &r.version).then_some(r))
 }
@@ -122,20 +126,17 @@ pub fn download_path(version: &str) -> PathBuf {
 /// its signature (`signed(bytes, base64 .sig)`, against `PUBKEY`). The file is written only once both match; a failed
 /// check leaves nothing on disk.
 pub async fn download(r: &Release, progress: impl Fn(u64, Option<u64>), signed: impl Fn(&[u8], &str) -> Result<(), String>) -> Result<PathBuf, String> {
-    let bytes = if is_url(&r.url) {
-        let mut resp = client()?.get(&r.url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
-        let total = resp.content_length();
-        let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 << 20) as usize);
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            bytes.extend_from_slice(&chunk);
-            progress(bytes.len() as u64, total);
-        }
-        bytes
-    } else {
-        let b = std::fs::read(&r.url).map_err(|e| format!("{}: {e}", r.url))?;
-        progress(b.len() as u64, Some(b.len() as u64));
-        b
-    };
+    let url = installer_url(&r.version)?;
+    if r.url != url {
+        return Err("unexpected installer URL for this fork".into());
+    }
+    let mut resp = client()?.get(url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+    let total = resp.content_length();
+    let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 << 20) as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        bytes.extend_from_slice(&chunk);
+        progress(bytes.len() as u64, total);
+    }
     verify(&bytes, r)?;
     signed(&bytes, &r.signature)?;
     let path = download_path(&r.version);
@@ -215,7 +216,13 @@ mod tests {
 
     #[test]
     fn the_manifest_needs_a_complete_windows_entry() {
-        let ok = format!(r#"{{"version":"v0.2.0","notes":"Faster","pub_date":"2026-12-06T10:00:00Z","platforms":{{"windows-x86_64":{{"url":"https://x/LucentObsidian_0.2.0_x64-setup.exe","signature":"c2ln","sha256":"{}"}}}}}}"#, SHA.to_uppercase());
+        let ok = format!(r#"{{"version":"v0.2.0","notes":"Faster","pub_date":"2026-12-06T10:00:00Z","platforms":{{"windows-x86_64":{{"url":"https://github.com/levox00/Lucent-Obsidian/releases/download/v0.2.0/LucentObsidian_0.2.0_x64-setup.exe","signature":"c2ln","sha256":"{}"}}}}}}"#, SHA.to_uppercase());
+        assert_eq!(RELEASES, format!("https://github.com/{REPOSITORY}/releases"));
+        assert_eq!(FEED, format!("{RELEASES}/latest/download/latest.json"));
+        assert!(parse(&ok.replace("levox00", "Ayoub-Yone")).is_err());
+        assert!(parse(&ok.replace("/v0.2.0/", "/v0.1.0/")).is_err());
+        assert!(parse(&ok.replace("0.2.0", "0.2.0-beta")).is_err());
+        assert!(parse(&ok.replace("https://", "http://")).is_err());
         let r = parse(&ok).unwrap();
         assert_eq!((r.version.as_str(), r.notes.as_str(), r.sha256.as_str()), ("0.2.0", "Faster", SHA));
         assert!(parse(r#"{"version":"0.2.0","platforms":{"windows-x86_64":{"url":"u","signature":"s"}}}"#).is_err());
