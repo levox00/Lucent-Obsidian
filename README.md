@@ -2,6 +2,8 @@
 
 A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine.
 
+This is the [levox00 fork](https://github.com/levox00/Lucent-Obsidian) of [Ayoub-Yone/Lucent-Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian). The sections below describe the features and downloads available in this fork.
+
 ### [Download the Lucent Obsidian fork for Windows](https://github.com/levox00/Lucent-Obsidian/releases/latest)
 
 1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
@@ -51,7 +53,8 @@ Custom CSS is still available in [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lu
 - Download new fork releases from this repository's Releases page. The in-app updater still uses the upstream Lucent Obsidian feed and verifies the upstream signature and SHA-256 hash before installing.
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
 - Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
-- 14 languages, Arabic and Persian right to left.
+- **Visible in captures** shows the dock in screenshots and streams. Liquid Glass uses a still image while this setting is active. After five minutes it turns off automatically and live glass returns.
+- 16 languages, including right-to-left layouts for Arabic and Persian.
 
 ## Verify the download
 
@@ -62,6 +65,8 @@ Get-FileHash .\LucentObsidian_*_x64-setup.exe -Algorithm SHA256
 ```
 
 ## Build from source
+
+For development, start with the [repository guide](AGENTS.md). Additional checks cover [dock interactions](crates/lucent-app/AGENTS.md), [settings and Windows integration](crates/lucent-core/AGENTS.md) and [rendering and memory](crates/lucent-render/AGENTS.md).
 
 Requirements: Windows 10 or 11 x64, Rust stable (MSVC), NSIS 3 for the installer.
 
