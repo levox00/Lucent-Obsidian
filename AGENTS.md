@@ -20,6 +20,8 @@ These instructions apply across the repository. Read the relevant crate guide be
 
 ## Delivery
 
+- On this fork, a request to push accepted app changes to `main` also asks you to install and start that build on the user's PC, unless the user opts out. Use the verified installer for the pushed commit or build from its clean source. Keep unrelated local edits and temporary test overrides out of the installation. Documentation-only pushes do not need a reinstall.
+- Keep the previous executable and profile as a local rollback backup. After testing, leave the new build running from the normal install path, with the user's settings, shortcuts and startup preference intact. Verify the running path and binary hash because two builds can share a version number. Restore the backup if the upgrade fails, and report the failure.
 - Keep development, local installation, pushes and releases within the requested scope. Do not mix fork-only settings, version bumps or these fork instructions into upstream feature PRs.
 - After rebasing, review the complete diff against the updated base. Preserve independent upstream behavior and rerun affected tests. If the requested PR update rewrites history, use an explicit lease against the previously verified remote head. Never force-push `main`.
 - For releases, match the version in `Cargo.toml` and `Cargo.lock` to the tag and commit. Use `scripts/build-release.ps1`. Verify the packaged executable and downloaded SHA-256 checksum. Keep fork releases separate from the upstream update feed.
