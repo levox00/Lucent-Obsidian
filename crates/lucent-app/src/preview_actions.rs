@@ -152,16 +152,7 @@ enum DiscordButton {
     Invoke(IUIAutomationInvokePattern),
 }
 
-fn discord_label(label: &str) -> Option<Action> {
-    Some(match label.trim().to_lowercase().as_str() {
-        "mute" | "stummschalten" => Action::Mute,
-        "unmute" | "stummschaltung aufheben" => Action::Unmute,
-        "deafen" | "taubschalten" => Action::Deafen,
-        "undeafen" | "taubschaltung aufheben" => Action::Undeafen,
-        "disconnect" | "verbindung trennen" | "anruf beenden" => Action::Disconnect,
-        _ => return None,
-    })
-}
+mod discord_labels;
 
 fn discord_buttons(uia: &IUIAutomation, raw: i64) -> windows::core::Result<Vec<(Action, DiscordButton)>> {
     let hwnd = HWND(raw as isize as *mut _);
@@ -183,15 +174,14 @@ fn discord_buttons(uia: &IUIAutomation, raw: i64) -> windows::core::Result<Vec<(
         for i in 0..elements.Length()? {
             let el = elements.GetElement(i)?;
             let Ok(name) = el.CachedName() else { continue };
-            let name = name.to_string();
-            let name_lower = name.to_lowercase();
-            if name_lower.ends_with("voice connected") || name_lower.ends_with("sprachchat verbunden") || name_lower.ends_with("sprachverbindung hergestellt") {
+            let name = discord_labels::normalize(&name.to_string());
+            if !connected && discord_labels::connected(&name) {
                 connected = true;
             }
             if !el.CachedIsEnabled().is_ok_and(|enabled| enabled.as_bool()) {
                 continue;
             }
-            match discord_label(&name) {
+            match discord_labels::action(&name) {
                 Some(Action::Disconnect) if connected && toggles.is_empty() && hangup.is_none() => hangup = Some(el),
                 Some(action @ (Action::Mute | Action::Unmute | Action::Deafen | Action::Undeafen)) => {
                     // Participant menus and the duplicate call buttons do not expose this personal toggle pattern.
