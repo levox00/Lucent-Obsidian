@@ -52,9 +52,9 @@ pub struct Hover {
     pub y: f32,
     /// Droplet sigma.
     pub radius: f32,
-    /// The music: bulges all along the capsule, 0..~1.6 (0 = none).
+    /// Maximum height of the music wave in logical pixels (0 = none).
     pub wave: f32,
-    /// Wave entrance progress, applied after the nonlinear height limit.
+    /// Wave entrance progress, applied after the host bounds the height.
     pub wave_rise: f32,
     /// Where those bulges are, radians (advances with the music).
     pub phase: f32,

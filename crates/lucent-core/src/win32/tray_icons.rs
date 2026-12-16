@@ -85,6 +85,8 @@ const QUIT_GRACE: Duration = Duration::from_secs(3);
 pub struct TrayIcon {
     /// NotifyIconSettings sub-key (stable across restarts), or `is:<exe>` from IconStreams (Windows 10).
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_id: Option<String>,
     pub name: String,
     pub exe: String,
     /// PNG data URL; None = the dock draws its fallback glyph.
@@ -509,6 +511,12 @@ fn live_entries(live: &HashSet<String>) -> Vec<Entry> {
     merge_entries(read_entries(), &running, live)
 }
 
+#[cfg(test)]
+/// The live tray apps still running that the registry list left out.
+fn unlisted(listed: &HashSet<String>, live: Vec<String>, running: &HashSet<String>) -> Vec<String> {
+    live.into_iter().filter(|exe| !listed.contains(exe) && running.contains(exe) && !is_shell_owned(exe)).collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Listing
 // ---------------------------------------------------------------------------------------------
@@ -522,21 +530,63 @@ fn window_icon_of(pids: &HashSet<u32>) -> Option<String> {
 }
 
 pub fn list() -> Vec<TrayIcon> {
-    let live = tray_host::visible_apps();
+    let live = tray_host::shown_exes().into_iter().collect();
     let mut entries = live_entries(&live);
     // Live UIA names when Windows already exposes the tray (never revealed for this).
     let (names, complete) = on_uia_thread(exposed_tray_names).ok().flatten().unwrap_or_default();
     reconcile(&mut entries, &live, &names, complete);
     let procs = running();
+    let running_exes: HashSet<String> = procs.iter().map(|(_, p)| p.clone()).collect();
     let pids = |exe_lower: &str| procs.iter().filter(|(_, p)| p == exe_lower).map(|(pid, _)| *pid).collect::<HashSet<u32>>();
     let own = own_exe();
     let seen = SEEN_NAMES.lock().clone();
     let now = Instant::now();
+    let mut covered_exes: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
+    // First emit live icons tracked directly by `tray_host` so multi-icon apps and live `szTip` tooltips stay intact.
+    for live in tray_host::live_icons() {
+        let lower = live.exe.to_ascii_lowercase();
+        if !running_exes.contains(&lower) || is_shell_owned(&lower) {
+            continue;
+        }
+        covered_exes.insert(lower.clone());
+        // Skip icons explicitly marked `NIS_HIDDEN` by their owner app.
+        if live.hidden {
+            continue;
+        }
+        let reg = entries.iter().find(|e| e.exe.to_ascii_lowercase() == lower);
+        let tip = live.tip.as_deref().filter(|s| !s.is_empty());
+        let name = tip
+            .and_then(|t| candidates_for(&live.exe, t).into_iter().next())
+            .or_else(|| seen.iter().find(|(exe, _)| *exe == lower).map(|(_, n)| n.clone()))
+            .unwrap_or_else(|| candidates_for(&live.exe, reg.map_or("", |r| r.tooltip.as_str())).into_iter().next().unwrap_or_default());
+        let icon_png = live.png.or_else(|| {
+            icon_order(has_own_icon(&lower)).iter().find_map(|source| match source {
+                IconSource::Exe => apps_enum::icon_data_url(&live.exe),
+                IconSource::Window => window_icon_of(&pids(&lower)),
+                IconSource::Snapshot => reg.and_then(|r| r.snapshot.as_ref()).map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
+            })
+        });
+        if !live.clickable && lower != own {
+            tray_host::ask_again(&pids(&lower));
+        }
+        out.push(TrayIcon {
+            id: live.id,
+            registry_id: reg.map(|entry| entry.id.clone()),
+            name: apps_enum::tidy_name(&clean_name(&name)).to_string(),
+            is_self: lower == own,
+            exe: live.exe,
+            icon_png,
+            is_hidden_overflow: !reg.is_some_and(|r| r.promoted),
+            has_menu: live.clickable,
+        });
+    }
+
+    // Fall back to registry entries (`NotifyIconSettings` / `IconStreams`) for apps started before `tray_host` began listening.
     for e in entries {
         let lower = e.exe.to_ascii_lowercase();
-        if !live.contains(&lower) && ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+        if covered_exes.contains(&lower) || ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
             continue;
         }
         let name = seen
@@ -555,7 +605,7 @@ pub fn list() -> Vec<TrayIcon> {
         if !has_menu && lower != own {
             tray_host::ask_again(&pids(&lower));
         }
-        out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
+        out.push(TrayIcon { registry_id: None, id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
     }
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).
     out.sort_by(|a, b| a.is_hidden_overflow.cmp(&b.is_hidden_overflow).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -626,10 +676,16 @@ fn tray_items(uia: &IUIAutomation, hwnd: HWND) -> Vec<Item> {
     items
 }
 
-/// The hidden-icons flyout, when the user has it open.
+/// The hidden-icons flyout, when the user has it open (Windows 11 XAML island or Windows 10 overflow window).
 fn overflow_window() -> Option<HWND> {
-    let hwnd = unsafe { FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) }.ok()?;
-    unsafe { IsWindowVisible(hwnd) }.as_bool().then_some(hwnd)
+    for class in [w!("TopLevelWindowForOverflowXamlIsland"), w!("NotifyIconOverflowWindow")] {
+        if let Ok(hwnd) = unsafe { FindWindowW(class, None) } {
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return Some(hwnd);
+            }
+        }
+    }
+    None
 }
 
 /// Tray items Windows currently exposes, plus whether the overflow was among them.
@@ -775,6 +831,11 @@ pub enum TrayHost {
     /// Electron `Tray` (O+Connect and other Electron apps): `WM_APP + 1`, wParam = icon id, lParam = mouse message; the
     /// click fires on the button down.
     Electron,
+    /// lxn / tailscale `walk` (Tailscale): `WM_USER + 3`, the first message walk allocates for its sink class;
+    /// NOTIFYICON_VERSION_4, a left click is NIN_SELECT with the cursor in wParam.
+    Walk,
+    /// H.NotifyIcon (WinUI / WPF apps such as WhatsApp): `WM_USER`, version 4 (lParam = mouse message, wParam = x, y).
+    HNotify,
 }
 
 /// The host a hidden, untitled top-level window stands for, from its class name.
@@ -784,10 +845,15 @@ pub fn tray_host(class: &str) -> Option<TrayHost> {
         Some(TrayHost::WinForms)
     } else if class.starts_with("WPFTaskbarIcon_") {
         Some(TrayHost::Wpf)
-    } else if class == "QTrayIconMessageWindowClass" {
+    // Qt 6 puts its version in the name: `Qt6112TrayIconMessageWindowClass` (Nextcloud), `Qt6121…` (Telegram).
+    } else if class == "QTrayIconMessageWindowClass" || (class.starts_with("Qt") && class.ends_with("TrayIconMessageWindowClass")) {
         Some(TrayHost::Qt)
     } else if class == "Electron_NotifyIconHostWindow" {
         Some(TrayHost::Electron)
+    } else if class == "WalkNotifyIconSink" {
+        Some(TrayHost::Walk)
+    } else if class.starts_with("H.NotifyIcon_") {
+        Some(TrayHost::HNotify)
     } else {
         None
     }
@@ -797,14 +863,17 @@ pub fn tray_host(class: &str) -> Option<TrayHost> {
 pub fn tray_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, isize)> {
     const NIN_SELECT: u32 = WM_USER;
     let (down, up) = (WM_LBUTTONDOWN as isize, WM_LBUTTONUP as isize);
+    let xy = ((y as u16 as usize) << 16) | x as u16 as usize;
     match host {
         TrayHost::WinForms => vec![(WM_USER + 1024, 0, down), (WM_USER + 1024, 0, up)],
         TrayHost::Wpf => vec![(WM_USER, 0, down), (WM_USER, 0, up)],
         // Version 4 reports a left click as NIN_SELECT only (Qt ignores the raw button messages there).
-        TrayHost::Qt => vec![(WM_APP + 101, ((y as u16 as usize) << 16) | x as u16 as usize, NIN_SELECT as isize)],
+        TrayHost::Qt => vec![(WM_APP + 101, xy, NIN_SELECT as isize)],
         // shortcut: 3 = the first Tray an Electron app creates (ids start at 2 + 1); an app that rebuilt its icon has a
         // later id, the click is then ignored and open_target falls through to relaunching the exe.
         TrayHost::Electron => vec![(WM_APP + 1, 3, down)],
+        TrayHost::Walk => vec![(WM_USER + 3, xy, NIN_SELECT as isize)],
+        TrayHost::HNotify => vec![(WM_USER, xy, down), (WM_USER, xy, up)],
     }
 }
 
@@ -813,7 +882,7 @@ pub fn tray_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, i
 fn host_rank(host: TrayHost) -> u8 {
     match host {
         TrayHost::WinForms => 0,
-        TrayHost::Wpf | TrayHost::Qt | TrayHost::Electron => 1,
+        TrayHost::Wpf | TrayHost::Qt | TrayHost::Electron | TrayHost::Walk | TrayHost::HNotify => 1,
     }
 }
 
@@ -912,6 +981,12 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
     if clicked {
         return Ok(Outcome::Invoked);
     }
+    // Many apps open their window on a double click only (Windows Security, CompactGUI, NVIDIA app, Focusrite: #92).
+    // The single click was the first half: the second makes it a double click, before any relaunch (which shows
+    // « already running » in single-instance apps).
+    if tray_host::clickable(&lower) && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Double)) {
+        return Ok(Outcome::Invoked);
+    }
     // Packaged apps (WindowsApps) cannot be started from their image path.
     let packaged = lower.contains("\\windowsapps\\");
     if !packaged && Path::new(&t.exe).is_file() && apps_enum::shell_open(&t.exe, None).is_ok() {
@@ -986,7 +1061,16 @@ fn quit_target(t: &Target) -> Result<Outcome, String> {
 }
 
 fn target_by_id(id: &str) -> Result<Target, String> {
-    let e = live_entries(&tray_host::visible_apps()).into_iter()
+    // Check live `tray_host` entries first because apps with multiple tray icons use per-icon live IDs.
+    if let Some(live) = tray_host::live_icons().into_iter().find(|l| l.id == id) {
+        let lower = live.exe.to_ascii_lowercase();
+        return Ok(Target {
+            pids: pids_of(&lower).into_iter().collect(),
+            candidates: candidates_for(&live.exe, live.tip.as_deref().unwrap_or("")),
+            exe: live.exe,
+        });
+    }
+    let e = live_entries(&tray_host::shown_exes().into_iter().collect()).into_iter()
         .find(|e| e.id == id || id.strip_prefix("is:").is_some_and(|path| path.eq_ignore_ascii_case(&e.exe)))
         .ok_or_else(|| "this tray app is no longer running".to_string())?;
     let lower = e.exe.to_ascii_lowercase();
@@ -1001,16 +1085,22 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
         return Err("lucent's own entry is handled by the dock".into());
     }
     let exe = target.exe.to_ascii_lowercase();
+    let clickable = tray_host::clickable_id(id) || tray_host::clickable(&exe);
     match action {
         Action::Open | Action::Settings => open_target(&target),
-        Action::Click if !tray_host::clickable(&exe) => open_target(&target),
+        Action::Click if !clickable => open_target(&target),
         Action::Click | Action::DoubleClick | Action::Menu => {
             let click = match action {
                 Action::Click => Click::Left,
                 Action::DoubleClick => Click::Double,
                 _ => Click::Right,
             };
-            if tray_host::click(&exe, click) { Ok(Outcome::Invoked) } else { Err("this app does not answer clicks on its icon".into()) }
+            // Route to the exact `(hwnd, uid)` / GUID first when known, then fall back to exe lookup.
+            if tray_host::click_by_id(id, click) || tray_host::click(&exe, click) {
+                Ok(Outcome::Invoked)
+            } else {
+                Err("this app does not answer clicks on its icon".into())
+            }
         }
         Action::Quit => {
             let out = quit_target(&target);
@@ -1023,6 +1113,15 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_icons_fill_in_what_the_registry_misses() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let listed = set(&[r"c:\a\steam.exe"]);
+        let running = set(&[r"c:\a\steam.exe", r"c:\d\app-2\discord.exe", r"c:\windows\explorer.exe"]);
+        let live = vec![r"c:\a\steam.exe".into(), r"c:\d\app-2\discord.exe".into(), r"c:\windows\explorer.exe".into(), r"c:\gone\quit.exe".into()];
+        assert_eq!(unlisted(&listed, live, &running), vec![r"c:\d\app-2\discord.exe".to_string()]);
+    }
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -1043,6 +1142,9 @@ mod tests {
         assert_eq!(tray_host("WindowsForms10.Window.8.app.0.141b42a_r6_ad1"), None, "a form, not the NotifyIcon window");
         assert_eq!(tray_host("WPFTaskbarIcon_6f2d0c1e-0000-0000-0000-000000000000"), Some(TrayHost::Wpf));
         assert_eq!(tray_host("QTrayIconMessageWindowClass"), Some(TrayHost::Qt));
+        assert_eq!(tray_host("Qt6112TrayIconMessageWindowClass"), Some(TrayHost::Qt), "Qt 6 names carry the version");
+        assert_eq!(tray_host("WalkNotifyIconSink"), Some(TrayHost::Walk));
+        assert_eq!(tray_host("H.NotifyIcon_63257895-59e9-4611-b803-a41ce832b4c0"), Some(TrayHost::HNotify));
         assert_eq!(tray_host("Electron_NotifyIconHostWindow"), Some(TrayHost::Electron));
         assert!(host_rank(TrayHost::Electron) > host_rank(TrayHost::WinForms));
         assert_eq!(tray_host("Chrome_WidgetWin_1"), None);
@@ -1052,6 +1154,8 @@ mod tests {
         // Version 4: NIN_SELECT with icon id 0 in the high word, the cursor in wParam (negative x on a left screen).
         assert_eq!(tray_click_messages(TrayHost::Qt, -5, 20), vec![(0x8065, (20 << 16) | 0xFFFB, 0x400)]);
         assert_eq!(tray_click_messages(TrayHost::Electron, 10, 20), vec![(0x8001, 3, 0x201)]);
+        assert_eq!(tray_click_messages(TrayHost::Walk, 10, 20), vec![(0x403, (20 << 16) | 10, 0x400)]);
+        assert_eq!(tray_click_messages(TrayHost::HNotify, 10, 20), vec![(0x400, (20 << 16) | 10, 0x201), (0x400, (20 << 16) | 10, 0x202)]);
     }
 
     #[test]
@@ -1210,8 +1314,9 @@ mod tests {
             eprintln!("tray: {} | overflow={} | self={} | icon={} | {}", t.name, t.is_hidden_overflow, t.is_self, t.icon_png.is_some(), t.exe);
         }
         // Listing must never reveal the tray or open an overflow. (The user may open the native
-        // flyout or move the mouse meanwhile: only transitions listing could cause are checked.)
-        assert_eq!(before.0, after.0, "Shell_TrayWnd visibility changed while listing");
+        // flyout or move the mouse, and a running dock may hide the taskbar again meanwhile: only
+        // transitions listing could cause are checked.)
+        assert!(before.0 || !after.0, "listing showed Shell_TrayWnd");
         assert!(before.1 || !after.1, "listing opened the hidden-icons flyout");
         assert!(before.2 || !after.2, "listing opened the legacy overflow window");
         let procs: HashSet<String> = processes().into_iter().map(|(_, p)| p).collect();
@@ -1274,5 +1379,13 @@ mod tests {
         assert!(!after.1 && !after.2, "an overflow window is showing");
         assert_eq!(before.3, after.3, "the cursor moved");
         drop(child);
+    }
+
+    #[test]
+    fn candidates_prioritize_short_live_tooltips() {
+        let short = candidates_for(r"C:\Program Files\App\tool.exe", "Status: Synced");
+        assert_eq!(short.first().map(String::as_str), Some("Status: Synced"));
+        let long = candidates_for(r"C:\Program Files\App\tool.exe", "This tooltip exceeds thirty-two characters in length");
+        assert_ne!(long.first().map(String::as_str), Some("This tooltip exceeds thirty-two characters in length"));
     }
 }

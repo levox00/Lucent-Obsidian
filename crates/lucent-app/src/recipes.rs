@@ -119,7 +119,11 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
                 let known = crate::widgets::system::QUICK_TOGGLES;
                 items.len() <= known.len() && items.iter().all(|item| item.as_str().is_some_and(|id| known.contains(&id)))
             }),
-            "glassBulge"
+            "barText" => text.is_empty() && value.is_string() || crate::ui::theme::hex(text).is_some(),
+            "windowGap" => range(0.0, lucent_core::storage::settings::MAX_DOCK_OFFSET),
+            "trayIconSize" => matches!(text, "small" | "medium" | "large") || text.parse::<u32>().is_ok_and(|px| (14..=36).contains(&px)),
+            "adaptiveKeepStretched" | "adaptiveSplitStretch" | "hideIdleMedia" | "ambianceCover"
+            | "glassBulge"
             | "iconMagnify"
             | "clearMode"
             | "musicAmbiance"
@@ -211,10 +215,15 @@ impl Recipe {
             return Err(Error::Size);
         }
         let data: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).map_err(|_| Error::Json)?;
-        if !matches!(data["format"].as_str(), Some(FORMAT | "wingloss-recipe" | "winglass-recipe")) {
+        let portable = data.get("schema_version").is_some();
+        if portable {
+            if data["schema_version"].as_u64() != Some(lucent_core::storage::portable::SCHEMA_VERSION.into()) {
+                return Err(Error::Version);
+            }
+        } else if !matches!(data["format"].as_str(), Some(FORMAT | "wingloss-recipe" | "winglass-recipe")) {
             return Err(Error::Format);
         }
-        if data["version"].as_u64() != Some(VERSION) {
+        if !portable && data["version"].as_u64() != Some(VERSION) {
             return Err(Error::Version);
         }
         let settings = data["settings"].as_object().map(appearance).unwrap_or_default();
@@ -288,7 +297,19 @@ impl Recipe {
     }
 
     fn write(&self, path: &Path) -> Result<(), Error> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|_| Error::Json)?;
+        // Export only the portable appearance subset. Instance ids are new and reveal no local profile data.
+        let mut file = json!({
+            "schema_version": lucent_core::storage::portable::SCHEMA_VERSION,
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "preset": true, "name": self.name, "description": self.description,
+            "settings": self.settings,
+        });
+        if self.has_layout() {
+            file["layout"] = serde_json::from_str(&crate::widgets::layout_json(&self.items())).map_err(|_| Error::Json)?;
+            if self.layout.is_empty() { file["clearLayout"] = json!(true); }
+        }
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|_| Error::Json)?;
         if bytes.len() > MAX_BYTES {
             return Err(Error::Size);
         }
@@ -379,6 +400,8 @@ mod tests {
         // A new Settings field needs a portable validator or an explicit local-only decision.
         // Profiles carry machine configuration and app data separately.
         let local = [
+            "legacyMode", "legacyBackup", "widgetOptions", "dynamicNotch", "desktopDoubleClickIcons", "appAttentionFlash",
+            "floatingDockAnchor", "dockSnap", "perMonitorMedia", "winKeyOpensSearch", "autoBalanceSearch",
             "monitor", "monitorPinned", "taskbarMode", "dockAllMonitors", "glassAllMonitors", "desktopFolderGrid",
             "desktopFolderSpacing", "desktopFolderSize", "lockBarSize", "gpuPreference",
             "macosWindowAnimation", "windowAnimationStyle", "hasCompletedSetup",
@@ -429,11 +452,13 @@ mod tests {
         let imported = Recipe::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let file: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(file["format"], FORMAT);
-        assert_eq!(file["version"], VERSION);
+        let bundle: lucent_core::storage::portable::PortableBundle = serde_json::from_slice(&bytes).unwrap();
+        lucent_core::storage::portable::validate_bundle(&bundle).unwrap();
+        assert_eq!(bundle.preset, Some(true));
+        assert!(bundle.pinned_apps.is_none() && bundle.screen_settings.is_none());
         assert!(file["settings"].get("startButtonImagePath").is_none());
         assert!(file["settings"].get("customCss").is_none());
-        assert!(file["layout"][0].get("instanceId").is_none());
+        assert_ne!(file["layout"][0]["instanceId"].as_str().unwrap(), items[0].instance);
         let mut current = Settings::default();
         imported.apply(&mut current).unwrap();
         assert_eq!(current.size, "66/14");

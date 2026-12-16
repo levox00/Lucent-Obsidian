@@ -1,5 +1,5 @@
-//! AI usage-limit trackers: Claude, ChatGPT, Gemini, Grok, DeepSeek, GLM (AiUsageWidgets.tsx). Tiles show slim bars
-//! with reset times and amber / red warnings near the limit;
+//! AI usage-limit trackers: Claude, ChatGPT, Gemini, Antigravity, Grok, DeepSeek, GLM (AiUsageWidgets.tsx). Tiles show slim bars
+//! (green, amber / red near the limit) with reset times and an alert ring past the Settings › Automations thresholds;
 //! a click opens the telemetry flyout: every tier, this window's burn chart with its projection to 100 %, the plan
 //! and a Refresh that re-reads the provider at once.
 //
@@ -7,10 +7,23 @@
 // chart starts as a straight line from the window's start; persist the samples in `kv` if that matters.
 
 use std::borrow::Cow;
+use lucent_core::i18n::{self, Lang};
+
+pub(crate) fn limit_label<'a>(lang: Lang, key: &str, fallback: &'a str, window_seconds: Option<f64>) -> Cow<'a, str> {
+    if matches!(key, "primary_window" | "secondary_window") {
+        return match window_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+            Some(18_000.0) => Cow::Borrowed(i18n::ui(lang, "tier.primary_window")),
+            Some(604_800.0) => Cow::Borrowed(i18n::ui(lang, "tier.seven_day")),
+            Some(s) if s >= 86_400.0 => Cow::Owned(format::reset_in(lang, s)),
+            Some(s) => Cow::Owned(format::duration(lang, s)),
+            None => Cow::Borrowed(i18n::ui(lang, "ai.usageLimit")),
+        };
+    }
+    Cow::Borrowed(i18n::ui_dyn(lang, &format!("tier.{key}")).unwrap_or(fallback))
+}
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use lucent_core::automations::burn;
-use lucent_core::i18n::{self, Lang};
 use lucent_render::{Quad, Rgba};
 use serde_json::Value;
 
@@ -24,17 +37,9 @@ use crate::ui::theme::{rgba, with_alpha};
 const GREEN: Rgba = rgba(0x22, 0xC5, 0x5E, 1.0);
 const CORAL: Rgba = rgba(0xEF, 0x44, 0x44, 1.0);
 
-/// An AI provider's id and display name.
+/// An AI provider's id and display name (`accounts::AI_PROVIDERS`).
 pub fn provider(id: &str) -> Option<(&'static str, &'static str)> {
-    Some(match id {
-        "claude" => ("claude", "Claude"),
-        "chatgpt" => ("chatgpt", "ChatGPT"),
-        "gemini" => ("gemini", "Gemini"),
-        "grok" => ("grok", "Grok"),
-        "deepseek" => ("deepseek", "DeepSeek"),
-        "glm" => ("glm", "GLM"),
-        _ => return None,
-    })
+    lucent_core::providers::accounts::ai(id).map(|p| (p.id, p.name))
 }
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
@@ -47,6 +52,8 @@ struct Tier<'a> {
     key: &'a str,
     label: &'a str,
     percent: f64,
+    /// The provider sent no figure for it: « -- », never « 0 % ».
+    missing: bool,
     /// Unix ms of the next reset.
     resets: Option<i64>,
     window_secs: Option<f64>,
@@ -59,6 +66,7 @@ fn tiers(d: &Value) -> Vec<Tier<'_>> {
             key: text(t, "key"),
             label: text(t, "label"),
             percent: num(t, "percent").unwrap_or(0.0),
+            missing: t["usageMissing"] == true || num(t, "percent").is_none(),
             resets: DateTime::parse_from_rfc3339(text(t, "resetsAt")).ok().map(|d| d.timestamp_millis()),
             window_secs: num(t, "windowSeconds").filter(|w| *w > 0.0),
         })
@@ -79,7 +87,7 @@ fn usage_color(p: f64, base: Rgba) -> Rgba {
 /// Usage runs ahead of the elapsed share of the window by 15 points or more (from 40 %).
 fn ahead_of_pace(t: &Tier, now: i64) -> bool {
     let (Some(w), Some(reset)) = (t.window_secs, t.resets) else { return false };
-    if t.percent < 40.0 {
+    if t.missing || t.percent < 40.0 {
         return false;
     }
     let elapsed = 1.0 - (reset - now) as f64 / 1000.0 / w;
@@ -88,32 +96,20 @@ fn ahead_of_pace(t: &Tier, now: i64) -> bool {
 
 /// Straight-line burn since the window opened (usage is 0 % at every reset): `lucent_core::automations::burn`.
 fn projection(t: &Tier, now: i64) -> Option<burn::Projection> {
+    if t.missing {
+        return None;
+    }
     burn::projection(t.percent, t.resets, t.window_secs, now)
 }
 
 /// The tier the chart follows: the longest window, the first of equals (Weekly before Opus, like the stable JS sort).
 fn chart_tier<'t, 'a>(tiers: &'t [Tier<'a>]) -> Option<&'t Tier<'a>> {
-    tiers.iter().filter(|t| t.window_secs.is_some() && t.resets.is_some()).min_by(|a, b| b.window_secs.partial_cmp(&a.window_secs).unwrap_or(std::cmp::Ordering::Equal))
+    tiers.iter().filter(|t| !t.missing && t.window_secs.is_some() && t.resets.is_some()).min_by(|a, b| b.window_secs.partial_cmp(&a.window_secs).unwrap_or(std::cmp::Ordering::Equal))
 }
 
-/// Codex supplies windows in slots whose durations vary by plan. Keep slot keys stable for usage alerts.
-pub(crate) fn limit_label<'a>(lang: Lang, key: &str, fallback: &'a str, window_seconds: Option<f64>) -> Cow<'a, str> {
-    if matches!(key, "primary_window" | "secondary_window") {
-        return match window_seconds.filter(|s| s.is_finite() && *s > 0.0) {
-            Some(18_000.0) => Cow::Borrowed(i18n::ui(lang, "tier.primary_window")),
-            Some(604_800.0) => Cow::Borrowed(i18n::ui(lang, "tier.seven_day")),
-            Some(s) if s >= 86_400.0 => Cow::Owned(format::reset_in(lang, s)),
-            Some(s) => Cow::Owned(format::duration(lang, s)),
-            None => Cow::Borrowed(i18n::ui(lang, "ai.usageLimit")),
-        };
-    }
-    Cow::Borrowed(i18n::ui_dyn(lang, &format!("tier.{key}")).unwrap_or(fallback))
-}
-
-impl<'a> Tier<'a> {
-    fn display_label(&self, lang: Lang) -> Cow<'a, str> {
-        limit_label(lang, self.key, self.label, self.window_secs)
-    }
+/// Known tiers are localized by key; others keep the backend's English label.
+fn tier_label<'a>(cx: &Cx, t: &Tier<'a>) -> Cow<'a, str> {
+    limit_label(cx.lang, t.key, t.label, t.window_secs)
 }
 
 /// "Mon 16:05".
@@ -148,6 +144,10 @@ impl AiUsage {
     }
 }
 
+fn percentage(cx: &Cx, t: &Tier) -> String {
+    if t.missing { "--".into() } else { format::percent(cx.lang, t.percent) }
+}
+
 /// `TierRow`: label, bar, pace warning, reset (or balance), percent.
 #[allow(clippy::too_many_arguments)]
 fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i64, long: bool, balance: Option<&str>, base: Rgba) {
@@ -155,8 +155,8 @@ fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i6
     let small = cx.size.small;
     let (muted, faint, text_c) = (cx.theme.muted, cx.theme.faint, cx.theme.text);
     let row = [ui.at(r, x, w), cy - crate::widgets::ls(7.0), w, 14.0];
-    ui.label(&t.display_label(cx.lang), small, 400, ui.at(row, 0.0, 44.0), 44.0, cy, Align::Start, muted);
-    let pct = format::percent(cx.lang, t.percent);
+    ui.label(&tier_label(cx, t), small, 400, ui.at(row, 0.0, 44.0), 44.0, cy, Align::Start, muted);
+    let pct = percentage(cx, t);
     ui.label_ltr(&pct, small, 700, ui.at(row, w - 34.0, 34.0), 34.0, cy, if cx.rtl { Align::Start } else { Align::End }, text_c);
     let mut end = w - 34.0 - 6.0;
     let pace = ahead_of_pace(t, now);
@@ -266,7 +266,8 @@ impl DockWidget for AiUsage {
         };
         let now = cx.now.timestamp_millis();
         let all = tiers(d);
-        if !v.sample() {
+        // Not while a read runs, nor after one that failed: the figures shown then are the previous ones.
+        if v.status == "ok" {
             if let Some(t) = chart_tier(&all) {
                 self.record(t, now);
             }
@@ -283,12 +284,12 @@ impl DockWidget for AiUsage {
         let w = r[2] - x - 10.0;
         let (text_c, muted, small) = (cx.theme.text, cx.theme.muted, cx.size.small);
         if one {
-            let top = all.iter().max_by(|a, b| a.percent.partial_cmp(&b.percent).unwrap_or(std::cmp::Ordering::Equal));
+            let top = all.iter().filter(|t| !t.missing).max_by(|a, b| a.percent.total_cmp(&b.percent));
             let big = top.map_or_else(|| "–".to_string(), |t| format::percent(cx.lang, t.percent));
             let healthy = if self.id == "chatgpt" { cx.theme.accent } else { text_c };
             let c = top.map_or(text_c, |t| usage_color(t.percent, healthy));
             ui.label_ltr(&big, cx.size.font + 5.0, 700, ui.at(r, x, w), w, cy - crate::widgets::ls(6.0), if cx.rtl { Align::End } else { Align::Start }, c);
-            let sub = top.map_or(Cow::Borrowed(self.name), |t| t.display_label(cx.lang));
+            let sub = top.map_or(Cow::Borrowed(self.name), |t| tier_label(cx, t));
             ui.label(&sub, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(9.0), Align::Start, muted);
             return;
         }
@@ -361,10 +362,6 @@ impl DockWidget for AiUsage {
 
         heading(ui, r, y, cx.t("ai.section.usage"));
         y += 12.0 + 8.0;
-        if all.is_empty() {
-            ui.label(cx.t("ai.noUsageWindows"), 12.0, 400, r[0], r[2], y + 8.0, Align::Start, muted);
-            y += 24.0;
-        }
         let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
         for t in &all {
             let p = projection(t, now);
@@ -378,10 +375,10 @@ impl DockWidget for AiUsage {
                 String::new()
             };
             let rcy = y + 8.0;
-            let label = t.display_label(cx.lang);
+            let label = tier_label(cx, t);
             let lw = ui.measure(&label, 12.5, 600) + 2.0;
             ui.label(&label, 12.5, 600, ui.at(r, 0.0, lw), lw, rcy, Align::Start, text_c);
-            let pct = format::percent(cx.lang, t.percent);
+            let pct = percentage(cx, t);
             ui.label_ltr(&pct, 12.5, 700, ui.at(r, r[2] - 38.0, 38.0), 38.0, rcy, if cx.rtl { Align::Start } else { Align::End }, text_c);
             let room = r[2] - lw - 38.0 - 16.0;
             let c = if p.as_ref().is_some_and(|p| p.out_at.is_some()) { AMBER } else { muted };
@@ -394,7 +391,7 @@ impl DockWidget for AiUsage {
         if let Some(t) = chart_tier(&all) {
             if projection(t, now).is_some() {
                 let panel_y = y;
-                let week = t.window_secs == Some(604_800.0);
+                let week = t.window_secs.unwrap_or(0.0) >= 6.0 * 86_400.0;
                 let inner = [r[0] + 10.0, y + 10.0, r[2] - 20.0, 0.0];
                 // The panel goes under what follows: draw it first at its known height.
                 ui.panel([r[0], panel_y, r[2], 10.0 + 12.0 + 8.0 + 104.0 + 20.0 + 10.0]);
@@ -405,7 +402,8 @@ impl DockWidget for AiUsage {
         }
 
         heading(ui, r, y, cx.t("ai.section.subscription"));
-        let label = cx.t("ai.refresh");
+        let busy = v.status == "refreshing";
+        let label = cx.t(if busy { "common.loading" } else { "ai.refresh" });
         let bw = ui.measure(label, 12.0, 600) + 12.0 + 22.0;
         let br = [ui.at(r, r[2] - bw, bw), y + 8.0, bw, 28.0];
         let lw = r[2] - bw - 10.0;
@@ -416,7 +414,7 @@ impl DockWidget for AiUsage {
         ui.quad(Quad::new(br[0], br[1], bw, 28.0, fill).radius(14.0));
         ui.glyph(glyph::REFRESH, 11.0, ui.at(br, 11.0, 12.0) + 6.0, br[1] + 14.0, text_c);
         ui.label(label, 12.0, 600, ui.at(br, 28.0, bw - 34.0), bw - 34.0, br[1] + 14.0, Align::Start, text_c);
-        if ui.clicked(br) {
+        if !busy && ui.clicked(br) {
             ui.act(Act::Refresh(self.id.to_string()));
         }
         y + 46.0 - r[1]
@@ -425,14 +423,6 @@ impl DockWidget for AiUsage {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    const H: i64 = 3_600_000;
-
-    fn tier(percent: f64, resets: i64, window_h: f64) -> Tier<'static> {
-        Tier { key: "five_hour", label: "Session", percent, resets: Some(resets), window_secs: Some(window_h * 3600.0) }
-    }
-
     #[test]
     fn labels_use_the_reported_duration_on_both_codex_slots() {
         assert_eq!(limit_label(Lang::De, "primary_window", "5h", Some(604_800.0)), "Woche");
@@ -440,6 +430,14 @@ mod tests {
         assert_eq!(limit_label(Lang::En, "primary_window", "5h", Some(3600.0)), "1h 0m");
         assert_eq!(limit_label(Lang::De, "primary_window", "5h", None), "Nutzungslimit");
         assert_eq!(limit_label(Lang::En, "five_hour", "Session", Some(18_000.0)), "Session");
+    }
+
+    use super::*;
+
+    const H: i64 = 3_600_000;
+
+    fn tier(percent: f64, resets: i64, window_h: f64) -> Tier<'static> {
+        Tier { key: "five_hour", label: "Session", percent, missing: false, resets: Some(resets), window_secs: Some(window_h * 3600.0) }
     }
 
     #[test]
@@ -460,8 +458,14 @@ mod tests {
     }
 
     #[test]
+    fn a_tier_without_a_figure_is_not_zero() {
+        let v = serde_json::json!({"tiers":[{"key":"x","percent":0,"usageMissing":true},{"key":"y"},{"key":"z","percent":0}]});
+        assert_eq!(tiers(&v).iter().map(|t| t.missing).collect::<Vec<_>>(), [true, true, false]);
+    }
+
+    #[test]
     fn the_chart_follows_the_longest_window() {
-        let ts = [tier(10.0, 5 * H, 5.0), tier(20.0, 100 * H, 168.0), Tier { key: "credits", label: "Credits", percent: 5.0, resets: None, window_secs: None }];
+        let ts = [tier(10.0, 5 * H, 5.0), tier(20.0, 100 * H, 168.0), Tier { key: "credits", label: "Credits", percent: 5.0, missing: false, resets: None, window_secs: None }];
         assert_eq!(chart_tier(&ts).map(|t| t.percent), Some(20.0));
         let weekly_then_opus = [tier(10.0, 5 * H, 5.0), tier(86.0, 100 * H, 168.0), tier(35.0, 90 * H, 168.0)];
         assert_eq!(chart_tier(&weekly_then_opus).map(|t| t.percent), Some(86.0), "equal windows keep the first");

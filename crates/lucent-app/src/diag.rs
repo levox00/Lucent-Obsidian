@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use lucent_core::diagnostics;
 use lucent_core::graphics;
 use lucent_core::host::HostRef;
-use lucent_core::i18n::{Lang, Text, tr, ui};
+use lucent_core::i18n::{Lang, Text, bi, tr, ui};
 use lucent_core::storage::settings::Settings;
 use lucent_core::win32::os;
 use parking_lot::Mutex;
@@ -92,6 +92,13 @@ pub fn summary(s: &Settings, lang: Lang) -> Vec<(String, String)> {
         (tr(lang, Text::DiagMemory).to_string(), format!("{ram} · {private} MiB commit")),
         (format!("{} · RAM", tr(lang, Text::Pictures)), images),
         ("DXGI · RAM".to_owned(), capture),
+        (tr(lang, Text::DiagRender).to_string(), format!("{} · {}", s.theme, if s.capture_visible { bi(lang, "instantané", "snapshot") } else { bi(lang, "en direct", "live") })),
+        (
+            tr(lang, Text::DiagMemory).to_string(),
+            bi(lang, "{ws} Mo utilisés · {private} Mo privés", "{ws} MB working set · {private} MB private")
+                .replace("{ws}", &ws.to_string())
+                .replace("{private}", &private.to_string()),
+        ),
         (tr(lang, Text::DiagErrors).to_string(), format!("{}{last}", errors.len())),
     ];
     // Masked like the export: a path in an error line never shows the user's folder.

@@ -75,6 +75,12 @@ fn discord_exe(path: &str) -> bool {
 }
 
 impl Target {
+    // Discord uses UI Automation. Re-read its buttons on opening the preview or after a command only.
+    // SMTC normally invalidates the cached result immediately via media:controls.
+    pub fn needs_refresh(&self, elapsed: std::time::Duration) -> bool {
+        matches!(self, Self::Media { .. }) && elapsed >= std::time::Duration::from_secs(15)
+    }
+
     pub fn for_app(app: &AppEntry) -> Option<Self> {
         let mut windows: Vec<_> = app.windows.iter().map(|w| w.hwnd).collect();
         windows.sort_unstable();
@@ -306,35 +312,51 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a running Spotify session and a Discord call; read-only"]
-    fn reads_controls_from_running_apps() {
+    #[ignore = "requires a running Discord call; read-only"]
+    fn reads_controls_from_discord() {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
         }
         let uia: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
-        let media = MediaManager::RequestAsync().and_then(|op| op.join()).unwrap();
         let mut discord = Vec::new();
-        let mut spotify = Vec::new();
         for app in apps_enum::list_apps().into_iter().filter(|a| !a.windows.is_empty()) {
-            match Target::for_app(&app) {
-                Some(Target::Discord { windows }) => {
-                    for hwnd in windows {
-                        discord.extend(discord_buttons(&uia, hwnd).unwrap().into_iter().map(|(action, _)| action));
-                    }
+            if let Some(Target::Discord { windows }) = Target::for_app(&app) {
+                for hwnd in windows {
+                    discord.extend(discord_buttons(&uia, hwnd).unwrap().into_iter().map(|(action, _)| action));
                 }
-                Some(Target::Media { package, exe, windows, .. }) if exe.as_deref().is_some_and(|path| file_name(path) == "spotify.exe") => {
-                    spotify.extend(media_session(&media, package.as_deref(), exe.as_deref(), &windows).iter().flat_map(media_actions));
-                }
-                _ => {}
             }
         }
         drop(uia);
-        drop(media);
         unsafe { CoUninitialize() };
-        eprintln!("Discord actions: {discord:?}; Spotify actions: {spotify:?}");
         assert!(discord.contains(&Action::Disconnect));
         assert!(discord.contains(&Action::Mute) || discord.contains(&Action::Unmute));
         assert!(discord.contains(&Action::Deafen) || discord.contains(&Action::Undeafen));
+    }
+
+    #[test]
+    #[ignore = "requires a running Spotify session; read-only"]
+    fn reads_controls_from_spotify() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let media = MediaManager::RequestAsync().and_then(|op| op.join()).unwrap();
+        let mut spotify = Vec::new();
+        for app in apps_enum::list_apps().into_iter().filter(|a| !a.windows.is_empty()) {
+            if let Some(Target::Media { package, exe, windows, .. }) = Target::for_app(&app)
+                && exe.as_deref().is_some_and(|path| file_name(path) == "spotify.exe") {
+                spotify.extend(media_session(&media, package.as_deref(), exe.as_deref(), &windows).iter().flat_map(media_actions));
+            }
+        }
+        drop(media);
+        unsafe { CoUninitialize() };
+        eprintln!("Spotify actions: {spotify:?}");
         assert!(spotify.contains(&Action::Play) || spotify.contains(&Action::Pause));
     }
+}
+
+#[test]
+fn discord_does_not_repeat_window_searches_and_media_has_a_watchdog() {
+    let chat = Target::Discord { windows: vec![1] };
+    let music = Target::Media { app: "spotify".into(), package: None, exe: None, windows: vec![2] };
+    assert!(!chat.needs_refresh(std::time::Duration::from_secs(300)));
+    assert!(!music.needs_refresh(std::time::Duration::from_secs(1)));
+    assert!(music.needs_refresh(std::time::Duration::from_secs(15)));
 }

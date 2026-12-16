@@ -56,7 +56,7 @@ pub fn shell_display_name(item: &windows::Win32::UI::Shell::IShellItem, kind: wi
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
     /// Stable id: a pin's target, the group's id or an unpinned running app's lowercase path.
@@ -84,7 +84,7 @@ impl AppEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppWindow {
     pub hwnd: i64,
@@ -194,6 +194,15 @@ pub fn save_pins(db: &crate::storage::db::Db, pins: Vec<Pin>) -> Result<(), Stri
 /// The saved pin list, if any (else `pins()` seeds from the Windows taskbar on first use).
 pub fn load_pins(db: &crate::storage::db::Db) {
     let Some(mut pins) = db.kv_get("pinned_apps").and_then(|j| serde_json::from_str::<Vec<Pin>>(&j).ok()) else { return };
+    for pin in pins.iter_mut().flat_map(|p| if p.is_group() { p.children.as_mut_slice() } else { std::slice::from_mut(p) }) {
+        let stable = stable_target(&pin.target);
+        if stable != pin.target {
+            if pin.icon_key == pin.target {
+                pin.icon_key = stable.clone();
+            }
+            pin.target = stable;
+        }
+    }
     let check: Vec<_> = legacy_folder_candidates(&mut pins).map(|p| p.target.clone()).collect();
     set_pins(pins);
     if !check.is_empty() {
@@ -228,6 +237,45 @@ fn mark_legacy_folder(pins: &mut [Pin], path: &str) {
     }
 }
 
+/// What to pin for an app that keeps each version in a folder of its own (Discord, Slack: `Discord\app-1.0.9\Discord.exe`):
+/// the launcher above it, which starts the newest one. A pin on the versioned file went away with that version.
+/// A file inside a Store package cannot be started by its path (and moves with every update): its Start entry.
+pub fn stable_target(target: &str) -> String {
+    if let Some(aumid) = package_family(target).and_then(store_aumid) {
+        return format!("{APPS_FOLDER_PREFIX}{aumid}");
+    }
+    let launcher = target.rsplit_once('\\').and_then(|(dir, file)| Some(format!(r"{}\{file}", version_root(dir)?)));
+    launcher.filter(|l| Path::new(l).is_file()).unwrap_or_else(|| target.to_string())
+}
+
+/// `C:\Program Files\WindowsApps\Name_1.0.0.0_x64__hash\App.exe` -> `Name_hash`.
+fn package_family(path: &str) -> Option<String> {
+    const FOLDER: &str = r"\program files\windowsapps\";
+    let at = path.to_ascii_lowercase().find(FOLDER)? + FOLDER.len();
+    let full = path.get(at..)?.split('\\').next()?;
+    let (name, hash) = (full.split('_').next()?, full.rsplit('_').next()?);
+    (name != full).then(|| format!("{name}_{hash}"))
+}
+
+/// The app of an installed package, when it has only one.
+fn store_aumid(family: String) -> Option<String> {
+    use windows::Management::Deployment::PackageManager;
+    use windows::core::HSTRING;
+    with_com(move || {
+        let found = PackageManager::new().ok()?.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family)).ok()?;
+        let apps = found.into_iter().next()?.GetAppListEntries().ok()?;
+        (apps.Size().ok()? == 1).then(|| apps.GetAt(0).ok()?.AppUserModelId().ok()).flatten().map(|id| id.to_string())
+    })
+    .flatten()
+}
+
+/// `…\Discord\app-1.0.9` -> `…\Discord`.
+fn version_root(dir: &str) -> Option<&str> {
+    let (root, last) = dir.rsplit_once('\\')?;
+    let version = last.get(..4).filter(|p| p.eq_ignore_ascii_case("app-")).map(|_| &last[4..])?;
+    version.starts_with(|c: char| c.is_ascii_digit()).then_some(root)
+}
+
 pub fn pins() -> Vec<Pin> {
     if let Some(p) = PINS.lock().as_ref() {
         return p.clone();
@@ -237,6 +285,60 @@ pub fn pins() -> Vec<Pin> {
         .map(|s| Pin { target: s.path.clone(), name: s.name, icon_key: s.path, exe: s.target, folder: false, children: Vec::new() })
         .collect();
     PINS.lock().get_or_insert(seed).clone()
+}
+
+/// Windows' own property sheet of a file. The shell shows it from a thread of its own.
+pub fn show_properties(target: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
+    let target = target.to_string();
+    let shown = with_com(move || unsafe {
+        let file = wide(&target);
+        SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(file.as_ptr()), PCWSTR::null()).as_bool()
+    });
+    if shown == Some(true) { Ok(()) } else { Err("no property sheet for this app".into()) }
+}
+
+/// A file pin whose file is gone for good. Only a fixed drive can tell: a link (`steam://…`) is not a file, an unplugged
+/// or network drive comes back (and asking an offline share blocks for seconds).
+pub fn file_gone(target: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let b = target.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let root = wide(&target[..3]);
+    let fixed = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_FIXED;
+    fixed && !Path::new(target).exists()
+}
+
+/// Is a pin's target still there? Uninstalling an app takes its shortcut with it, and Windows drops such a pin too;
+/// a packaged app is asked through its AUMID, which ends up in no folder once the package is gone.
+pub fn target_alive(target: &str) -> bool {
+    let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) else {
+        return !file_gone(target);
+    };
+    // Asked once per half minute: the bar lists its pins a few times a second.
+    static SEEN: Lazy<Mutex<std::collections::HashMap<String, (bool, Instant)>>> = Lazy::new(Default::default);
+    let now = Instant::now();
+    if let Some((alive, at)) = SEEN.lock().get(aumid).copied() {
+        if now.duration_since(at) < Duration::from_secs(30) {
+            return alive;
+        }
+    }
+    let name = format!("{APPS_FOLDER_PREFIX}{aumid}");
+    let alive = with_com(move || unsafe {
+        let wname = wide(&name);
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let found = SHParseDisplayName(PCWSTR(wname.as_ptr()), None, &mut pidl, 0, None).is_ok();
+        if !pidl.is_null() {
+            ILFree(Some(pidl as *const ITEMIDLIST));
+        }
+        found
+    })
+    .unwrap_or(false);
+    SEEN.lock().insert(aumid.to_string(), (alive, now));
+    alive
 }
 
 /// Executable behind a launch target, for matching its windows.
@@ -273,9 +375,9 @@ type StaJob = Box<dyn FnOnce() + Send>;
 
 /// Dedicated single-threaded-apartment worker. Shell APIs (SHGetFileInfoW, IShellLinkW) require
 /// an STA; Tauri's blocking pool threads may already be MTA, where those calls fail.
-static STA: Lazy<Mutex<std::sync::mpsc::Sender<StaJob>>> = Lazy::new(|| {
+static STA: Lazy<Mutex<Option<std::sync::mpsc::Sender<StaJob>>>> = Lazy::new(|| {
     let (tx, rx) = std::sync::mpsc::channel::<StaJob>();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("lucent-shell-sta".into())
         .spawn(move || {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -286,9 +388,13 @@ static STA: Lazy<Mutex<std::sync::mpsc::Sender<StaJob>>> = Lazy::new(|| {
                 job();
             }
             unsafe { CoUninitialize() };
-        })
-        .expect("spawn shell STA thread");
-    Mutex::new(tx)
+        });
+    if let Err(err) = spawned {
+        super::exit_log(&format!("[lucent] spawn shell STA thread failed: {err}"));
+        Mutex::new(None)
+    } else {
+        Mutex::new(Some(tx))
+    }
 });
 
 /// Run `f` on the shell STA thread and wait for its result.
@@ -297,7 +403,8 @@ pub fn with_com<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Op
     let job: StaJob = Box::new(move || {
         let _ = tx.send(f());
     });
-    STA.lock().send(job).ok()?;
+    let sender = STA.lock().clone()?;
+    sender.send(job).ok()?;
     rx.recv_timeout(Duration::from_secs(10)).ok()
 }
 
@@ -665,6 +772,22 @@ fn stable_order<T>(order: &mut Vec<String>, groups: &mut [(String, T)]) {
 }
 
 #[cfg(test)]
+mod alive_tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_to_a_missing_app_is_not_alive() {
+        assert!(!target_alive("C:\\definitely-not-installed\\app.lnk"));
+        assert!(target_alive("C:\\Windows\\notepad.exe"));
+        // Not files, or not answerable: never taken away.
+        assert!(target_alive("steam://rungameid/570"));
+        assert!(target_alive("\\\\nas\\apps\\tool.exe"));
+        // A package that is not on the machine answers with nothing to bind.
+        assert!(!target_alive("shell:AppsFolder\\NoSuchPackage_0000000000000!App"));
+    }
+}
+
+#[cfg(test)]
 mod order_tests {
     use super::stable_order;
 
@@ -773,12 +896,23 @@ pub fn list_apps() -> Vec<AppEntry> {
                     (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
                     (None, false) => first.exe.clone(),
                 },
-                exe_path.clone(),
+                match &first.aumid {
+                    // A packaged exe does not start from its path: pinned that way, the click did nothing (#181).
+                    Some(aumid) if is_packaged_exe(&first.exe) => Some(format!("{}{aumid}", APPS_FOLDER_PREFIX)),
+                    _ => exe_path.clone(),
+                },
             ),
         };
         out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, is_folder: false, launch_path, windows, is_active, children: Vec::new() });
     }
     out
+}
+
+/// An exe that belongs to a package (Store apps, Windows' own Settings…). A program started by a packaged app also
+/// carries that app's AUMID: only the folder tells them apart.
+fn is_packaged_exe(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    [r"\windowsapps\", r"\systemapps\", r"\immersivecontrolpanel\"].iter().any(|dir| exe.contains(dir))
 }
 
 /// A pin collects the windows of its executable, or of its AUMID for a `shell:AppsFolder` pin (Store apps, web apps).
@@ -793,15 +927,16 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
 
 /// A pin's executable claims a window's: the same file, or the same file name somewhere under the pin's folder
 /// (Squirrel apps such as Discord: the shortcut runs `Discord\Discord.exe`, the window is `Discord\app-1.0.x\Discord.exe`).
-fn exe_matches(pin: &str, win: &str) -> bool {
+/// The pin may also be an older version of the window's, or the `Update.exe --processStart` their older shortcuts run:
+/// taken for another app, the window got a second icon next to the pin (#182).
+pub fn exe_matches(pin: &str, win: &str) -> bool {
     if pin.eq_ignore_ascii_case(win) {
         return true;
     }
     let (p, w) = (pin.to_ascii_lowercase().replace('/', "\\"), win.to_ascii_lowercase().replace('/', "\\"));
-    match (p.rsplit_once('\\'), w.rsplit_once('\\')) {
-        (Some((pd, pf)), Some((_, wf))) => pf == wf && w.starts_with(&format!("{pd}\\")),
-        _ => false,
-    }
+    let (Some((pd, pf)), Some((wd, wf))) = (p.rsplit_once('\\'), w.rsplit_once('\\')) else { return false };
+    let root = version_root(pd).unwrap_or(pd);
+    (pf == wf && w.starts_with(&format!("{root}\\"))) || (pf == "update.exe" && version_root(wd) == Some(root))
 }
 
 /// The executable a pin stands for. File Explorer's taskbar shortcut points at a shell folder, not an exe.
@@ -818,7 +953,7 @@ fn pin_exe(pin: &Pin) -> Option<String> {
 
 #[cfg(test)]
 mod claim_tests {
-    use super::{exe_matches, hidden_by_cloak};
+    use super::{exe_matches, hidden_by_cloak, is_packaged_exe, package_family, stable_target};
 
     #[test]
     fn only_shell_or_inherited_cloaking_hides_a_window() {
@@ -835,6 +970,30 @@ mod claim_tests {
         assert!(exe_matches(pin, r"c:\u\appdata\local\discord\DISCORD.EXE"));
         assert!(!exe_matches(pin, r"C:\U\AppData\Local\Discord\app-1.0.9\Update.exe"));
         assert!(!exe_matches(pin, r"C:\Other\Discord.exe"));
+        // Pinned from the version that ran then, or from the shortcut an older installer made.
+        let current = r"C:\U\AppData\Local\Discord\app-1.0.10\Discord.exe";
+        assert!(exe_matches(r"C:\U\AppData\Local\Discord\app-1.0.9\Discord.exe", current));
+        assert!(exe_matches(r"C:\U\AppData\Local\Discord\Update.exe", current));
+        assert!(!exe_matches(r"C:\U\AppData\Local\Slack\Update.exe", current));
+        assert!(!exe_matches(r"C:\Tools\Update.exe", r"C:\Tools\Other\Discord.exe"));
+    }
+
+    #[test]
+    fn a_pin_of_a_versioned_app_goes_to_its_launcher() {
+        let dir = std::env::temp_dir().join(format!("lucent-stable-{}", std::process::id()));
+        let old = dir.join("app-1.0.9");
+        std::fs::create_dir_all(&old).unwrap();
+        let target = old.join("Chat.exe").to_string_lossy().into_owned();
+        assert_eq!(stable_target(&target), target, "no launcher: the file itself");
+        std::fs::write(dir.join("Chat.exe"), b"").unwrap();
+        assert_eq!(stable_target(&target), dir.join("Chat.exe").to_string_lossy());
+        assert_eq!(stable_target(r"shell:AppsFolder\A!App"), r"shell:AppsFolder\A!App");
+        let store = r"C:\Program Files\WindowsApps\Contoso.Chat_1.2.0.0_x64__8wekyb3d8bbwe\app\Chat.exe";
+        assert_eq!(package_family(store).as_deref(), Some("Contoso.Chat_8wekyb3d8bbwe"));
+        assert_eq!(package_family(&target), None);
+        assert_eq!(stable_target(store), store, "not installed: left as it is");
+        assert!(is_packaged_exe(store) && !is_packaged_exe(&target));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1251,8 +1410,9 @@ fn activation_for_state(hwnd: HWND, foreground: HWND, minimized: bool) -> Activa
     }
 }
 
-/// Decide from the actual foreground. The last external window can still be highlighted
-/// in the dock while a Lucent panel has focus.
+/// The click's effect on `hwnd`; Err once the window is gone. Shared by the Tauri dock (genie) and lucent-obsidian.
+/// Read from the actual foreground: the last window outside Lucent stays highlighted in the dock while a Lucent window
+/// (Settings, search) has the focus, and a click on it then means « go back to it », not « minimize ».
 pub fn activation(hwnd: HWND) -> Result<Activation, String> {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -1319,10 +1479,36 @@ pub fn close_window(hwnd: i64) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.map_err(|e| e.to_string())
 }
 
+/// Brings `hwnd` in front of every other app. Windows often refuses SetForegroundWindow from the dock (the click's
+/// foreground right is spent, or the genie restores on its own thread) and only flashes the button: then we share the
+/// foreground thread's input state, and if Windows still says no, lift the window above every non-topmost one anyway.
 pub fn focus(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, IsHungAppWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
     unsafe {
-        if !SetForegroundWindow(hwnd).as_bool() {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
+        // Never to a frozen app: sharing its input queue would freeze the dock with it.
+        let attached = them != 0 && them != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, them, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, them, false);
+        }
+        if GetForegroundWindow() != hwnd {
             SwitchToThisWindow(hwnd, true);
+        }
+        // Never steals an app's own « always on top »: only a window that was not topmost goes through it.
+        if GetForegroundWindow() != hwnd && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
         }
     }
 }
@@ -1492,7 +1678,7 @@ pub fn launch_new_window(target: &str) -> Result<(), String> {
             if let Some(exe) = known_folder_exe(aumid) {
                 return shell_open(&exe, new_window_flag(&exe));
             }
-            return activate_packaged(aumid).map(drop).or_else(|_| shell_open("explorer.exe", Some(&target)));
+            return activate_packaged(aumid, "").map(drop).or_else(|_| shell_open("explorer.exe", Some(&target)));
         }
         if is_shortcut(&target) {
             if let Some((exe, args)) = shortcut_target_and_args(Path::new(&target)) {
@@ -1528,7 +1714,8 @@ pub fn launch_elevated(target: &str) -> Result<(), String> {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         let file = if target.starts_with(APPS_FOLDER_PREFIX) {
-            desktop_exe(&target).ok_or("Store apps cannot run as administrator")?
+            // A packaged desktop app (Terminal, Notepad) has Windows' own « runas » verb; a UWP app answers with an error.
+            desktop_exe(&target).unwrap_or(target)
         } else {
             target
         };
@@ -1674,6 +1861,22 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// A task of an app's jump list: `file` with `args`. A packaged app is activated with them, its file cannot be run.
+pub fn launch_with(target: &str, file: &str, args: &str) -> Result<(), String> {
+    let (target, file, args) = (target.to_string(), file.to_string(), args.to_string());
+    on_launch_thread(move || {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        if let Some(aumid) = file.strip_prefix(APPS_FOLDER_PREFIX).or_else(|| target.strip_prefix(APPS_FOLDER_PREFIX).filter(|_| package_family(&file).is_some())) {
+            if activate_packaged(aumid, &args).is_ok() {
+                return Ok(());
+            }
+        }
+        shell_open(&file, Some(args.as_str()).filter(|a| !a.is_empty()))
+    })
+}
+
 /// Paths are validated (existing, local) so they never contain `"`; quoting keeps spaces intact.
 fn quote_args(files: &[String]) -> String {
     files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ")
@@ -1735,7 +1938,7 @@ fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
         if let Some(exe) = known_folder_exe(aumid) {
             return if focus_existing && surface_existing(&exe) { Ok(()) } else { shell_open(&exe, None) };
         }
-        if activate_packaged(aumid).is_ok() {
+        if activate_packaged(aumid, "").is_ok() {
             return Ok(());
         }
         return shell_open("explorer.exe", Some(target));
@@ -1772,13 +1975,13 @@ fn known_folder_exe(aumid: &str) -> Option<String> {
 }
 
 /// MSIX / Store app by AUMID (also brings a running instance to the front).
-fn activate_packaged(aumid: &str) -> windows::core::Result<u32> {
+fn activate_packaged(aumid: &str, args: &str) -> windows::core::Result<u32> {
     use windows::Win32::System::Com::CLSCTX_LOCAL_SERVER;
     use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
-    let id = wide(aumid);
+    let (id, wargs) = (wide(aumid), wide(args));
     unsafe {
         let manager: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
-        manager.ActivateApplication(PCWSTR(id.as_ptr()), PCWSTR::null(), AO_NONE)
+        manager.ActivateApplication(PCWSTR(id.as_ptr()), if args.is_empty() { PCWSTR::null() } else { PCWSTR(wargs.as_ptr()) }, AO_NONE)
     }
 }
 
@@ -1797,7 +2000,7 @@ pub fn show_player(source: &str) -> Result<(), String> {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         if source.contains('!') {
-            return activate_packaged(&source).map(drop).map_err(|e| e.to_string());
+            return activate_packaged(&source, "").map(drop).map_err(|e| e.to_string());
         }
         let key = exe_key(&source);
         if key.is_empty() {
@@ -1966,14 +2169,6 @@ mod tests {
         assert_eq!((raster.width(), raster.height()), (16, 24));
     }
 
-    #[test]
-    fn dock_click_uses_the_actual_foreground_for_minimize() {
-        let app = HWND(std::ptr::without_provenance_mut(1));
-        let settings = HWND(std::ptr::without_provenance_mut(2));
-        assert_eq!(activation_for_state(app, settings, false), Activation::Focus);
-        assert_eq!(activation_for_state(app, app, false), Activation::Minimize);
-        assert_eq!(activation_for_state(app, settings, true), Activation::Restore);
-    }
 
     #[test]
     fn dock_focus_retries_only_while_the_same_click_is_current() {
@@ -2068,6 +2263,15 @@ mod tests {
         assert_eq!(tidy_name("Contoso Host.App"), "Contoso Host.App");
         assert_eq!(tidy_name("Foo.Bar"), "Foo.Bar");
         assert_eq!(tidy_name(".Root"), ".Root");
+    }
+
+    #[test]
+    fn dock_click_uses_the_actual_foreground_for_minimize() {
+        let app = HWND(std::ptr::without_provenance_mut(1));
+        let settings = HWND(std::ptr::without_provenance_mut(2));
+        assert_eq!(activation_for_state(app, settings, false), Activation::Focus);
+        assert_eq!(activation_for_state(app, app, false), Activation::Minimize);
+        assert_eq!(activation_for_state(app, settings, true), Activation::Restore);
     }
 
     #[test]
@@ -2194,5 +2398,22 @@ mod aumid_tests {
     #[test]
     fn desktop_process_has_no_aumid() {
         assert_eq!(super::process_aumid(std::process::id()), None);
+    }
+}
+
+#[cfg(test)]
+mod live_focus {
+    /// Hand check: Notepad minimized behind another app, run from a background process (no click right).
+    /// `cargo test -p lucent-core --lib live_focus -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_restored_window_comes_in_front() {
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, IsIconic};
+        let h = unsafe { FindWindowW(windows::core::w!("Notepad"), None) }.expect("open Notepad first");
+        assert!(unsafe { IsIconic(h) }.as_bool(), "minimize Notepad first");
+        super::restore_window(h);
+        super::focus(h);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(unsafe { GetForegroundWindow() }, h, "Notepad is not in front");
     }
 }

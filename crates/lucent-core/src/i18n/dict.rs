@@ -88,6 +88,7 @@ fn source(lang: Lang) -> (&'static str, &'static str) {
         Lang::Fa => (include_str!("../../i18n/locales/fa.ts"), "= {"),
         Lang::Uk => (include_str!("../../i18n/locales/uk.ts"), "= {"),
         Lang::Pl => (include_str!("../../i18n/locales/pl.ts"), "= {"),
+        Lang::He => (include_str!("../../i18n/locales/he.ts"), "= {"),
     }
 }
 
@@ -100,13 +101,61 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.lyricsOutlineThickness", "Lyrics outline thickness", "Épaisseur du contour des paroles"),
     ("ai.usageLimit", "Usage limit", "Limite d’utilisation"),
     ("ai.noUsageWindows", "No usage window reported", "Aucune période d’utilisation communiquée"),
+    ("settings.appPreviewControls", "App controls", "Commandes des applications"),
+    ("settings.appPreviewControlsHint", "Show media and Discord call controls in window previews and right-click menus when available.", "Affiche les commandes multimédias et celles des appels Discord dans les aperçus et les menus contextuels, si disponibles."),
+    ("preview.actionUnavailable", "The app no longer accepts this command", "L'application n'accepte plus cette commande"),
+    ("winx.control", "Control Panel", "Panneau de configuration"),
+    ("desktops.move", "Move windows between desktops", "Changer une fenêtre de bureau"),
+    ("settings.barText", "Bar text color", "Couleur du texte de la barre"),
+    ("settings.ambianceCover", "Cover picture behind the bar", "Pochette derrière la barre"),
+    ("settings.ambianceCoverHint", "With a solid theme. Off: the bar only takes the colors of the cover.", "Avec un thème uni. Désactivé : la barre prend seulement les couleurs de la pochette."),
+    ("frame.zoom", "Zoom", "Zoom"),
+    ("frame.moveX", "Left to right", "Gauche à droite"),
+    ("frame.moveY", "Top to bottom", "Haut en bas"),
+    ("settings.trackToast", "Show a notification when the song changes", "Afficher une notification quand le morceau change"),
     ("menu.pinStart", "Pin to Start menu", "Épingler au menu Démarrer"),
+    ("settings.windowGap", "Window gap", "Espacement des fenêtres"),
+    ("settings.windowGapHint", "Space between the dock and maximized windows, from 0 to 48 px.", "Espace entre le dock et les fenêtres agrandies, de 0 à 48 px."),
     ("settings.hideMaximized", "Also hide over maximized windows", "Masquer aussi devant les fenêtres agrandies"),
+    ("settings.adaptiveKeepStretched", "Keep adaptive bar stretched", "Garder la barre adaptative étirée"),
+    (
+        "settings.adaptiveKeepStretchedHint",
+        "Stay stretched while any visible maximized window is on the screen, even behind smaller windows",
+        "Reste étirée tant qu'une fenêtre agrandie est visible sur l'écran, même derrière une plus petite fenêtre",
+    ),
+    ("settings.hideIdleMedia", "Hide media widget when idle", "Masquer le widget média à l'arrêt"),
+    (
+        "settings.hideIdleMediaHint",
+        "Collapse the media tile out of the bar when nothing is playing",
+        "Retire la tuile média de la barre lorsqu'aucune lecture n'est en cours",
+    ),
+    ("settings.autoBalanceSearch", "Auto-balance Search bar width", "Équilibrer la largeur de la recherche"),
+    (
+        "settings.autoBalanceSearchHint",
+        "Dynamically resize the Search tile left of the divider so both sides stay symmetrical",
+        "Ajuste dynamiquement la largeur de la recherche à gauche du séparateur pour garder les deux côtés symétriques",
+    ),
+    ("settings.winKeyOpensSearch", "Open Search on Windows key", "Ouvrir la recherche avec la touche Win"),
+    (
+        "settings.winKeyOpensSearchHint",
+        "Pressing the Windows key opens Search when Search is on the bar (clicking the Start icon still opens Start)",
+        "La touche Windows ouvre la recherche lorsqu'elle est dans la barre (cliquer sur Démarrer ouvre toujours le menu)",
+    ),
     ("menu.runAsAdmin", "Run as administrator", "Exécuter en tant qu'administrateur"),
     ("menu.endTask", "End task", "Fin de tâche"),
+    ("menu.copyPath", "Copy as path", "Copier comme chemin"),
+    ("menu.properties", "Properties", "Propriétés"),
     ("prayer.jakimZone", "JAKIM zone", "Zone JAKIM"),
     ("prayer.jakimZoneHint", "Official times from JAKIM e-Solat for your zone", "Horaires officiels JAKIM e-Solat de votre zone"),
     ("widget.wifi.name", "Wi-Fi", "Wi-Fi"),
+    ("widget.antigravity.name", "Antigravity", "Antigravity"),
+    ("account.signIn.antigravity", "Sign in with Antigravity", "Se connecter avec Antigravity"),
+    (
+        "account.antigravity.note",
+        "Needs the Antigravity CLI (agy 1.5.22 or later). Lucent reads the quota through « agy usage » and never sees your sign-in.",
+        "Nécessite la CLI Antigravity (agy 1.5.22 ou plus récent). Lucent lit le quota avec « agy usage » et ne voit jamais votre connexion.",
+    ),
+    ("widget.antigravity.desc", "Gemini and Claude/GPT 5-hour and weekly quota from the agy CLI", "Quotas 5 heures et hebdomadaires Gemini et Claude/GPT, lus par la CLI agy"),
     ("widget.wifi.desc", "The network in use, its signal, and the network list", "Le réseau utilisé, son signal et la liste des réseaux"),
     ("net.notConnected", "Not connected", "Non connecté"),
     ("net.connectedShort", "Connected", "Connecté"),
@@ -148,13 +197,10 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("startbtn.windows", "Use Windows logo", "Utiliser le logo Windows"),
     ("settings.dockExtraHeight", "Extra dock height", "Hauteur supplémentaire du dock"),
     ("settings.alwaysOnTop", "Always on top", "Toujours au premier plan"),
-    ("settings.appPreviewControls", "App controls in previews", "Commandes des applications dans les aperçus"),
-    ("settings.appPreviewControlsHint", "Show available playback and call controls when you hover over an app icon.", "Affiche les commandes de lecture et d’appel disponibles au survol d’une icône d’application."),
     ("preview.micOff", "Mute mic", "Couper le micro"),
     ("preview.micOn", "Unmute mic", "Rétablir le micro"),
     ("preview.deafen", "Deafen", "Couper l'écoute"),
     ("preview.undeafen", "Undeafen", "Rétablir l'écoute"),
-    ("preview.actionUnavailable", "The app control is no longer available", "La commande de l'application n'est plus disponible"),
     ("menu.floatPicture", "Float on screen", "Faire flotter sur l'écran"),
     ("menu.unfloat", "Close floating picture", "Fermer l'image flottante"),
     ("menu.framePicture", "Choose a picture or GIF…", "Choisir une image ou un GIF…"),
@@ -206,6 +252,10 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.lockWidgets", "Lock widgets", "Verrouiller les widgets"),
     ("settings.unlockWidgets", "Unlock widgets", "Déverrouiller les widgets"),
     ("widget.links.name", "Lucent links", "Liens Lucent"),
+    ("widget.desk-widgets.name", "Desktop widgets", "Widgets du bureau"),
+    ("widget.desk-widgets.desc", "Large weather, calendar, clock and photo cards on your desktop, under every app", "De grandes cartes météo, calendrier, horloge et photo sur le bureau, sous toutes les apps"),
+    ("desk.title", "Desktop widgets", "Widgets du bureau"),
+    ("desk.hint", "On your desktop, under every app", "Sur le bureau, sous toutes les apps"),
     ("widget.links.desc", "The Lucent Discord server and GitHub page, one click away", "Le serveur Discord et la page GitHub de Lucent, à un clic"),
     ("settings.dateFormat", "Date", "Date"),
     ("settings.dateFormatHint", "The order of day, month and year on the clock. Automatic follows the language.", "L'ordre du jour, du mois et de l'année sur l'horloge. Automatique suit la langue."),
@@ -213,11 +263,19 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.lockBarSizeHint", "Dragging the ends or the edge of the bar no longer resizes it. The size slider still works.", "Tirer les bouts ou le bord de la barre ne la redimensionne plus. Le curseur de taille fonctionne toujours."),
     ("settings.lockWidgetsHint", "Widgets on the bar can no longer be moved, resized or removed by accident.", "Les widgets de la barre ne peuvent plus être déplacés, redimensionnés ou retirés par erreur."),
     ("settings.oldThemes", "Old themes", "Anciens thèmes"),
+    ("settings.legacy", "Legacy mode", "Mode Legacy"),
+    ("settings.legacyHint", "The original Lucent look: Segoe UI, clear liquid glass, the bulge. Off puts your look back.", "Le look de Lucent d'origine : Segoe UI, verre liquide clair, la bulle. Désactivé, votre look revient."),
     ("settings.oldThemesHint", "The brighter colors and Start button from before Lucent Obsidian.", "Les couleurs plus vives et le bouton Démarrer d'avant Lucent Obsidian."),
     ("settings.dwellReveal", "Come back as soon as the cursor touches the edge", "Revenir dès que le curseur touche le bord"),
     ("settings.dwellRevealHint", "Rest the pointer at the screen edge to reveal the dock over ordinary apps. Games and exclusive fullscreen keep it hidden.", "Laissez le pointeur au bord de l’écran pour réafficher le dock devant les applications ordinaires. Les jeux et le plein écran exclusif le gardent masqué."),
     ("settings.music", "Music", "Musique"),
     ("settings.soundWave", "Bubble that beats with the music", "Bulle qui bat avec la musique"),
+    ("settings.perMonitorMedia", "Media effects on active monitor only", "Effets média sur l'écran actif uniquement"),
+    ("settings.perMonitorMediaHint", "Only pulses the bar and music ambiance on the screen where the media window is.", "N'anime la bulle et l'ambiance musicale que sur l'écran de la fenêtre média."),
+    ("settings.adaptiveSplitStretch", "Keep stretched in split-screen", "Rester étirée en écran partagé"),
+    ("settings.adaptiveSplitStretchHint", "Keeps the adaptive bar stretched when snapped windows fill the screen.", "Garde la barre adaptative étirée lorsque des fenêtres ancrées remplissent l'écran."),
+    ("settings.dynamicNotch", "Dynamic notch", "Encoche dynamique"),
+    ("settings.dynamicNotchHint", "A black notch at the top centre of the screen that grows under the cursor. Drag any widget there to put it in the notch.", "Une encoche noire en haut au centre de l'écran, qui s'agrandit sous le curseur. Glissez n'importe quel widget à cet endroit pour le mettre dedans."),
     ("settings.musicBulge", "Bubble strength", "Intensité de la bulle"),
     ("settings.accentControls", "Media buttons in the accent color", "Boutons média en couleur d'accent"),
     ("settings.volumeStep", "Volume step of the mouse wheel", "Pas du volume à la molette"),
@@ -243,6 +301,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.adminKeys", "Work over administrator apps", "Fonctionner par-dessus les applications administrateur"),
     ("settings.adminKeysHint", "Alt+Tab and the Windows key keep opening Lucent while an app run as administrator is in front. Windows asks for permission once: a small helper is added to Program Files.", "Alt+Tab et la touche Windows continuent d'ouvrir Lucent quand une application lancée en administrateur est devant. Windows demande l'autorisation une fois : un petit assistant est ajouté dans Program Files."),
     ("settings.adminKeysFailed", "Permission was not given: nothing was changed", "Autorisation refusée : rien n'a été modifié"),
+    ("settings.adminKeysOld", "The key helper is out of date", "L'assistant clavier n'est plus à jour"),
+    ("settings.adminKeysUpdate", "Update", "Mettre à jour"),
     ("devices.noLevel", "Doesn't share its battery level", "Ne communique pas sa batterie"),
     ("devices.emptyHint", "No connected device found. Bluetooth devices, Logitech wireless devices and Xbox controllers appear here once they are on.", "Aucun appareil connecté. Les appareils Bluetooth, les périphériques sans fil Logitech et les manettes Xbox apparaissent ici une fois allumés."),
     ("devices.settings", "Bluetooth settings", "Paramètres Bluetooth"),
@@ -257,11 +317,15 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.dimMinimized", "Dim minimized apps", "Atténuer les applications réduites"),
     ("settings.dimMinimizedHint", "An app whose windows are all minimized shows a fainter icon.", "Une application dont toutes les fenêtres sont réduites affiche une icône plus pâle."),
     ("settings.minimizedOpacity", "Visibility of minimized apps", "Visibilité des applications réduites"),
+    ("widget.folder.name", "App Folder", "Dossier d'applications"),
+    ("widget.folder.desc", "Group apps in one tile, with your own picture or GIF", "Regroupe des apps dans une tuile, avec votre image ou GIF"),
+    ("settings.launcher", "Launcher", "Lanceur"),
+    ("settings.keywordsPlaceholder", "renewal, subscription", "renouvellement, abonnement"),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
 fn dictionary(lang: Lang) -> &'static Dict {
-    static DICTS: [OnceLock<Dict>; 16] = [const { OnceLock::new() }; 16];
+    static DICTS: [OnceLock<Dict>; 17] = [const { OnceLock::new() }; 17];
     DICTS[lang as usize].get_or_init(|| {
         let (src, start) = source(lang);
         let mut d: Dict = pairs(src, start).into_iter().map(|(k, v)| (&*Box::leak(k.into_boxed_str()), &*Box::leak(unescape(&v).into_boxed_str()))).collect();
@@ -280,7 +344,7 @@ fn dictionary(lang: Lang) -> &'static Dict {
 /// line per English text (English while a line is missing).
 pub fn bi(lang: Lang, fr: &'static str, en: &'static str) -> &'static str {
     static TABLE: OnceLock<HashMap<&str, Vec<&str>>> = OnceLock::new();
-    const COLUMNS: [Lang; 14] = [Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa, Lang::Uk, Lang::Pl];
+    const COLUMNS: [Lang; 15] = [Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa, Lang::Uk, Lang::Pl, Lang::He];
     let Some(col) = COLUMNS.iter().position(|&l| l == lang) else { return if lang == Lang::Fr { fr } else { en } };
     let table = TABLE.get_or_init(|| NATIVE_TABLE.lines().skip(1).map(|l| l.split('|')).filter_map(|mut f| Some((f.next()?, f.collect()))).collect());
     table.get(en).and_then(|row| row.get(col)).copied().unwrap_or(en)
@@ -317,7 +381,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for line in NATIVE_TABLE.lines() {
             let row: Vec<&str> = line.split('|').collect();
-            assert!(row.len() == 15 && row.iter().all(|c| !c.trim().is_empty() && braces(c) == braces(row[0])), "{line}");
+            assert!(row.len() == 16 && row.iter().all(|c| !c.trim().is_empty() && braces(c) == braces(row[0])), "{line}");
             assert!(seen.insert(row[0]), "twice: {}", row[0]);
         }
         for (key, en, _) in NATIVE {

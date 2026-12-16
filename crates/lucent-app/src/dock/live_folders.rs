@@ -524,7 +524,7 @@ mod tests {
             assert!(d.shape().2.contains(&panel) && d.interactive_at(midpoint(panel)));
             assert!(frame.texts.iter().any(|t| t.text == "Photo 0.png"));
             d.pointer_move(midpoint(panel));
-            d.wheel(-50.0);
+            d.wheel(0.0, -50.0);
             let frame = d.frame(1.0, &mut Fixed, 1.0);
             assert!(frame.texts.iter().any(|t| t.text == "Photo 39.png"));
             let file = at(&d, Hit::Item(39));
@@ -541,7 +541,7 @@ mod tests {
         rx.try_recv().unwrap().1.send(Ok(entries)).unwrap();
         d.frame(1.0, &mut Fixed, 1.0);
         d.pointer_move(midpoint(d.folders.panel.unwrap()));
-        d.wheel(-6.0);
+        d.wheel(0.0, -6.0);
         d.folders.due = Some(Instant::now());
         d.frame(1.0, &mut Fixed, 1.0);
         let stale = rx.try_recv().unwrap().1;

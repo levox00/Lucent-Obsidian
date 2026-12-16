@@ -23,6 +23,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         "todos" => Box::new(Todos::default()),
         "notes" => Box::new(Notes::default()),
         "folders" => Box::new(Folders),
+        "desk-widgets" => Box::new(DeskMenu),
         _ => return None,
     })
 }
@@ -111,7 +112,7 @@ impl DockWidget for Pomodoro {
         let one = span == Span::One;
         // Buttons at the reading end: play / pause (28), reset (24) on 2x1.
         let play = [ui.at(r, r[2] - 8.0 - if one { 28.0 } else { 28.0 + 4.0 + 24.0 }, 28.0), cy - crate::widgets::ls(14.0), 28.0, 28.0];
-        if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, [1.0; 4], Some(color)) {
+        if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, crate::ui::theme::ink_on(color), Some(color)) {
             if running {
                 self.remaining = Some(left);
                 self.ends = None;
@@ -176,7 +177,7 @@ impl DockWidget for Stopwatch {
             end -= 24.0 + 6.0;
         }
         let b = [ui.at(r, end - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-        if ui.icon_button(b, if running { glyph::PAUSE } else { glyph::PLAY }, 11.0, [1.0; 4], Some(cx.theme.accent)) {
+        if ui.icon_button(b, if running { glyph::PAUSE } else { glyph::PLAY }, 11.0, crate::ui::theme::ink_on(cx.theme.accent), Some(cx.theme.accent)) {
             match self.started.take() {
                 Some(s) => self.accumulated += s.elapsed(),
                 None => self.started = Some(Instant::now()),
@@ -290,7 +291,7 @@ impl DockWidget for Todos {
         let field = [ui.at(r, 0.0, field[2]), y, field[2], 32.0];
         ui.text_field(field, &self.draft, cx.t("todos.placeholder"), Some(&mut self.caret), 12.5);
         let add = [ui.at(r, r[2] - 32.0, 32.0), y, 32.0, 32.0];
-        if ui.icon_button(add, glyph::ADD, 14.0, [1.0; 4], Some(accent)) && !self.draft.trim().is_empty() {
+        if ui.icon_button(add, glyph::ADD, 14.0, crate::ui::theme::ink_on(accent), Some(accent)) && !self.draft.trim().is_empty() {
             ui.act(Act::TodoAdd(list_id.clone(), std::mem::take(&mut self.draft)));
         }
         y += 32.0 + 8.0;
@@ -325,7 +326,7 @@ impl DockWidget for Todos {
                 let check = [ui.at(row, 6.0, 16.0), cyr - 8.0, 16.0, 16.0];
                 ui.quad(Quad::new(check[0], check[1], 16.0, 16.0, if done { accent } else { [0.0; 4] }).radius(8.0).border(1.0, if done { accent } else { muted }));
                 if done {
-                    ui.glyph(glyph::CHECK, 9.0, check[0] + 8.0, cyr, [1.0; 4]);
+                    ui.glyph(glyph::CHECK, 9.0, check[0] + 8.0, cyr, crate::ui::theme::ink_on(accent));
                 }
                 if ui.clicked(check) {
                     ui.act(Act::TodoDone(list_id.clone(), id, !done));
@@ -558,7 +559,7 @@ impl DockWidget for Notes {
                 }
                 ui.label(l, size, 400, inner[0], inner[2], cy, Align::Start, text_c);
                 if i == cl {
-                    let x = x_at(ui, l, at - s).clamp(inner[0], inner[0] + inner[2] - 1.5);
+                    let x = super::ui::caret_x(x_at(ui, l, at - s), inner[0], inner[2]);
                     ui.quad(Quad::new(x, cy - crate::widgets::ls(7.5), 1.5, 15.0, accent));
                 }
             }
@@ -618,5 +619,55 @@ mod tests {
         let s = Stopwatch { started: None, accumulated: Duration::from_millis(65_400) };
         assert_eq!(format::clock(s.elapsed().as_secs_f64()), "01:05");
         assert_eq!(s.elapsed().subsec_millis() / 100, 4);
+    }
+}
+
+/// « Widgets du bureau »: a tile that opens the list of large cards living on the desktop, under every app (`pinned.rs`
+/// desk mode), each switched on or off here (`Act::DeskWidget`); `desk:list` holds the ones shown.
+struct DeskMenu;
+
+impl DockWidget for DeskMenu {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        let cx = ui.cx;
+        if ui.card(r, true) {
+            ui.toggle_flyout = true;
+        }
+        let cy = r[1] + r[3] / 2.0;
+        if span == Span::One {
+            ui.glyph(glyph::LAYERS, 17.0, r[0] + r[2] / 2.0, cy, cx.theme.text);
+            return;
+        }
+        ui.glyph(glyph::LAYERS, 17.0, ui.at(r, 10.0, 17.0) + 8.5, cy, cx.theme.accent);
+        let x = 10.0 + 17.0 + 8.0;
+        let w = r[2] - x - 10.0;
+        ui.label(cx.t("desk.title"), cx.size.font, 600, ui.at(r, x, w), w, cy, Align::Start, cx.theme.text);
+    }
+
+    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
+        Some(280.0)
+    }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let shown = cx.data.get("desk:list");
+        let on = |id: &str| shown.as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id)));
+        let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+        let mut y = r[1];
+        ui.label(cx.t("desk.title"), 14.0, 700, r[0], r[2], y + 12.0, Align::Start, text_c);
+        y += 26.0;
+        ui.label(cx.t("desk.hint"), cx.size.small, 400, r[0], r[2], y + 8.0, Align::Start, muted);
+        y += 24.0;
+        for id in crate::pinned::DESK {
+            let row = [r[0], y, r[2], 34.0];
+            let hit = ui.row(row);
+            let w = r[2] - 10.0 - 34.0 - 16.0;
+            ui.label(crate::picker::widget_name(cx.lang, id), 13.0, 500, ui.at(row, 10.0, w), w, y + 17.0, Align::Start, text_c);
+            let flip = ui.toggle(ui.at(row, r[2] - 10.0 - 34.0, 34.0), y + 17.0, on(id));
+            if hit || flip {
+                ui.act(Act::DeskWidget((*id).to_string()));
+            }
+            y += 36.0;
+        }
+        y - r[1]
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use lucent_core::win32::tray_icons::Action as TrayAction;
 
-const ID: &str = "tray-item:notify-7";
+const ID: &str = "tray-item:chat|notify-7";
 
 fn tray_dock(position: &str, lang: Lang) -> (Dock, (f32, f32), (f32, f32)) {
     let mut d = dock(lang);
@@ -147,7 +147,7 @@ fn connected_drives_get_one_tray_cell_and_require_a_separate_eject_click() {
         let icon = icons[0];
         let [w, h] = Fixed.measure(&icon.text, icon.style);
         let at = (icon.x + w / 2.0, icon.y + h / 2.0);
-        assert!(widgets::tray::hit(&d.widgets, &d.size, d.rtl(), at).is_none());
+        assert!(widgets::tray::hit(&d.widgets, &d.size, &d.settings.tray_icon_size, d.rtl(), at).is_none());
         click(&mut d, button, at);
         for _ in 0..4 {
             let frame = d.frame(1.0, &mut Fixed, 1.0);
@@ -177,7 +177,7 @@ fn tray_click_opens_once_and_cancelled_drags_never_launch() {
     let (mut d, start, gap) = tray_dock("bottom", Lang::En);
     click(&mut d, Button::Left, start);
     let frame = d.frame(1.0, &mut Fixed, 1.0);
-    assert!(matches!(frame.acts.as_slice(), [Act::Tray(id, TrayAction::Open)] if id == "notify-7"));
+    assert!(matches!(frame.acts.as_slice(), [Act::Tray(id, TrayAction::Click)] if id == "notify-7"));
     for cancel in [false, true] {
         let (mut d, start, _) = tray_dock("bottom", Lang::En);
         d.pointer_down(Button::Left, start, None);
@@ -200,14 +200,22 @@ fn tray_pin_tracks_live_icon_reorders_and_unpins_without_becoming_a_launcher() {
     let mut list = d.apps.clone();
     let data = &mut d.widgets.data;
     let active = data.get("tray").clone();
-    data.apply("tray:icon:c:\\chat.exe", serde_json::json!("new-picture"));
-    assert!(tray_pins::affects_strip("tray:icon:c:\\chat.exe", &d.settings.app_order, data));
-    assert!(!tray_pins::affects_strip("tray:icon:c:\\other.exe", &d.settings.app_order, data));
+    data.apply("tray:icon:notify-7", serde_json::json!("new-picture"));
+    assert!(tray_pins::affects_strip("tray:icon:notify-7", &d.settings.app_order, data));
+    assert!(!tray_pins::affects_strip("tray:icon:notify-8", &d.settings.app_order, data));
+    assert!(widgets::tray::picture(data, &active[2]).is_none());
+    assert!(data.apply("tray:icon:notify-7", serde_json::Value::Null));
+    assert!(widgets::tray::picture(data, &active[1]).is_none());
+    data.apply("tray:icon:notify-7", serde_json::json!("new-picture"));
     tray_pins::sync(&mut list, &d.settings.app_order, data);
     assert_eq!(list.len(), 4);
     data.apply("tray", serde_json::json!([]));
     tray_pins::sync(&mut list, &d.settings.app_order, data);
     assert_eq!(list.len(), 3);
+    // Windows gave the icon another id (an update of the app): its pin still finds it.
+    data.apply("tray", serde_json::json!([{"id":"notify-99","name":"Chat","exe":"C:\\Chat.exe"}]));
+    tray_pins::sync(&mut list, &d.settings.app_order, data);
+    assert_eq!(list.len(), 4);
     data.apply("tray", active);
     tray_pins::sync(&mut list, &d.settings.app_order, data);
     d.set_apps(list);
@@ -232,7 +240,7 @@ fn tray_pin_tracks_live_icon_reorders_and_unpins_without_becoming_a_launcher() {
 fn moving_a_tray_item_like_an_app_preserves_inactive_pins() {
     let (mut d, _, _) = tray_dock("bottom", Lang::En);
     d.widgets.close();
-    d.settings.app_order = vec![ID.into(), "a".into(), "tray-item:offline".into(), "b".into(), "c".into()];
+    d.settings.app_order = vec![ID.into(), "a".into(), "tray-item:other|offline".into(), "b".into(), "c".into()];
     let mut list = d.apps.clone();
     tray_pins::sync(&mut list, &d.settings.app_order, &d.widgets.data);
     d.set_apps(list);
@@ -243,7 +251,7 @@ fn moving_a_tray_item_like_an_app_preserves_inactive_pins() {
     d.pointer_down(Button::Left, start, None);
     d.pointer_move(end);
     let Some(Command::SaveOrder(order)) = d.pointer_up(Button::Left, end, &mut Fixed, 1.0) else { panic!("reorder") };
-    assert_eq!(order, ["a", "b", "tray-item:offline", ID, "c"]);
+    assert_eq!(order, ["a", "b", "tray-item:other|offline", ID, "c"]);
     assert!(d.pending_acts.is_empty());
 }
 
@@ -260,13 +268,35 @@ fn a_tray_item_removed_while_dragging_cannot_pin_the_next_item() {
 #[test]
 fn tray_order_survives_settings_reload_and_never_appears_in_start() {
     let (mut d, _, _) = tray_dock("bottom", Lang::En);
-    d.settings.app_order = vec![ID.into(), "tray-item:notify-8".into(), "a".into()];
+    d.settings.app_order = vec![ID.into(), "tray-item:chat|notify-8".into(), "a".into()];
     let (saved, _) = Settings::parse(&serde_json::to_string(&d.settings).unwrap());
     assert_eq!(saved.app_order, d.settings.app_order);
     let mut list = d.apps.clone();
     tray_pins::sync(&mut list, &saved.app_order, &d.widgets.data);
     tray_pins::sync(&mut list, &saved.app_order, &d.widgets.data);
     d.set_apps(list);
-    assert_eq!(d.apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), [ID, "tray-item:notify-8", "a", "b", "c"]);
+    assert_eq!(d.apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), [ID, "tray-item:chat|notify-8", "a", "b", "c"]);
     assert_eq!(d.start_pin_values().len(), 3);
+}
+
+#[test]
+fn legacy_tray_orders_migrate_without_losing_offline_or_sibling_icons() {
+    let (d, _, _) = tray_dock("bottom", Lang::En);
+    let mut order = vec!["a".into(), "tray-item:notify-7".into(), ID.into(), "tray-item:notify-8".into(), "tray-item:sleeping".into()];
+    tray_pins::migrate_order(&mut order, &d.widgets.data);
+    assert_eq!(order, ["a", ID, "tray-item:chat|notify-8", "tray-item:sleeping"]);
+    let mut list = Vec::new();
+    tray_pins::sync(&mut list, &order, &d.widgets.data);
+    assert_eq!(list.len(), 2);
+}
+
+#[test]
+fn old_registry_ids_resolve_to_the_live_icon_on_the_next_snapshot() {
+    let (mut d, _, _) = tray_dock("bottom", Lang::En);
+    let mut order = vec!["tray-item:old-reg".to_owned()];
+    assert!(!tray_pins::migrate_order(&mut order, &d.widgets.data));
+    d.widgets.data.apply("tray", serde_json::json!([{"id":"live:chat:1","registryId":"old-reg","exe":"Chat.exe"}]));
+    assert!(tray_pins::migrate_order(&mut order, &d.widgets.data));
+    assert_eq!(order, ["tray-item:chat|live:chat:1"]);
+    assert!(!tray_pins::migrate_order(&mut order, &d.widgets.data));
 }

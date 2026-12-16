@@ -6,7 +6,7 @@
 //! « Afficher les paroles » on: the card grows a line under the player with the current line of the track's synced
 //! lyrics (`Act::Lyrics`, LRCLIB), following the play position.
 //!
-//! Driven by `media:state` (media_smtc). Shown while a session has a track, hidden behind a fullscreen app. Drawn
+//! Driven by `media:state` (media_smtc). Shown while a session has a track, over every app but a game or fullscreen app in front (it goes behind those: `overlay::start_float_keeper`). Drawn
 //! on change, at each new lyrics line, and at 240 fps only while a long line slides.
 
 use std::hash::{Hash, Hasher};
@@ -84,11 +84,10 @@ use crate::lyrics::PauseFade;
 
 pub struct Island {
     pub panel: Panel,
+    pub suppressed: bool,
     pub data: Data,
     /// Art and text, CSS px in the window: a press there drags the island.
     grip: [f32; 4],
-    /// Hidden behind a fullscreen app.
-    pub suppressed: bool,
     /// A hand drag: the cursor and the card's position at the press (screen px).
     hold: Option<((i32, i32), (i32, i32))>,
     /// The held press moved the card (a drag, not a click).
@@ -157,7 +156,7 @@ impl Island {
         panel.sync_capture();
         // The music player stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, true);
-        Ok(Island { panel, data: Data::default(), grip: [0.0; 4], suppressed: false, dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
+        Ok(Island { panel, suppressed: false, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
     }
 
     pub fn carry(&mut self, cursor: (i32, i32)) {
@@ -199,7 +198,7 @@ impl Island {
 
     /// Show or hide for the current track and fullscreen state.
     pub fn sync_visible(&mut self) {
-        if self.has_track() && !self.suppressed {
+        if !self.suppressed && self.has_track() {
             self.panel.show();
         } else {
             self.panel.hide();
@@ -237,7 +236,9 @@ impl Island {
     pub fn window_event(&mut self, event: &WindowEvent) -> bool {
         if let WindowEvent::Moved(p) = event {
             self.panel.moved((p.x, p.y));
-            if self.dragged {
+            // Only a move by hand is saved (and checked against the dock): a resize on a new track or the large player
+            // also moves the window, and once sent the island back to the dock under it.
+            if self.dragged && self.hold.is_some() {
                 self.save_at = Some(Instant::now() + std::time::Duration::from_millis(80));
             }
             return false;
@@ -568,8 +569,8 @@ impl Island {
                 }
                 x += BTN + 2.0;
             }
-            // Corner: open the app that plays.
-            crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 15.0], &m, muted);
+            // Corner: open the app that plays, ending where the Next button starts (#159).
+            crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 11.0], &m, muted);
             // The grip: art and text.
             let gw = r[2] - CONTROLS;
             grip = [ui.at(r, 0.0, gw), r[1], gw, r[3]];

@@ -1,5 +1,6 @@
-//! Individual notification icons in the app strip. Persist only the stable tray ID in
-//! appOrder. The executable never becomes an app pin and never claims the app's windows.
+//! Individual notification icons in the app strip. appOrder keeps `tray-item:<app>|<tray id>`: the id tells the icons of
+//! one app apart, the app's name finds it again when Windows gives the icon another id (an update, a new session).
+//! The executable never becomes an app pin and never claims the app's windows.
 use super::*;
 use crate::widgets::{data::{Data, flag, text}, tray};
 use lucent_core::win32::tray_icons::Action as TrayAction;
@@ -11,10 +12,42 @@ pub(crate) fn enabled(order: &[String]) -> bool {
     order.iter().any(|id| id.starts_with(PREFIX))
 }
 
+/// The icon listed with this tray id.
 fn find<'a>(data: &'a Data, id: &str) -> Option<&'a Value> {
-    // A pin made before Explorer saved the icon can acquire a registry ID later.
-    tray::icons(data).find(|icon| text(icon, "id") == id
-        || id.strip_prefix("is:").is_some_and(|path| path.eq_ignore_ascii_case(text(icon, "exe"))))
+    tray::icons(data).find(|icon| text(icon, "id") == id)
+}
+
+/// The icon a pin (`<app>|<tray id>`) stands for now.
+fn pinned<'a>(data: &'a Data, pin: &str) -> Option<&'a Value> {
+    if let Some((app, id)) = pin.split_once('|') {
+        return find(data, id).or_else(|| {
+            let mut candidates = tray::icons(data).filter(|icon| tray::pin_name(icon) == app);
+            let one = candidates.next()?;
+            candidates.next().is_none().then_some(one)
+        });
+    }
+    find(data, pin).or_else(|| tray::icons(data).find(|icon| {
+        text(icon, "registryId") == pin || pin.strip_prefix("is:").is_some_and(|exe| text(icon, "exe").eq_ignore_ascii_case(exe))
+    }))
+}
+
+/// Leave offline pins untouched until Windows reports a matching live icon.
+pub(crate) fn migrate_order(order: &mut Vec<String>, data: &Data) -> bool {
+    if !order.iter().any(|key| key.starts_with(PREFIX) && !key.contains('|')) { return false; }
+    let mut changed = false;
+    for key in order.iter_mut() {
+        let Some(pin) = key.strip_prefix(PREFIX).filter(|p| !p.is_empty() && !p.contains('|')) else { continue };
+        if let Some(icon) = pinned(data, pin) {
+            let id = text(icon, "id");
+            if !id.is_empty() {
+                changed = true;
+                *key = format!("{PREFIX}{}|{id}", tray::pin_name(icon));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if changed { order.retain(|key| !key.starts_with(PREFIX) || seen.insert(key.clone())); }
+    changed
 }
 
 /// An animated tray icon should not refresh every app on the dock unless that icon is pinned.
@@ -22,9 +55,9 @@ pub(crate) fn affects_strip(topic: &str, order: &[String], data: &Data) -> bool 
     if topic == "tray" {
         return enabled(order);
     }
-    let Some(exe) = topic.strip_prefix("tray:icon:") else { return false };
-    order.iter().filter_map(|key| key.strip_prefix(PREFIX)).any(|id| {
-        find(data, id).is_some_and(|icon| text(icon, "exe").eq_ignore_ascii_case(exe))
+    let Some(id) = topic.strip_prefix("tray:icon:") else { return false };
+    order.iter().filter_map(|key| key.strip_prefix(PREFIX)).any(|pin| {
+        pinned(data, pin).is_some_and(|icon| text(icon, "id") == id)
     })
 }
 
@@ -36,12 +69,14 @@ fn icon_key(data: &Data, icon: &Value) -> String {
 /// A stopped service disappears but retains its slot when its icon comes back.
 pub(crate) fn sync(apps: &mut Vec<AppEntry>, order: &[String], data: &Data) {
     apps.retain(|a| !a.id.starts_with(PREFIX));
+    let mut shown: Vec<&str> = Vec::new();
     for key in order {
-        let Some(id) = key.strip_prefix(PREFIX) else { continue };
-        let Some(icon) = find(data, id) else { continue };
-        if id.is_empty() || apps.iter().any(|a| &a.id == key) {
+        let Some(icon) = key.strip_prefix(PREFIX).and_then(|pin| pinned(data, pin)) else { continue };
+        let id = text(icon, "id");
+        if id.is_empty() || shown.contains(&id) {
             continue;
         }
+        shown.push(id);
         let name = text(icon, "name");
         apps.push(AppEntry {
             id: key.clone(),
@@ -56,18 +91,20 @@ pub(crate) fn sync(apps: &mut Vec<AppEntry>, order: &[String], data: &Data) {
 pub(super) struct TrayPress {
     id: String,
     at: (f32, f32),
+    cursor: (f32, f32),
     dragging: bool,
 }
 
 impl Dock {
-    pub(super) fn press_tray(&mut self, p: (f32, f32)) -> bool {
-        let Some(id) = tray::hit(&self.widgets, &self.size, self.rtl(), p) else { return false };
-        self.tray_press = Some(TrayPress { id, at: self.groups.cursor, dragging: false });
+    pub(super) fn press_tray(&mut self, p: (f32, f32), screen: (f32, f32)) -> bool {
+        let Some(id) = tray::hit(&self.widgets, &self.size, &self.settings.tray_icon_size, self.rtl(), p) else { return false };
+        self.tray_press = Some(TrayPress { id, at: screen, cursor: screen, dragging: false });
         true
     }
 
     pub(super) fn move_tray(&mut self, p: (f32, f32)) -> bool {
         let Some(press) = &mut self.tray_press else { return false };
+        press.cursor = p;
         if !press.dragging && (p.0 - press.at.0).hypot(p.1 - press.at.1) > drag::START_PX {
             press.dragging = true;
             self.mag.reset();
@@ -89,18 +126,24 @@ impl Dock {
 
     fn tray_drop_command(&mut self, press: TrayPress, p: (f32, f32)) -> Option<Command> {
         if !press.dragging {
-            if tray::hit(&self.widgets, &self.size, self.rtl(), self.unfold(p)).as_deref() == Some(&press.id) {
-                self.pending_acts.push(Act::Tray(press.id, TrayAction::Open));
-                self.widgets.close();
+            if tray::hit(&self.widgets, &self.size, &self.settings.tray_icon_size, self.rtl(), self.unfold(p)).as_deref() == Some(&press.id) {
+                match find(&self.widgets.data, &press.id).filter(|icon| flag(icon, "hasMenu")) {
+                    // The app answers clicks on its icon: a real one, the card staying for a double click.
+                    Some(icon) => self.pending_acts.push(tray::click_action(&mut self.last_tray_click, icon)),
+                    None => {
+                        self.pending_acts.push(Act::Tray(press.id, TrayAction::Open));
+                        self.widgets.close();
+                    }
+                }
             }
             return None;
         }
         let slot = self.pin_destination(p)?;
         let icon = find(&self.widgets.data, &press.id)?;
-        let key = format!("{PREFIX}{}", press.id);
+        let key = format!("{PREFIX}{}|{}", tray::pin_name(icon), press.id);
         // Keep the relative order of hidden pins. Rank only the previously unranked prefix.
         let mut order = self.settings.app_order.clone();
-        order.retain(|v| v != &key);
+        order.retain(|v| v != &key && !self.stands_for(v, &press.id));
         for app in self.apps.iter().take(slot) {
             if app.id != key && !order.contains(&app.id) {
                 order.push(app.id.clone());
@@ -112,12 +155,13 @@ impl Dock {
         Some(Command::TrayOrder { order, compact: tray::pin_name(icon) })
     }
 
-    pub(super) fn tray_dragging(&self) -> bool {
+    pub(crate) fn tray_dragging(&self) -> bool {
         self.tray_press.as_ref().is_some_and(|press| press.dragging)
     }
 
     pub(super) fn paint_tray_drag(&self, p: &mut Painter, m: &mut dyn Measure) {
         use widgets::ui::{GREEN, RED, glyph};
+        use crate::ui::paint::Align;
 
         let Some(press) = &self.tray_press else { return };
         let icon = find(&self.widgets.data, &press.id);
@@ -140,7 +184,7 @@ impl Dock {
         if w < size + 50.0 || self.screen.1 < h + 20.0 { return; }
 
         // Follow the captured cursor in window coordinates, clear of the insertion line.
-        let (mx, my) = self.groups.cursor;
+        let (mx, my) = press.cursor;
         let [px, py, pw, ph] = self.screen_pill();
         let (x, y) = if self.side() {
             let x = if self.settings.position == "left" { (mx + 16.0).max(px + pw + 10.0) }
@@ -188,28 +232,33 @@ impl Dock {
     }
 
     pub(super) fn click_tray(&mut self, key: &str) -> bool {
-        let Some(id) = key.strip_prefix(PREFIX) else { return false };
-        if let Some(icon) = find(&self.widgets.data, id) {
+        let Some(pin) = key.strip_prefix(PREFIX) else { return false };
+        if let Some(icon) = pinned(&self.widgets.data, pin) {
             self.pending_acts.push(tray::click_action(&mut self.last_tray_click, icon));
         }
         true
     }
 
     pub(super) fn tray_menu(&mut self, key: &str, m: &mut dyn Measure, s: f32) -> bool {
-        let Some(id) = key.strip_prefix(PREFIX) else { return false };
-        if let Some(icon) = find(&self.widgets.data, id) {
-            self.open_popup(Act::TrayMenu(id.to_owned(), tray::pin_name(icon), true, flag(icon, "hasMenu")), m, s);
+        let Some(pin) = key.strip_prefix(PREFIX) else { return false };
+        if let Some(icon) = pinned(&self.widgets.data, pin) {
+            self.open_popup(Act::TrayMenu(text(icon, "id").to_owned(), tray::pin_name(icon), true, flag(icon, "hasMenu")), m, s);
         }
         true
     }
 
+    /// Whether the appOrder entry `key` is the pin of the icon listed as `id`.
+    fn stands_for(&self, key: &str, id: &str) -> bool {
+        key.strip_prefix(PREFIX).and_then(|pin| pinned(&self.widgets.data, pin)).is_some_and(|icon| text(icon, "id") == id)
+    }
+
     pub(super) fn tray_on_strip(&self, id: &str) -> bool {
-        self.settings.app_order.iter().any(|v| v.strip_prefix(PREFIX) == Some(id))
+        self.settings.app_order.iter().any(|v| self.stands_for(v, id))
     }
 
     pub(super) fn unpin_tray(&self, id: &str, pin: &str) -> Command {
         let mut order = self.settings.app_order.clone();
-        order.retain(|v| v.strip_prefix(PREFIX) != Some(id));
+        order.retain(|v| !self.stands_for(v, id));
         Command::TrayOrder { order, compact: pin.to_owned() }
     }
 

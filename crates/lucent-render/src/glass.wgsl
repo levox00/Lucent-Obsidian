@@ -189,13 +189,11 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     let spikes = musicCrest(x);
     let env = 0.15 + 0.85 * exp(-pow(abs(x) / (0.38 * hp.x), 2.0));
     let ends = smoothstep(hp.x, hp.x - 1.5 * hp.y, abs(x));
-    // Levels off at 18 px: the window has 23 px of room above the glass, and a louder song was cut flat at its top.
-    let raw = amp * 30.0 * spikes * env * ends;
-    // Raise the centre first. Applying this after tanh also keeps a loud
-    // opening beat at maximum sensitivity from jumping to the height limit.
+    // The host bounds the crest in CSS pixels. Preserve the centre-first entrance
+    // and let leaveCaptionRoom reduce the height underneath pop-out lyrics.
     let delay = 0.26 * clamp(abs(x) / max(hp.x, 1.0), 0.0, 1.0);
     let rise = smoothstep(delay, 0.74 + delay, cu.wave_rise);
-    return rise * dpr * 18.0 * tanh(clamp(raw / 18.0, 0.0, 8.0));
+    return rise * dpr * amp * spikes * env * ends;
 }
 
 // Keep both the cursor and strong beats away from visible text. Release the

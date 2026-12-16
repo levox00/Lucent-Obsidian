@@ -37,6 +37,13 @@ pub struct Quad {
 }
 
 impl Quad {
+    pub fn liquid_light(mut self, center: [f32; 2], radius: f32, rim: Rgba, shade: Rgba) -> Quad {
+        self.stops = [4.0, center[0], center[1], radius.max(0.001)];
+        self.fill[1] = rim;
+        self.fill[2] = shade;
+        self
+    }
+
     /// A crisp, flat-filled rectangle.
     pub fn new(x: f32, y: f32, w: f32, h: f32, fill: Rgba) -> Quad {
         Quad {

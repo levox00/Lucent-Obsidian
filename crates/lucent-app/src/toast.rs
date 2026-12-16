@@ -25,7 +25,7 @@ use crate::widgets::ui::{AMBER, glyph, inside};
 
 const MAX_VISIBLE: usize = 3;
 const DEFAULT_MS: u64 = 8000;
-const W: f32 = 360.0;
+pub const W: f32 = 360.0;
 const RADIUS: f32 = 20.0;
 /// Card padding; inner radii are `RADIUS - INSET` (concentric).
 const INSET: f32 = 12.0;
@@ -42,7 +42,7 @@ pub struct Toast {
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
-    /// calendar | ai | revenue | renewal | system | prayer, plus success / warning for results and failures.
+    /// calendar | ai | revenue | renewal | system | prayer | track, plus success / warning for results and failures.
     pub kind: Option<String>,
     pub action_label: Option<String>,
     pub action: Option<ToastAction>,
@@ -88,6 +88,7 @@ fn kind_mark(kind: Option<&str>, accent: Rgba) -> (char, Rgba) {
         "ai" => (glyph::PULSE, rgba(0xD9, 0x77, 0x57, 1.0)),
         "revenue" => (glyph::UP, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "renewal" => (glyph::REFRESH, AMBER),
+        "track" => (glyph::MUSIC, accent),
         "prayer" => (glyph::MOON, oklch(0.80, 0.12, 85.0, 1.0)),
         "success" => (glyph::CHECK, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "warning" => (glyph::WARNING, AMBER),
@@ -355,6 +356,7 @@ impl Toasts {
             match acted {
                 Some(Some(ToastAction::Open { target })) => ui.act(Act::OpenTarget(target)),
                 Some(Some(ToastAction::Window { label })) if label == "settings" => ui.act(Act::LucentSettings),
+                Some(Some(ToastAction::Window { label })) if label == "admin-keys" => ui.act(Act::UpdateAdminKeys),
                 _ => {}
             }
             // Any click on the card ends it (the buttons included, once they ran).
