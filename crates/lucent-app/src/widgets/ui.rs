@@ -1146,3 +1146,38 @@ mod legacy_icons {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod pointer {
+    use super::*;
+    use crate::i18n::Lang;
+
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+            [49.0, 16.0]
+        }
+        fn has_icons(&self) -> bool {
+            true
+        }
+    }
+
+    pub(crate) fn with_ui<T>(input: &mut Input, lang: Lang, f: impl FnOnce(&mut Ui) -> T) -> T {
+        let parts = crate::widgets::CxParts {
+            settings: &Default::default(),
+            theme: &crate::ui::theme::theme("dark", ""),
+            size: &crate::ui::theme::size("medium"),
+            lang,
+            now: chrono::Local::now(),
+            card_radius: 14.0,
+            icons: &Default::default(),
+            pictures: &Default::default(),
+        };
+        let data = crate::widgets::Data::default();
+        let cx = parts.cx(&data, "media");
+        let mut p = Painter::new(1.0, (400.0, 400.0));
+        let out = f(&mut Ui::new(&mut p, &mut Fixed, input, &mut Vec::new(), &cx, 1.0));
+        input.end_frame();
+        out
+    }
+}

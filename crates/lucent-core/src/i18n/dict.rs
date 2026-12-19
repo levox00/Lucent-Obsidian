@@ -101,6 +101,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.lyricsOutlineThickness", "Lyrics outline thickness", "Épaisseur du contour des paroles"),
     ("ai.usageLimit", "Usage limit", "Limite d’utilisation"),
     ("ai.noUsageWindows", "No usage window reported", "Aucune période d’utilisation communiquée"),
+    ("modules.allOn", "Turn all on", "Tout activer"),
     ("settings.appPreviewControls", "App controls", "Commandes des applications"),
     ("settings.appPreviewControlsHint", "Show media and Discord call controls in window previews and right-click menus when available.", "Affiche les commandes multimédias et celles des appels Discord dans les aperçus et les menus contextuels, si disponibles."),
     ("preview.actionUnavailable", "The app no longer accepts this command", "L'application n'accepte plus cette commande"),

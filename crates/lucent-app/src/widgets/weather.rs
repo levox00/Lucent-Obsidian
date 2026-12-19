@@ -154,14 +154,20 @@ impl DockWidget for Weather {
             ui.quad(Quad::new(r[0], y, r[2], 66.0, card).radius(8.0));
             let n = hours.len().min(7);
             let cw = (r[2] - 8.0) / 7.0;
+            // Prefer a short hour across the row if full times would clip. Keep invalid times blank.
+            let times: Vec<_> = hours.iter().take(n).map(|h| NaiveDateTime::parse_from_str(text(h, "time"), "%Y-%m-%dT%H:%M").ok()).collect();
+            let mut labels: Vec<_> = times.iter().map(|t| t.as_ref().map(|t| format::time(cx.lang, &cx.settings.time_format, t)).unwrap_or_default()).collect();
+            if labels.iter().skip(1).any(|l| ui.measure(l, 11.0, 450) > cw - 4.0) {
+                for (label, time) in labels.iter_mut().zip(&times) {
+                    if let Some(t) = time {
+                        *label = format::hour(cx.lang, &cx.settings.time_format, chrono::Timelike::hour(t));
+                    }
+                }
+            }
             for (i, h) in hours.iter().take(n).enumerate() {
                 let x = r[0] + 4.0 + i as f32 * cw;
-                let label = if i == 0 {
-                    cx.t("weather.now").to_string()
-                } else {
-                    NaiveDateTime::parse_from_str(text(h, "time"), "%Y-%m-%dT%H:%M").map(|t| format::time(cx.lang, &cx.settings.time_format, &t)).unwrap_or_default()
-                };
-                ui.label_ltr(&label, 11.0, if i == 0 { 650 } else { 450 }, x, cw, y + 13.0, Align::Center, muted);
+                let label = if i == 0 { cx.t("weather.now") } else { labels[i].as_str() };
+                ui.label_ltr(label, 11.0, if i == 0 { 650 } else { 450 }, x, cw, y + 13.0, Align::Center, muted);
                 weather_glyph(ui, code(h), true, x + cw / 2.0, y + 33.0, 16.0);
                 ui.label_ltr(&deg(num(h, "temp")), 11.0, 600, x, cw, y + 54.0, Align::Center, text_c);
             }
