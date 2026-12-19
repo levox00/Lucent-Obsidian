@@ -1235,6 +1235,12 @@ pub fn file_preview_png(path: &str, thumbnail: bool) -> Option<Vec<u8>> {
     result
 }
 
+const LAUNCHER_ICON_PX: u32 = 64;
+
+fn launcher_icon_key(key: &str) -> bool {
+    key.starts_with(APPS_FOLDER_PREFIX) || key.as_bytes().last_chunk::<4>().is_some_and(|ext| ext.eq_ignore_ascii_case(b".exe"))
+}
+
 /// Shell artwork on the STA thread. For media the shell falls back to the file icon.
 fn shell_image_png(parsing_name: &str, thumbnail: bool) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::SIZE;
@@ -1244,7 +1250,7 @@ fn shell_image_png(parsing_name: &str, thumbnail: bool) -> Option<Vec<u8>> {
     let wname = wide(parsing_name);
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wname.as_ptr()), None::<&IBindCtx>).ok()?;
-        let edge = if thumbnail { 128 } else { 64 };
+        let edge = if thumbnail { 128 } else { LAUNCHER_ICON_PX as i32 };
         let flags = if thumbnail { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY };
         let bmp = factory.GetImage(SIZE { cx: edge, cy: edge }, flags).ok()?;
         let mut bm = BITMAP::default();
@@ -1287,14 +1293,48 @@ fn shell_image_png(parsing_name: &str, thumbnail: bool) -> Option<Vec<u8>> {
             p[2] = b;
         }
         let img = image::RgbaImage::from_raw(w as u32, h as u32, px)?;
+        let img = if !thumbnail && launcher_icon_key(parsing_name) { trim_launcher_icon(img) } else { img };
         let mut png = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(png)
     }
 }
 
-/// `%APPDATA%\lucent\icon_cache\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
-/// key includes its modification time, so a reinstalled app's new icon is picked up.
+/// The shell sometimes centres a small raster on a transparent square with a thin frame.
+/// Crop only a small, centred mark. Opaque tiles and sparse full-size line art keep their original bounds.
+fn trim_launcher_icon(img: image::RgbaImage) -> image::RgbaImage {
+    let n = LAUNCHER_ICON_PX;
+    if img.dimensions() != (n, n) {
+        return img;
+    }
+    let interior = n / 16..n - n / 16;
+    let centre = n / 4..n - n / 4;
+    let (mut left, mut top, mut right, mut bottom) = (n, n, 0, 0);
+    let mut ink = 0u32;
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] <= 8 || !interior.contains(&x) || !interior.contains(&y) {
+            continue;
+        }
+        if !centre.contains(&x) || !centre.contains(&y) {
+            return img;
+        }
+        ink += 1;
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    // Leave isolated specks, artwork covering at least 15%, and off-centre badges alone.
+    if ink < 48 || ink * 100 >= n * n * 15 || (left + right).abs_diff(n) > 4 || (top + bottom).abs_diff(n) > 4 {
+        return img;
+    }
+    let margin = left.min(top).min(n - right).min(n - bottom);
+    let side = n - 2 * margin;
+    if side < 12 { return img; }
+    image::imageops::crop_imm(&img, margin, margin, side, side).to_image()
+}
+
+/// A file key includes its modification time, so a reinstalled app's new icon is picked up.
 fn disk_icon_path(key: &str) -> Option<PathBuf> {
     let mtime = std::fs::metadata(key)
         .and_then(|m| m.modified())
@@ -1302,13 +1342,18 @@ fn disk_icon_path(key: &str) -> Option<PathBuf> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let dir = crate::storage::db::data_dir().join("icon_cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(disk_icon_name(key, mtime)))
+}
+
+fn disk_icon_name(key: &str, mtime: u64) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in key.to_ascii_lowercase().bytes().chain(mtime.to_le_bytes()) {
         hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
     }
-    let dir = crate::storage::db::data_dir().join("icon_cache");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{hash:016x}.png")))
+    // Bypass old padded PNGs without discarding unrelated cached icons.
+    if launcher_icon_key(key) { format!("{hash:016x}-trim{LAUNCHER_ICON_PX}.png") } else { format!("{hash:016x}.png") }
 }
 
 /// Data URL for an icon key (file path, or `hwnd:<n>`), served from the bounded LRU cache.
@@ -1356,13 +1401,10 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
     } else {
         let path = key.to_string();
         let png = with_com(move || {
-            let packaged = path.starts_with(APPS_FOLDER_PREFIX);
-            if packaged || path.to_ascii_lowercase().ends_with(".exe") {
-                if let Some(png) = shell_image_png(&path, false) {
-                    return Some(png);
-                }
+            if launcher_icon_key(&path) && let Some(png) = shell_image_png(&path, false) {
+                return Some(png);
             }
-            let icon = if packaged {
+            let icon = if path.starts_with(APPS_FOLDER_PREFIX) {
                 shell_item_icon(&path)
             } else if is_shortcut(&path) {
                 shortcut_target_icon(&path).or_else(|| file_icon(&path))
@@ -2146,6 +2188,46 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_icon_trims_small_centred_images_in_the_64px_shell_bitmap() {
+        for (start, frame) in [(20, true), (24, false)] {
+            let square = image::RgbaImage::from_fn(64, 64, |x, y| {
+                let edge = x == 0 || y == 0 || x == 63 || y == 63;
+                let mark = start..64 - start;
+                if (frame && edge) || (mark.contains(&x) && mark.contains(&y)) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0; 4]) }
+            });
+            let expected = 64 - start * 2;
+            let icon = trim_launcher_icon(square);
+            assert_eq!(icon.dimensions(), (expected, expected));
+            assert!(icon.pixels().all(|p| p[3] == 255));
+        }
+    }
+
+    #[test]
+    fn launcher_icon_preserves_ordinary_tiles_line_art_badges_and_empty_images() {
+        let mark = image::Rgba([255; 4]);
+        let clear = image::Rgba([0; 4]);
+        let cases = [
+            image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 100, 250, 255])),
+            image::RgbaImage::from_fn(64, 64, |x, y| if (16..48).contains(&x) && (16..48).contains(&y) { mark } else { clear }),
+            image::RgbaImage::from_fn(64, 64, |x, y| if x == y { mark } else { clear }),
+            image::RgbaImage::from_fn(64, 64, |x, y| if (16..32).contains(&x) && (16..32).contains(&y) { mark } else { clear }),
+            image::RgbaImage::new(64, 64),
+        ];
+        for img in cases {
+            assert_eq!(trim_launcher_icon(img.clone()), img);
+        }
+    }
+
+    #[test]
+    fn launcher_icon_cache_versions_only_shell_app_images() {
+        assert!(disk_icon_name("Example.EXE", 12).ends_with("-trim64.png"));
+        assert!(disk_icon_name(r"shell:AppsFolder\Example!App", 0).ends_with("-trim64.png"));
+        assert_eq!(disk_icon_name("Example.EXE", 12), disk_icon_name("example.exe", 12));
+        assert_ne!(disk_icon_name("example.exe", 12), disk_icon_name("example.exe", 13));
+        assert_eq!(disk_icon_name("example.lnk", 12).len(), 16 + ".png".len());
+    }
 
     #[test]
     fn only_ordinary_shortcut_launches_use_the_default_shell_verb() {

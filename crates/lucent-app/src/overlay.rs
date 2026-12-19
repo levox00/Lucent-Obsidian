@@ -754,12 +754,25 @@ pub fn keep_on_top(hwnd: HWND, on: bool) {
 static NOTCH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static NOTCH_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the compact notch wants clicks to pass through independently of game mode.
+/// The float keeper reapplies this choice after every fullscreen check.
+static NOTCH_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn mark_notch(hwnd: HWND, on: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if on {
+        NOTCH_PASS.store(false, Relaxed);
         NOTCH.store(hwnd.0 as isize, Relaxed);
     } else {
         let _ = NOTCH.compare_exchange(hwnd.0 as isize, 0, Relaxed, Relaxed);
+    }
+}
+
+pub fn set_notch_pass(hwnd: HWND, pass: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if NOTCH.load(Relaxed) == hwnd.0 as isize {
+        NOTCH_PASS.store(pass, Relaxed);
+        set_click_through(hwnd, pass || notch_over_game());
     }
 }
 
@@ -785,7 +798,7 @@ fn notch_may_cover(game: bool, exclusive: bool, since: &mut Option<std::time::In
 fn notch_lets_clicks_through(on: bool) {
     let notch = HWND(NOTCH.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
     if !notch.is_invalid() {
-        set_click_through(notch, on);
+        set_click_through(notch, on || NOTCH_PASS.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
 

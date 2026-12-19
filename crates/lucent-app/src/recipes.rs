@@ -125,6 +125,7 @@ fn appearance(raw: &Map<String, Value>) -> Map<String, Value> {
             "adaptiveKeepStretched" | "adaptiveSplitStretch" | "hideIdleMedia" | "ambianceCover"
             | "glassBulge"
             | "iconMagnify"
+            | "iconMagnifyInPlace"
             | "clearMode"
             | "musicAmbiance"
             | "autoHideDock"
@@ -400,7 +401,8 @@ mod tests {
         // A new Settings field needs a portable validator or an explicit local-only decision.
         // Profiles carry machine configuration and app data separately.
         let local = [
-            "legacyMode", "legacyBackup", "widgetOptions", "dynamicNotch", "desktopDoubleClickIcons", "appAttentionFlash",
+            "legacyMode", "legacyBackup", "widgetOptions", "dynamicNotch", "notchLocked",
+            "desktopDoubleClickIcons", "appAttentionFlash", "appAttentionStyle",
             "floatingDockAnchor", "dockSnap", "perMonitorMedia", "winKeyOpensSearch", "autoBalanceSearch",
             "monitor", "monitorPinned", "taskbarMode", "dockAllMonitors", "glassAllMonitors", "desktopFolderGrid",
             "desktopFolderSpacing", "desktopFolderSize", "lockBarSize", "gpuPreference",
@@ -427,6 +429,9 @@ mod tests {
             size: "66/14".into(),
             theme: "old-cobalt".into(),
             adaptive_bar: true,
+            icon_magnify_in_place: true,
+            app_attention_style: "bounce".into(),
+            notch_locked: true,
             dock_offset: 23.0,
             app_preview_controls: false,
             fullscreen_dwell_reveal: true,
@@ -458,6 +463,9 @@ mod tests {
         assert!(bundle.pinned_apps.is_none() && bundle.screen_settings.is_none());
         assert!(file["settings"].get("startButtonImagePath").is_none());
         assert!(file["settings"].get("customCss").is_none());
+        assert_eq!(file["settings"]["iconMagnifyInPlace"], true);
+        assert!(file["settings"].get("notchLocked").is_none());
+        assert!(file["settings"].get("appAttentionStyle").is_none());
         assert_ne!(file["layout"][0]["instanceId"].as_str().unwrap(), items[0].instance);
         let mut current = Settings::default();
         imported.apply(&mut current).unwrap();
@@ -465,6 +473,9 @@ mod tests {
         assert_eq!(current.theme, "old-cobalt");
         assert_eq!(current.dock_offset, 23.0);
         assert!(current.adaptive_bar);
+        assert!(current.icon_magnify_in_place);
+        assert!(!current.notch_locked);
+        assert_eq!(current.app_attention_style, "flash");
         assert!(!current.app_preview_controls);
         assert!(current.fullscreen_dwell_reveal);
         assert!(!current.hide_on_fullscreen);

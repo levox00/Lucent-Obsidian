@@ -9,6 +9,8 @@
 //! Desktop widgets (`desk`, the « Widgets du bureau » menu): a large card showing the widget's flyout view (the photo
 //! frame: its picture), kept at the bottom of the window stack, so it shows on the desktop and under every app.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
@@ -167,6 +169,87 @@ fn slot_at(slots: &[[f32; 4]], x: f32) -> Option<usize> {
     slots.iter().enumerate().min_by(|a, b| (a.1[0] + a.1[2] / 2.0 - x).abs().total_cmp(&(b.1[0] + b.1[2] / 2.0 - x).abs())).map(|(i, _)| i)
 }
 
+/// Side of the locked notch's padlock button, CSS px.
+const PADLOCK: f32 = 24.0;
+
+/// Where the cursor is, for a locked notch.
+const AWAY: u8 = 0;
+const ON_NOTCH: u8 = 1;
+const ON_BUTTON: u8 = 2;
+
+/// A window the mouse goes through hears nothing of it: a thread watches the cursor while the notch is locked, and
+/// takes the clicks back over the padlock and the music buttons only. It ends with the last `Arc` (unlocked, or the notch gone).
+struct Padlock {
+    /// The closed notch, then its padlock and its back / play-pause (the cover) / forward buttons, physical px from the
+    /// window's corner.
+    rects: parking_lot::Mutex<[[f32; 4]; 5]>,
+    over: AtomicU8,
+}
+
+impl Padlock {
+    fn watch(panel: &Panel) -> Option<Arc<Padlock>> {
+        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 5]), over: AtomicU8::new(AWAY) });
+        let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd.0 as isize);
+        std::thread::Builder::new().name("lucent-padlock".into()).spawn(move || {
+            let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+            while let Some(lock) = weak.upgrade() {
+                let shown = !crate::overlay::notch_over_game() && crate::overlay::is_visible(hwnd);
+                let at = if shown { crate::overlay::cursor().zip(crate::overlay::actual_rect(hwnd)) } else { None };
+                let over = at.map_or(AWAY, |(p, r)| zone(&lock.rects.lock(), ((p.0 - r.left) as f32, (p.1 - r.top) as f32)));
+                // Window styles are applied on the UI thread, so a last poll cannot undo an unlock or touch a recycled HWND.
+                if lock.over.swap(over, Ordering::Relaxed) != over {
+                    let Some(w) = window.upgrade() else { return };
+                    w.request_redraw();
+                }
+                drop(lock);
+                std::thread::sleep(Duration::from_millis(if !shown { 150 } else if over == AWAY { 40 } else { 8 }));
+            }
+        }).ok()?;
+        Some(lock)
+    }
+}
+
+fn zone(rects: &[[f32; 4]; 5], p: (f32, f32)) -> u8 {
+    let on = |r: &[f32; 4]| crate::widgets::ui::inside(*r, p);
+    if rects[1..].iter().any(on) { ON_BUTTON } else if on(&rects[0]) { ON_NOTCH } else { AWAY }
+}
+
+fn lock_button(r: [f32; 4]) -> [f32; 4] {
+    [r[0] + (r[2] - PADLOCK) / 2.0, r[1] + (r[3] - PADLOCK) / 2.0, PADLOCK, PADLOCK]
+}
+
+fn lock_zones(pill: [f32; 4], media: [[f32; 4]; 3], closed: bool, scale: f32) -> [[f32; 4]; 5] {
+    // Ignore controls until the collapsing card reaches its final position.
+    let [lock, back, toggle, fwd] = if closed { [lock_button(pill), media[0], media[1], media[2]] } else { [[0.0; 4]; 4] };
+    [pill, lock, back, toggle, fwd].map(|r| r.map(|v| v * scale))
+}
+
+/// The exact painted hit boxes are also used by the locked notch's click-through watcher.
+fn notch_media_buttons(ui: &mut Ui, r: [f32; 4], playing: bool, thumb: &str) -> [[f32; 4]; 3] {
+    use crate::widgets::ui::glyph;
+    let cy = r[1] + r[3] / 2.0;
+    let ink = ui.cx.theme.text;
+    let [back, toggle, fwd] = [4.0, 27.0, 52.0].map(|x| [ui.at(r, x, 22.0), cy - 11.0, 22.0, 22.0]);
+    if ui.icon_button(back, glyph::PREV, 10.0, ink, None) {
+        ui.act(Act::Media(MediaCommand::Previous));
+    }
+    if ui.icon_button(fwd, glyph::NEXT, 10.0, ink, None) {
+        ui.act(Act::Media(MediaCommand::Next));
+    }
+    let art = [ui.at(r, 28.0, 20.0), cy - 10.0, 20.0, 20.0];
+    if thumb.is_empty() || !ui.picture(&crate::island::cover_key(thumb), thumb, art, true, 6.0) {
+        ui.music_note(art, ui.cx.theme.muted);
+    }
+    if ui.hovered(toggle) {
+        ui.quad(Quad::new(art[0], art[1], art[2], art[3], [0.0, 0.0, 0.0, 0.5]).radius(6.0));
+        ui.glyph(if playing { glyph::PAUSE } else { glyph::PLAY }, 10.0, art[0] + 10.0, cy, [1.0; 4]);
+    }
+    if ui.clicked(toggle) {
+        ui.act(Act::Media(MediaCommand::TogglePlayPause));
+    }
+    [back, toggle, fwd]
+}
+
 pub struct Pinned {
     pub panel: Panel,
     pub item: Item,
@@ -191,8 +274,9 @@ pub struct Pinned {
     pages: Vec<(Item, Box<dyn DockWidget>)>,
     /// This PC has a battery (else the notch shows the first Bluetooth device's charge).
     pc_battery: bool,
-    /// The notch's lock: it stays closed under the cursor.
-    locked: bool,
+    /// The notch's lock (`Settings::notch_locked`): it stays closed and the mouse goes through it, but for the padlock and the music buttons.
+    pub locked: bool,
+    padlock: Option<Arc<Padlock>>,
     /// The open notch's tab: 0 the pages, 1 the file shelf.
     tab: usize,
     shelf: Box<dyn DockWidget>,
@@ -305,7 +389,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -336,6 +420,18 @@ impl Pinned {
         self.press = None;
         self.drag_page = None;
         self.panel.redraw();
+    }
+
+    /// A locked notch stays compact, while its padlock and transport controls remain interactive.
+    pub fn set_locked(&mut self, on: bool) {
+        self.locked = on;
+        self.save_at = Some(Instant::now());
+        self.padlock = None;
+        self.panel.input = Default::default();
+        self.keys_page = None;
+        self.sync_keyboard();
+        self.close_notch();
+        crate::overlay::set_notch_pass(self.panel.hwnd, self.notch && on);
     }
 
     /// Every widget it holds: the page on screen first.
@@ -415,6 +511,8 @@ impl Pinned {
 
     /// Back to a normal card `c` CSS px, under where the notch showed.
     fn release_notch(&mut self, c: (f32, f32)) {
+        self.padlock = None;
+        crate::overlay::set_click_through(self.panel.hwnd, false);
         let s = self.panel.scale;
         let x = self.panel.card_rect()[0] - crate::dock::PAD;
         let pos = (self.panel.pos.0 + (x as f64 * s).round() as i32, self.panel.pos.1 + (TUCK as f64 * s).round() as i32);
@@ -497,6 +595,27 @@ impl Pinned {
     }
 
     pub fn event(&mut self, event: &WindowEvent) -> Out {
+        // While locked, no page can be detached, scrolled or carried away. An active game always gets the mouse.
+        if self.notch && (self.locked || crate::overlay::notch_over_game())
+            && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. })
+        {
+            if crate::overlay::notch_over_game() || matches!(event, WindowEvent::MouseInput { button: MouseButton::Right, .. } | WindowEvent::MouseWheel { .. }) {
+                return Out::None;
+            }
+            // The move that brought the cursor here may have gone through the window.
+            if matches!(event, WindowEvent::MouseInput { .. }) {
+                let Some((p, r)) = crate::overlay::cursor().zip(crate::overlay::actual_rect(self.panel.hwnd)) else {
+                    self.panel.input.cancel_press();
+                    return Out::None;
+                };
+                let s = self.panel.scale as f32;
+                self.panel.input.cursor = ((p.0 - r.left) as f32 / s, (p.1 - r.top) as f32 / s);
+            }
+            if self.panel.window_event(event, None) {
+                self.panel.redraw();
+            }
+            return Out::None;
+        }
         match event {
             WindowEvent::Moved(p) => {
                 self.panel.moved((p.x, p.y));
@@ -549,7 +668,7 @@ impl Pinned {
                         self.panel.input.down = false;
                         self.panel.input.press_at = None;
                         self.panel.input.press = None;
-                    } else if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX && !(self.notch && self.locked) {
+                    } else if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX {
                         // Carried away: a normal card while it moves (let go in the zone, it hangs again).
                         if self.notch {
                             self.unnotch_for_drag();
@@ -654,12 +773,26 @@ impl Pinned {
         use crate::ui::paint::Align;
         use crate::widgets::data::{list, text};
         use crate::widgets::ui::glyph;
+        if self.locked && self.padlock.is_none() {
+            self.padlock = Padlock::watch(&self.panel);
+            if self.padlock.is_none() {
+                self.set_locked(false);
+            }
+        }
+        let over = self.padlock.as_ref().map_or(AWAY, |l| l.over.load(Ordering::Relaxed));
+        // Winit may rewrite the style. A game takes priority even over a locked button.
+        let pass = self.locked && over != ON_BUTTON;
+        crate::overlay::set_notch_pass(self.panel.hwnd, pass);
+        if pass || crate::overlay::notch_over_game() {
+            self.panel.input.cancel_press();
+            self.panel.input.cursor = (-1.0e4, -1.0e4);
+        }
         // Eases toward its hover size (~180 ms), snaps with reduced motion.
         let now = Instant::now();
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
         self.step_at = now;
         let on_keys = self.grow == 0.0 && crate::widgets::ui::inside(self.keys, self.panel.input.cursor);
-        let target = if self.drag_page.is_some() || self.typing || (self.hover && !self.locked && !on_keys) { 1.0 } else { 0.0 };
+        let target = if !self.locked && (self.drag_page.is_some() || self.typing || (self.hover && !on_keys)) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
         self.grow = if crate::motion::reduced() { target } else { self.grow + (target - self.grow) * (1.0 - (-dt * 18.0).exp()) };
         if (self.grow - target).abs() < 0.01 {
@@ -707,7 +840,7 @@ impl Pinned {
         let prev_line = (slide < 1.0).then(|| self.lyric_prev.clone()).filter(|l| !l.is_empty());
         self.layout_notch(style.size);
         let charge = self.charge(data);
-        let (g, locked, hover, tab) = (self.grow, self.locked, self.hover, self.tab);
+        let (g, locked, tab) = (self.grow, self.locked, self.tab);
         let playing = text(m, "status") == "Playing";
         let thumb = text(m, "thumbnail").to_string();
         let unread = list(data.get("notifications"), "notes").len();
@@ -722,6 +855,7 @@ impl Pinned {
         let (widget, pages, shelf) = (&mut self.widget, &mut self.pages, &mut self.shelf);
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
+        let mut skips = [[0.0; 4]; 3];
         // Once shown the track buttons stay: between two tracks the player is empty for a moment, and the notch opened under the click.
         let has_media = !text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0;
         let (mut lock_hit, mut tab_hit, mut settings) = (false, None, false);
@@ -746,19 +880,8 @@ impl Pinned {
                 // Closed: the playing cover at the start, unread notifications and the battery at the end.
                 let cy = r[1] + r[3] / 2.0;
                 if has_media {
-                    // Back, the cover, forward: skipping works without opening the notch.
-                    let (back, fwd) = ([ui.at(r, 4.0, 22.0), cy - 11.0, 22.0, 22.0], [ui.at(r, 52.0, 22.0), cy - 11.0, 22.0, 22.0]);
-                    if ui.icon_button(back, glyph::PREV, 10.0, white, None) {
-                        ui.act(Act::Media(MediaCommand::Previous));
-                    }
-                    if ui.icon_button(fwd, glyph::NEXT, 10.0, white, None) {
-                        ui.act(Act::Media(MediaCommand::Next));
-                    }
                     keys = [ui.at(r, 0.0, 78.0), r[1], 78.0, r[3]];
-                    let art = [ui.at(r, 28.0, 20.0), cy - 10.0, 20.0, 20.0];
-                    if thumb.is_empty() || !ui.picture(&crate::island::cover_key(&thumb), &thumb, art, true, 6.0) {
-                        ui.music_note(art, muted);
-                    }
+                    skips = notch_media_buttons(ui, r, playing, &thumb);
                     if playing {
                         // Three still bars: the track plays (no animation: the notch never redraws on its own).
                         for (i, h) in [7.0f32, 11.0, 8.0].into_iter().enumerate() {
@@ -769,7 +892,9 @@ impl Pinned {
                 }
                 let mut end = r[2] - 8.0;
                 let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
-                if let Some((l, t, p, next)) = &line {
+                // The padlock takes the sung line's place under the cursor.
+                let padlock = locked && (over != AWAY || line.is_none());
+                if let Some((l, t, p, next)) = line.as_ref().filter(|_| !padlock) {
                     // The sung line, lit as it is sung; too long, it slides across its time (the media tile's way).
                     let x = if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(20.0);
@@ -804,6 +929,9 @@ impl Pinned {
                         }
                     }
                 }
+                if padlock && ui.icon_button(lock_button(r), glyph::LOCK, 11.0, if over == AWAY { muted } else { white }, None) {
+                    lock_hit = true;
+                }
                 if charge.is_some() {
                     end -= BATT_W;
                     battery(ui, ui.at(r, end, BATT_W), cy);
@@ -813,10 +941,6 @@ impl Pinned {
                     let x = ui.at(r, end, 34.0);
                     ui.glyph(glyph::BELL, 12.0, x + 8.0, cy, white);
                     ui.label_ltr(&unread.min(99).to_string(), 11.0, 600, x + 16.0, 18.0, cy, Align::Start, white);
-                }
-                // Locked, it stays closed: its lock, in the middle under the cursor, is the way to open it again.
-                if locked && hover && ui.icon_button([r[0] + r[2] / 2.0 - 12.0, cy - 12.0, 24.0, 24.0], glyph::LOCK, 11.0, white, None) {
-                    lock_hit = true;
                 }
             } else if g > 0.85 {
                 // Header: the two tabs, then battery, lock and Settings at the end.
@@ -843,8 +967,7 @@ impl Pinned {
                     settings = true;
                 }
                 end -= 26.0;
-                let ink = if locked { white } else { muted };
-                if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], if locked { glyph::LOCK } else { glyph::UNLOCK }, 12.0, ink, None) {
+                if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], glyph::UNLOCK, 12.0, muted, None) {
                     lock_hit = true;
                 }
                 if charge.is_some() {
@@ -893,6 +1016,11 @@ impl Pinned {
         });
         self.slots = slots;
         self.keys = keys;
+        if let Some(l) = &self.padlock {
+            let r = self.panel.card_rect();
+            let pill = [r[0], r[1] + TUCK, r[2], r[3] - TUCK];
+            *l.rects.lock() = lock_zones(pill, skips, g == 0.0, self.panel.scale as f32);
+        }
         // The open notch takes the size its pages asked for (next frame).
         let used_h = if g > 0.85 && tab == 0 { used_h.clamp(SLOT_H, SLOT_MAX_H).round() } else { self.slot_h };
         if slot_ws != self.slot_ws || used_h != self.slot_h {
@@ -915,9 +1043,7 @@ impl Pinned {
             frame.acts.push(a);
         }
         if lock_hit {
-            self.locked = !self.locked;
-            self.save_at = Some(Instant::now());
-            self.panel.redraw();
+            self.set_locked(!self.locked);
         }
         if settings {
             frame.acts.push(crate::widgets::Act::LucentSettings);
@@ -970,6 +1096,53 @@ fn desk_flyout(widget: &mut dyn DockWidget, ui: &mut widgets::ui::Ui, r: [f32; 4
 mod tests {
     use super::*;
     use crate::widgets::Span;
+
+    #[test]
+    fn locked_notch_only_captures_visible_buttons_at_the_current_scale() {
+        let pill = [100.0, 0.0, 230.0, 32.0];
+        let media = [[104.0, 5.0, 22.0, 22.0], [127.0, 5.0, 22.0, 22.0], [152.0, 5.0, 22.0, 22.0]];
+        for s in [1.0, 1.5, 2.0] {
+            let rects = lock_zones(pill, media, true, s);
+            for x in [115.0, 138.0, 163.0, 215.0] {
+                assert_eq!(zone(&rects, (x * s, 16.0 * s)), ON_BUTTON);
+            }
+            assert_eq!(zone(&rects, (190.0 * s, 16.0 * s)), ON_NOTCH, "the sung line");
+            assert_eq!(zone(&rects, (215.0 * s, s)), ON_NOTCH, "above the padlock");
+            assert_eq!(zone(&rects, (90.0 * s, 16.0 * s)), AWAY);
+            let still_closing = lock_zones(pill, media, false, s);
+            assert_eq!(zone(&still_closing, (215.0 * s, 16.0 * s)), ON_NOTCH);
+            let absent = lock_zones(pill, [[0.0; 4]; 3], true, s);
+            assert_eq!(zone(&absent, (138.0 * s, 16.0 * s)), ON_NOTCH);
+            assert_eq!(zone(&absent, (215.0 * s, 16.0 * s)), ON_BUTTON);
+        }
+        assert_eq!(zone(&[[0.0; 4]; 5], (0.0, 0.0)), AWAY);
+    }
+
+    #[test]
+    fn locked_notch_music_controls_accept_one_click_and_cancel_a_drag() {
+        use crate::dock::Button;
+        use crate::widgets::ui::{Input, pointer::with_ui};
+        let pill = [0.0, 0.0, 230.0, 32.0];
+        for lang in [Lang::En, Lang::Ar] {
+            let x = |v| if lang == Lang::Ar { 230.0 - v } else { v };
+            for (p, action) in [(15.0, MediaCommand::Previous), (38.0, MediaCommand::TogglePlayPause), (63.0, MediaCommand::Next)] {
+                for cancel in [false, true] {
+                    let mut input = Input::default();
+                    input.pointer_down(Button::Left, (x(p), 16.0));
+                    input.pointer_up(Button::Left, (if cancel { 115.0 } else { x(p) }, 16.0));
+                    with_ui(&mut input, lang, |ui| {
+                        let buttons = notch_media_buttons(ui, pill, true, "");
+                        assert_eq!(zone(&lock_zones(pill, buttons, true, 1.0), (x(p), 16.0)), ON_BUTTON);
+                        if cancel {
+                            assert!(ui.acts.is_empty());
+                        } else {
+                            assert!(matches!(ui.acts.as_slice(), [Act::Media(cmd)] if *cmd == action));
+                        }
+                    });
+                }
+            }
+        }
+    }
 
     struct Fixed;
     impl crate::dock::Measure for Fixed {

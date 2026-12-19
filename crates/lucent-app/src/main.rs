@@ -34,6 +34,7 @@ mod diag;
 mod dock;
 mod floating;
 mod genie_gpu;
+mod gpu_recovery;
 mod motion;
 mod a11y;
 mod hover;
@@ -754,6 +755,11 @@ fn dock_client_rect(placed: RECT, size: PhysicalSize<u32>) -> RECT {
     RECT { right: placed.left + size.width as i32, bottom: placed.top + size.height as i32, ..placed }
 }
 
+/// The window must get taller (a bottom bar's top moves up): its new frame has to be presented before the move.
+fn grows_upward(now: RECT, next: RECT) -> bool {
+    next.top < now.top && next.bottom - next.top > now.bottom - now.top
+}
+
 fn pill_on_monitor([x, y, w, h]: [f32; 4], monitor: RECT) -> bool {
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     w > 0.0 && h > 0.0 && (monitor.left as f32..monitor.right as f32).contains(&cx)
@@ -826,6 +832,18 @@ impl Bar {
 
     /// Place the window on `base` (the monitor's work area, or the whole monitor while the taskbar is hidden).
     fn layout(&mut self, base: RECT) {
+        let r = self.plan(base);
+        overlay::place(self.hwnd, r);
+        self.sync_client_size();
+        self.capture_rect = None;
+        self.extension_capture = None;
+        self.tooltip_capture = None;
+        self.sync_capture();
+        self.force();
+    }
+
+    /// `layout` without moving the window: room, placement and `window_rect` for `base`.
+    fn plan(&mut self, base: RECT) -> RECT {
         self.scale = self.monitor.scale_factor();
         self.base = base;
         // A flyout may grow the window up to the top of its area.
@@ -839,20 +857,17 @@ impl Bar {
         let r = self.dock.placement(base, self.scale);
         self.dock.set_placement(base, r, self.scale);
         self.window_rect = r;
-        overlay::place(self.hwnd, r);
-        self.sync_client_size();
-        self.capture_rect = None;
-        self.extension_capture = None;
-        self.tooltip_capture = None;
-        self.sync_capture();
-        self.force();
+        r
     }
 
     /// During fullscreen startup Windows may queue a temporary size before the
     /// final placement. Use the current client area for layout, input and rendering
     /// together, even when it has returned to the planned size.
     fn sync_client_size(&mut self) {
-        let size = self.window.inner_size();
+        self.sync_client(self.window.inner_size());
+    }
+
+    fn sync_client(&mut self, size: PhysicalSize<u32>) {
         let r = self.window_rect;
         let client = dock_client_rect(r, size);
         self.shared.set_window(client);
@@ -1132,17 +1147,32 @@ impl Bar {
         let ink_goal = if self.live() { ink_target(self.rel_lum_target, self.ink) } else { 0.0 };
         self.ink = if self.ink < 0.0 { ink_goal } else { self.ink + (ink_goal - self.ink) * (1.0 - (-dt / LUM_TAU).exp()) };
         self.dock.glass_ink = if self.live() { self.ink } else { 0.0 };
-        let frame = self.dock.frame(dt, self.renderer.text(), s);
-        let r = self.dock.placement(self.base, self.scale);
-        // A newly opened card needs a taller surface. Preserve its actions
-        // and present the new layout without flashing a clipped first frame.
-        if r.bottom - r.top > self.window_rect.bottom - self.window_rect.top {
+        let mut frame = self.dock.frame(dt, self.renderer.text(), s);
+        let mut r = self.dock.placement(self.base, self.scale);
+        // Present the taller frame before changing the window origin. Otherwise Windows briefly
+        // shows the last compact frame at the top of a newly opened menu.
+        let grow = grows_upward(self.window_rect, r);
+        if !grow && r.bottom - r.top > self.window_rect.bottom - self.window_rect.top {
+            // A top dock keeps its origin. Preserve the existing resize path without a GPU wait.
             acts.extend(frame.acts);
             load_icons.extend(frame.load_icons);
             load_pictures.extend(frame.load_pictures);
             self.layout(self.base);
             self.sync_hit(index, watch);
             return false;
+        }
+        if grow {
+            acts.extend(frame.acts);
+            load_icons.extend(frame.load_icons);
+            load_pictures.extend(frame.load_pictures);
+            r = self.plan(self.base);
+            self.sync_client(PhysicalSize::new((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32));
+            self.capture_rect = None;
+            self.extension_capture = None;
+            self.tooltip_capture = None;
+            self.dirty = true;
+            // Recompute geometry once, without advancing animations or dispatching the gesture twice.
+            frame = self.dock.frame(0.0, self.renderer.text(), self.scale as f32);
         }
         // Adaptive luminance, eased like the WebGL version (the first frame jumps straight to it).
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
@@ -1267,7 +1297,14 @@ impl Bar {
         if settling && !overlay::has_keyboard(self.hwnd) {
             overlay::take_foreground(self.hwnd);
         }
-        if r != self.window_rect {
+        if grow {
+            if !self.dirty && !genie {
+                self.renderer.finish();
+            }
+            overlay::place(self.hwnd, r);
+            self.sync_client_size();
+            self.redraw();
+        } else if r != self.window_rect {
             self.layout(self.base);
         }
         self.sync_hit(index, watch);
@@ -1441,6 +1478,8 @@ struct App {
     kept_data: Option<widgets::data::Data>,
     /// A copy that takes over was started (GPU device lost).
     restarting: bool,
+    restart_retry_at: Option<Instant>,
+    gpu_recovery: gpu_recovery::Recovery,
     capture_off_at: Option<Instant>,
     /// The bar Settings › Appearance edits: 0 = all bars, n = the bar on screen n.
     settings_target: usize,
@@ -1462,6 +1501,7 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.music_bulge = from.music_bulge;
     to.glass_bulge = from.glass_bulge;
     to.icon_magnify = from.icon_magnify;
+    to.icon_magnify_in_place = from.icon_magnify_in_place;
     to.dim_minimized = from.dim_minimized;
     to.minimized_opacity = from.minimized_opacity;
     to.bar_outline = from.bar_outline;
@@ -2310,6 +2350,21 @@ impl App {
         }
     }
 
+    /// A new copy of Lucent takes over: it closes this one, taskbar first.
+    fn restart(&mut self, why: &str) {
+        if self.restarting || self.restart_retry_at.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: {why}"));
+        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(RESTART_FLAG).spawn()) {
+            Ok(_) => self.restarting = true,
+            Err(e) => {
+                self.restart_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                lucent_core::win32::exit_log(&format!("lucent-obsidian: GPU restart failed: {e}"));
+            }
+        }
+    }
+
     /// The bars are drawn by the processor: no graphics card here can.
     fn software(&self) -> bool {
         self.gpus.iter().any(|g| g.is_software)
@@ -2715,13 +2770,13 @@ impl App {
                 }
             }
             watch::Event::Tick => {
-                // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
-                if lucent_render::device_lost() && !self.restarting {
-                    self.restarting = true;
-                    lucent_core::win32::exit_log("lucent-obsidian: restarting with a new GPU device");
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).arg(RESTART_FLAG).spawn();
-                    }
+                // Do not hand over to a replacement process while a game has the screen.
+                if !self.restarting && self.gaming.is_none() && lucent_render::device_lost() {
+                    self.restart("restarting with a new GPU device");
+                }
+                let fallback = !self.restarting && self.gaming.is_none() && self.software();
+                if self.gpu_recovery.tick(fallback) {
+                    self.restart("a graphics card is back, restarting on it");
                 }
                 // After sleep the windows and their surfaces may be gone while Lucent still runs: the bars are made again.
                 if self.rebuild_at.is_some_and(|t| Instant::now() >= t) {
@@ -3225,10 +3280,20 @@ impl App {
         let exclude = self.panels_excluded();
         match pinned::Pinned::new(event_loop, &mut self.gpus, saved, &size, self.lang, exclude) {
             Ok(p) => {
+                let mut p = p;
+                if p.notch && self.settings.notch_locked && !p.locked {
+                    p.set_locked(true);
+                }
                 self.pinned.push(p);
                 if self.gaming.is_some() || !self.video_screens.is_empty() { self.sync_pinned_visibility(); }
             }
-            Err(e) => eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
+            Err(e) => return eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
+        }
+        // In existing profiles the lock lived only on the saved card.
+        if saved.notch && saved.locked && !self.settings.notch_locked {
+            let mut s = self.settings.clone();
+            s.notch_locked = true;
+            self.apply_settings(event_loop, s, true);
         }
     }
 
@@ -3327,6 +3392,9 @@ impl App {
         // Floating widgets look like the bar: its music colours, and live liquid glass when the bar has it.
         // The notch too: the bar's colour (and its glass), not a fixed black.
         let notch = self.pinned[k].notch;
+        if notch && self.pinned[k].locked != self.settings.notch_locked {
+            self.pinned[k].set_locked(self.settings.notch_locked);
+        }
         let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
         let pin = &mut self.pinned[k];
         pin.cover = if notch { None } else { bar.dock.backdrop_thumb() };
@@ -3371,6 +3439,12 @@ impl App {
             p.panel.redraw();
         }
         p.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
+        // The padlock toggled inside draw. Preserve both locking and unlocking across restarts.
+        if notch && p.locked != self.settings.notch_locked {
+            let mut s = self.settings.clone();
+            s.notch_locked = p.locked;
+            self.apply_settings(event_loop, s, true);
+        }
         if settings {
             self.open_settings(event_loop, None);
         }
@@ -3825,6 +3899,14 @@ impl App {
         }
         if new.dynamic_notch != old.dynamic_notch {
             self.sync_notch(event_loop);
+        }
+        if new.notch_locked != old.notch_locked {
+            for pin in self.pinned.iter_mut().filter(|pin| pin.notch && pin.locked != new.notch_locked) {
+                pin.set_locked(new.notch_locked);
+            }
+            if self.pinned_pending.is_empty() && self.pinned.iter().any(|pin| pin.notch) {
+                self.save_pinned();
+            }
         }
         // The diagnostics trail: whitelisted values, other keys by name only.
         lucent_core::diagnostics::settings_saved(&old, &new);
@@ -5803,6 +5885,8 @@ fn main() {
         bars_failed: 0,
         kept_data: None,
         restarting: false,
+        restart_retry_at: None,
+        gpu_recovery: gpu_recovery::Recovery::new(),
         settings_target: 0,
         edit_bar: 0,
         picker_bar: 0,
@@ -5986,10 +6070,10 @@ mod tests {
     #[test]
     fn desktop_grid_is_global_and_magnification_follows_the_monitor() {
         let mut settings = Settings::default();
-        let screen = Settings { icon_magnify: false, desktop_folder_grid: true, ..Default::default() };
+        let screen = Settings { icon_magnify: false, icon_magnify_in_place: true, desktop_folder_grid: true, ..Default::default() };
         assert!(settings.icon_magnify);
         copy_look(&mut settings, &screen);
-        assert!(!settings.icon_magnify && !settings.desktop_folder_grid);
+        assert!(!settings.icon_magnify && settings.icon_magnify_in_place && !settings.desktop_folder_grid);
     }
 
     #[test]
@@ -6103,6 +6187,16 @@ mod tests {
             let [_, y, _, h] = dock.screen_target_pill();
             assert_eq!(pill_on_monitor([-1600.0, placed.top as f32 + y, 1280.0, h], left), visible);
         }
+    }
+
+    #[test]
+    fn only_a_taller_window_presents_before_it_moves() {
+        let compact = RECT { left: 0, top: 980, right: 1920, bottom: 1080 };
+        let menu = RECT { top: 700, ..compact };
+        assert!(grows_upward(compact, menu));
+        assert!(!grows_upward(menu, compact));
+        assert!(!grows_upward(compact, RECT { bottom: 1300, ..compact }), "top dock keeps its origin");
+        assert!(!grows_upward(compact, RECT { left: -1920, right: 0, ..compact }));
     }
 
     #[test]

@@ -412,15 +412,41 @@ fn read_notify_settings() -> Vec<Entry> {
     out
 }
 
-/// (pid, lower-cased image path) of every process we can query.
+/// The processes of other sessions (services: session 0). Windows lists every process's session without opening it:
+/// a service's process refuses to be opened (Office Click-to-Run). Empty when the list cannot be read.
+fn other_sessions() -> HashSet<u32> {
+    use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory};
+    let mut out = HashSet::new();
+    let mut own = 0u32;
+    unsafe {
+        if ProcessIdToSessionId(std::process::id(), &mut own).is_err() {
+            return out;
+        }
+        let (mut list, mut count) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0u32);
+        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut list, &mut count).is_ok() && !list.is_null() {
+            out = foreign_pids(own, std::slice::from_raw_parts(list, count as usize));
+            WTSFreeMemory(list as *mut core::ffi::c_void);
+        }
+    }
+    out
+}
+
+fn foreign_pids(own: u32, processes: &[windows::Win32::System::RemoteDesktop::WTS_PROCESS_INFOW]) -> HashSet<u32> {
+    processes.iter().filter(|p| p.SessionId != own).map(|p| p.ProcessId).collect()
+}
+
+/// Queryable processes in our session. Keep the existing path-based matching for tray pins.
 pub(crate) fn processes() -> Vec<(u32, String)> {
     let mut out = Vec::new();
     unsafe {
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let elsewhere = other_sessions();
             let mut ok = Process32FirstW(snap, &mut entry).is_ok();
             while ok {
-                if let Some(path) = apps_enum::process_image_path(entry.th32ProcessID) {
+                if !elsewhere.contains(&entry.th32ProcessID)
+                    && let Some(path) = apps_enum::process_image_path(entry.th32ProcessID)
+                {
                     out.push((entry.th32ProcessID, path.to_ascii_lowercase()));
                 }
                 ok = Process32NextW(snap, &mut entry).is_ok();
@@ -1113,6 +1139,21 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_own_session_is_never_left_out() {
+        let elsewhere = other_sessions();
+        assert!(!elsewhere.contains(&std::process::id()));
+        assert!(processes().iter().any(|(pid, _)| *pid == std::process::id()));
+    }
+
+    #[test]
+    fn filter_services_and_other_desktops_only_when_known() {
+        use windows::Win32::System::RemoteDesktop::WTS_PROCESS_INFOW;
+        let entry = |pid, session| WTS_PROCESS_INFOW { ProcessId: pid, SessionId: session, ..Default::default() };
+        assert_eq!(foreign_pids(4, &[entry(8, 0), entry(9, 4), entry(10, 5)]), HashSet::from([8, 10]));
+        assert!(foreign_pids(4, &[]).is_empty());
+    }
 
     #[test]
     fn live_icons_fill_in_what_the_registry_misses() {

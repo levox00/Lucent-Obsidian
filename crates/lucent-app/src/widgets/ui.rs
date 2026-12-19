@@ -167,6 +167,13 @@ enum Kind {
     Slider(f32),
 }
 
+#[derive(Debug)]
+struct ThumbGrab {
+    offset: f32,
+    /// The pointer may already have moved past the release point by the next frame.
+    released_y: Option<f32>,
+}
+
 #[derive(Default, Debug)]
 pub struct Input {
     pub cursor: (f32, f32),
@@ -180,8 +187,9 @@ pub struct Input {
     /// Wheel lines since the last frame (+ = away from the user).
     pub wheel: f32,
     pub keys: Vec<KeyIn>,
-    /// The control holding the pointer (slider drag), by id.
+    /// The control holding the pointer (slider or scrollbar), by id.
     pub active: Option<u64>,
+    thumb_grab: Option<ThumbGrab>,
     /// Scroll offsets by id, CSS px.
     pub scroll: HashMap<u64, f32>,
     /// Switch positions (0 off .. 1 on) and when they were last drawn, keyed by place.
@@ -203,9 +211,14 @@ impl Input {
         self.press = None;
         self.release = None;
         self.active = None;
+        self.thumb_grab = None;
     }
 
     pub fn pointer_down(&mut self, b: Button, p: (f32, f32)) {
+        // A release and a new press can both arrive before the next paint.
+        if self.thumb_grab.take().is_some() {
+            self.active = None;
+        }
         self.cursor = p;
         self.press = Some((p.0, p.1, b));
         // The mouse takes over: no focus ring.
@@ -218,10 +231,15 @@ impl Input {
 
     pub fn pointer_up(&mut self, b: Button, p: (f32, f32)) {
         self.cursor = p;
-        self.release = Some((p.0, p.1, b));
         if b == Button::Left {
             self.down = false;
+            // Releasing a thumb over another tile must not dismiss the flyout.
+            if let Some(grab) = &mut self.thumb_grab {
+                grab.released_y = Some(p.1);
+                return;
+            }
         }
+        self.release = Some((p.0, p.1, b));
     }
 
     /// A click or a key this frame: what it changed may already be painted above it, so one more frame is due (nothing
@@ -239,6 +257,7 @@ impl Input {
         self.kb_step = 0.0;
         if !self.down {
             self.active = None;
+            self.thumb_grab = None;
         }
     }
 }
@@ -982,7 +1001,7 @@ impl<'a> Ui<'a> {
         super::brand::polyline(self, &pts, 1.5, color);
     }
 
-    /// A vertical list in `r` scrolled by the wheel: `f` gets the scroll offset and paints rows from `r[1] - offset`;
+    /// A vertical list in `r` scrolled by the wheel or thumb: `f` gets the scroll offset and paints rows from `r[1] - offset`;
     /// `content_h` = the height of all rows.
     pub fn scroll<T>(&mut self, n: u64, r: [f32; 4], content_h: f32, f: impl FnOnce(&mut Ui, f32) -> T) -> T {
         let id = self.id(n);
@@ -1004,7 +1023,38 @@ impl<'a> Ui<'a> {
         } else {
             self.moving = true;
         }
-        let off = off.clamp(0.0, max);
+        off = off.clamp(0.0, max);
+
+        // Claim the press before painting rows. Some rows handle a press directly to start a file drag.
+        let th = if max > 0.0 { (r[3] * r[3] / content_h).max(16.0).min(r[3]) } else { r[3] };
+        let travel = r[3] - th;
+        let thumb_y = |offset: f32| r[1] + travel * offset / max.max(f32::EPSILON);
+        let hit = [self.at(r, r[2] - 10.0, 10.0), thumb_y(off) - 4.0, 10.0, th + 8.0];
+        let on_thumb = |p| inside(r, p) && inside(hit, p);
+        let grab_id = id ^ (1 << 63);
+        let draggable = self.enabled && travel > 0.0;
+        if draggable && self.input.active.is_none()
+            && let Some((x, y, Button::Left)) = self.input.press
+            && on_thumb((x, y))
+        {
+            self.input.active = Some(grab_id);
+            let released_y = self.input.release.filter(|(_, _, b)| *b == Button::Left).map(|(_, y, _)| y);
+            self.input.thumb_grab = Some(ThumbGrab { offset: y - thumb_y(off), released_y });
+            self.input.press = None;
+            self.input.press_at = None;
+            self.input.release = None;
+        }
+        if self.input.active == Some(grab_id) {
+            if !draggable {
+                self.input.active = None;
+                self.input.thumb_grab = None;
+            } else if let Some(grab) = &self.input.thumb_grab {
+                // Both the content and the thumb follow this frame's cursor, without wheel easing.
+                let y = grab.released_y.unwrap_or(self.input.cursor.1);
+                off = ((y - grab.offset - r[1]) / travel * max).clamp(0.0, max);
+                self.input.scroll.insert(id, off);
+            }
+        }
         self.input.anim.insert(key, (off, now));
         let before = self.kb_rect.get();
         self.kb_rect.set(None);
@@ -1021,13 +1071,12 @@ impl<'a> Ui<'a> {
         } else {
             self.kb_rect.set(before);
         }
-        if max > 0.0 {
-            // Thin scroll thumb at the reading end.
-            let th = (r[3] * r[3] / content_h).max(16.0);
-            let ty = r[1] + (r[3] - th) * off / max;
-            let x = if self.rtl() { r[0] + 1.0 } else { r[0] + r[2] - 3.0 };
-            let c = self.t().track;
-            self.quad(Quad::new(x, ty, 2.0, th, c).radius(1.0));
+        if max > 0.0 && th > 0.0 {
+            let wide = draggable && (on_thumb(self.input.cursor) || (self.input.down && self.input.active == Some(grab_id)));
+            let w = if wide { 4.0 } else { 2.0 };
+            let x = self.at(r, r[2] - w - 1.0, w);
+            let c = if wide { with_alpha(self.t().text, 0.45) } else { self.t().track };
+            self.quad(Quad::new(x, thumb_y(off), w, th, c).radius(w / 2.0));
         }
         out
     }
@@ -1179,5 +1228,57 @@ pub(crate) mod pointer {
         let out = f(&mut Ui::new(&mut p, &mut Fixed, input, &mut Vec::new(), &cx, 1.0));
         input.end_frame();
         out
+    }
+
+    fn scroll_frame(input: &mut Input, lang: Lang, enabled: bool, height: f32) -> (f32, bool) {
+        let view = [0.0, 0.0, 200.0, 100.0];
+        with_ui(input, lang, |ui| {
+            ui.enabled = enabled;
+            ui.scroll(1, view, height, |ui, off| (off, ui.clicked(view) || ui.held(view)))
+        })
+    }
+
+    #[test]
+    fn scroll_thumb_follows_the_pointer_outside_the_pane_and_keeps_the_release_point() {
+        for (lang, x) in [(Lang::En, 196.0), (Lang::Ar, 4.0)] {
+            let mut input = Input::default();
+            let frame = |input: &mut Input| scroll_frame(input, lang, true, 400.0);
+            input.pointer_down(Button::Left, (x, 10.0));
+            assert_eq!(frame(&mut input), (0.0, false));
+            assert!(input.active.is_some() && input.press_at.is_none());
+            // A 25 px thumb travels 75 px. Halfway corresponds to 150 px of scroll.
+            input.cursor = (-50.0, 47.5);
+            assert_eq!(frame(&mut input), (150.0, false));
+            input.pointer_up(Button::Left, (-50.0, 120.0));
+            input.cursor = (100.0, 10.0);
+            assert_eq!(frame(&mut input), (300.0, false));
+            assert!(input.active.is_none());
+            assert_eq!(frame(&mut input), (300.0, false));
+        }
+    }
+
+    #[test]
+    fn scroll_thumb_consumes_quick_clicks_but_leaves_the_rest_of_the_row_clickable() {
+        let mut input = Input::default();
+        for (p, clicked) in [((196.0, 10.0), false), ((196.0, 70.0), true), ((15.0, 10.0), true)] {
+            input.pointer_down(Button::Left, p);
+            input.pointer_up(Button::Left, p);
+            assert_eq!(scroll_frame(&mut input, Lang::En, true, 400.0), (0.0, clicked));
+        }
+    }
+
+    #[test]
+    fn scroll_thumb_releases_capture_on_cancel_disable_or_content_shrink() {
+        for (cancel, enabled, height) in [(true, true, 400.0), (false, false, 400.0), (false, true, 80.0)] {
+            let mut input = Input::default();
+            input.pointer_down(Button::Left, (196.0, 10.0));
+            scroll_frame(&mut input, Lang::En, true, 400.0);
+            assert!(input.active.is_some());
+            if cancel { input.cancel_press(); }
+            input.cursor = (196.0, 85.0);
+            assert_eq!(scroll_frame(&mut input, Lang::En, enabled, height), (0.0, false));
+            assert!(input.active.is_none());
+            assert_eq!(scroll_frame(&mut input, Lang::En, true, 400.0), (0.0, false));
+        }
     }
 }

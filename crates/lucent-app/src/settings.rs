@@ -1029,7 +1029,20 @@ fn build() -> Table {
     .show = |s| s.auto_hide_dock || s.desktop_only;
     b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
     b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
-    b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
+    b.row(
+        K("settings.attentionStyle"),
+        None,
+        seg(&["off", "flash", "bounce"], |s| if s.app_attention_flash { s.app_attention_style.clone() } else { "off".into() }, |s, v| {
+            s.app_attention_flash = v != "off";
+            if s.app_attention_flash {
+                s.app_attention_style = v.into();
+            }
+        }, |l, v| tr(l, match v {
+            "bounce" => "settings.attentionBounce",
+            "flash" => "settings.attentionFlash",
+            _ => "switch.off",
+        }).into()),
+    );
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
     b.row(
         K("settings.windowOverlap"),
@@ -1242,6 +1255,7 @@ fn build() -> Table {
     b.row(K("settings.dockHeight"), None, dock_height);
     b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
     b.row(K("settings.iconMagnify"), Some("settings.iconMagnifyHint"), toggle!(icon_magnify));
+    b.row(K("settings.iconMagnifyInPlace"), Some("settings.iconMagnifyInPlaceHint"), toggle!(icon_magnify_in_place)).show = |s| s.icon_magnify;
     b.row(K("settings.dimMinimized"), Some("settings.dimMinimizedHint"), toggle!(dim_minimized));
     b.row(K("settings.minimizedOpacity"), None, Ctl::Slider { get: |s| s.minimized_opacity, set: |s, v| s.minimized_opacity = v, min: 0.2, max: 1.0, step: 0.04, fmt: pct }).show = |s| s.dim_minimized;
     b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
@@ -1308,6 +1322,7 @@ fn build() -> Table {
     b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
     b.row(K("settings.dynamicNotch"), Some("settings.dynamicNotchHint"), toggle!(dynamic_notch));
+    b.row(K("settings.notchLocked"), Some("settings.notchLockedHint"), toggle!(notch_locked)).show = |s| s.dynamic_notch;
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),
@@ -3342,6 +3357,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_effects_and_notch_settings_follow_their_parent_controls() {
+        let find = |key| table().rows.iter().find(|r| matches!(r.label, Label::Key(k) if k == key)).unwrap();
+        let mut s = Settings::default();
+        let lock = find("settings.notchLocked");
+        assert!(!(lock.show)(&s));
+        s.dynamic_notch = true;
+        assert!((lock.show)(&s));
+        assert_eq!(lock.label.text(Lang::De), "Notch sperren");
+        let mag = find("settings.iconMagnifyInPlace");
+        assert!((mag.show)(&s));
+        s.icon_magnify = false;
+        assert!(!(mag.show)(&s));
+        let Ctl::Seg { get, set, .. } = find("settings.attentionStyle").ctl else { panic!("attention selector missing") };
+        for choice in ["bounce", "off", "flash"] {
+            set(&mut s, choice);
+            assert_eq!(get(&s), choice);
+            assert_eq!(s.app_attention_flash, choice != "off");
+        }
+    }
 
     #[test]
     fn music_has_a_dedicated_floating_player_switch() {

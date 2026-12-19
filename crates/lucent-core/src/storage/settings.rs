@@ -249,6 +249,8 @@ pub struct Settings {
     pub dock_snap: bool,
     pub floating_dock_anchor: Option<DockAnchor>,
     pub app_attention_flash: bool,
+    /// What the icon does then: « flash » or « bounce ».
+    pub app_attention_style: String,
     pub monitor: Option<String>,
     /// The screen was picked in Settings › Dock: the dock stays there instead of following the cursor to another
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
@@ -317,6 +319,8 @@ pub struct Settings {
     pub sound_wave: bool,
     /// « Encoche dynamique »: a black notch at the top centre of the main screen (a widget dropped there joins it).
     pub dynamic_notch: bool,
+    /// Keep a collapsed notch interactive only over its padlock and playback buttons.
+    pub notch_locked: bool,
     /// « Mode Legacy »: the original Lucent look (Segoe UI, clear liquid glass at its first settings, bulge, medium bar).
     pub legacy_mode: bool,
     /// The look Legacy mode replaced, JSON (font, theme, size, glass), put back when it is turned off.
@@ -353,6 +357,8 @@ pub struct Settings {
     pub glass_bulge: bool,
     /// Scale dock icons and the desktop folder previews on this screen.
     pub icon_magnify: bool,
+    /// Keep dock slots stationary while their icons grow.
+    pub icon_magnify_in_place: bool,
     /// Snap unlocked desktop folders to free cells in each monitor's work area.
     pub desktop_folder_grid: bool,
     pub desktop_folder_spacing: String,
@@ -473,6 +479,7 @@ impl Default for Settings {
             dock_snap: true,
             floating_dock_anchor: None,
             app_attention_flash: false,
+            app_attention_style: "flash".into(),
             monitor: None,
             monitor_pinned: false,
             taskbar_mode: "completely_hidden".into(),
@@ -508,6 +515,7 @@ impl Default for Settings {
             accent_controls: false,
             sound_wave: true,
             dynamic_notch: false,
+            notch_locked: false,
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
@@ -525,6 +533,7 @@ impl Default for Settings {
             lyrics_outline_thickness: 1.0,
             glass_bulge: true,
             icon_magnify: true,
+            icon_magnify_in_place: false,
             desktop_folder_grid: false,
             desktop_folder_spacing: "standard".into(),
             desktop_folder_size: 0,
@@ -734,6 +743,9 @@ impl Settings {
                 });
         if !valid_tray {
             settings.tray_icon_size = "medium".into();
+        }
+        if settings.app_attention_style != "bounce" {
+            settings.app_attention_style = "flash".into();
         }
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
@@ -1107,6 +1119,23 @@ mod tests {
         assert_eq!(s.size, "65/16");
         s.set_dock_extra_height(0.0);
         assert_eq!(s.size, "65");
+    }
+
+    #[test]
+    fn dock_effects_preserve_existing_choices_and_round_trip() {
+        let (mut s, _) = Settings::parse(r#"{"iconMagnify":false,"appAttentionFlash":true,"lyricsPlacement":"outside"}"#);
+        assert!(s.app_attention_flash && !s.icon_magnify && !s.icon_magnify_in_place);
+        assert_eq!(s.app_attention_style, "flash");
+        s.icon_magnify_in_place = true;
+        assert!(!s.notch_locked);
+        s.notch_locked = true;
+        s.app_attention_style = "bounce".into();
+        let (saved, _) = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert!(!saved.icon_magnify && saved.icon_magnify_in_place && saved.app_attention_flash);
+        assert_eq!(saved.app_attention_style, "bounce");
+        assert!(saved.notch_locked);
+        assert_eq!(saved.lyrics_placement, s.lyrics_placement);
+        assert_eq!(Settings::parse(r#"{"appAttentionStyle":"invalid"}"#).0.app_attention_style, "flash");
     }
 
     #[test]
